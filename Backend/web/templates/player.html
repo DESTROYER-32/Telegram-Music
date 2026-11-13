@@ -1,0 +1,86 @@
+{% extends "base.html" %}
+
+{% block title %}Web Player - Telegram Music Server{% endblock %}
+
+{% block content %}
+<div class="h-[calc(100vh-65px)] flex overflow-hidden">
+
+  <!-- Sidebar Queue & Navigation -->
+  <aside class="w-72 bg-zinc-950 border-r border-zinc-800/80 flex flex-col p-4 space-y-4">
+    <div class="flex items-center justify-between pb-2 border-b border-zinc-800">
+      <span class="label-caps">Playback Queue</span>
+      <span id="queue-count" class="text-xs font-mono text-purple-400">0 tracks</span>
+    </div>
+
+    <div class="relative">
+      <i class="fa-solid fa-magnifying-glass absolute left-3 top-2.5 text-zinc-500 text-xs"></i>
+      <input id="search-input" type="text" placeholder="Filter library..."
+             class="field pl-8 pr-3 py-1.5 text-xs">
+    </div>
+
+    <div id="queue-container" class="flex-1 overflow-y-auto space-y-1 pr-1">
+      <!-- Tracks rendered here -->
+    </div>
+  </aside>
+
+  <!-- Player Stage -->
+  <div class="flex-1 flex flex-col bg-gradient-to-b from-zinc-900 via-zinc-950 to-zinc-950 overflow-hidden">
+    <!-- Center Hero View -->
+    <div class="flex-1 flex flex-col items-center justify-center p-8 space-y-6">
+      <div class="relative group">
+        <img id="now-cover" src="/rest/getCoverArt?id=default" class="w-64 h-64 sm:w-80 sm:h-80 rounded-2xl bg-zinc-800 object-cover shadow-2xl border border-zinc-700/60 shadow-purple-900/10">
+        <div id="format-badge" class="absolute top-4 right-4 bg-zinc-950/80 backdrop-blur-md px-2.5 py-1 rounded-full text-xs font-mono border border-zinc-700 text-purple-300 font-semibold">
+          FLAC
+        </div>
+      </div>
+
+      <div class="text-center max-w-lg space-y-1">
+        <h2 id="now-title" class="text-2xl font-bold text-white tracking-tight truncate">Select a track to play</h2>
+        <p id="now-artist" class="text-sm text-zinc-400 truncate">Unknown Artist</p>
+        <p id="now-album" class="text-xs text-zinc-500 truncate">Singles</p>
+      </div>
+    </div>
+
+    <!-- Bottom Audio Controls Dock -->
+    <div class="h-28 bg-zinc-900/90 backdrop-blur-xl border-t border-zinc-800 px-8 flex items-center justify-between">
+      <!-- Info Left -->
+      <div class="w-1/4 hidden lg:block truncate">
+        <div id="dock-title" class="text-sm font-semibold text-white truncate">No Track Selected</div>
+        <div id="dock-artist" class="text-xs text-zinc-400 truncate">Telegram Cloud</div>
+      </div>
+
+      <!-- Controls Center -->
+      <div class="flex flex-col items-center w-full lg:w-2/4 max-w-xl">
+        <div class="flex items-center space-x-6 mb-2">
+          <button id="btn-shuffle" class="text-zinc-400 hover:text-white transition text-xs"><i class="fa-solid fa-shuffle"></i></button>
+          <button id="btn-prev" class="text-zinc-300 hover:text-white transition text-base"><i class="fa-solid fa-backward-step"></i></button>
+          <button id="btn-play" class="w-11 h-11 rounded-full bg-white text-black flex items-center justify-center hover:scale-105 transition shadow-xl">
+            <i id="play-icon" class="fa-solid fa-play ml-0.5 text-sm"></i>
+          </button>
+          <button id="btn-next" class="text-zinc-300 hover:text-white transition text-base"><i class="fa-solid fa-forward-step"></i></button>
+          <button id="btn-repeat" class="text-zinc-400 hover:text-white transition text-xs"><i class="fa-solid fa-repeat"></i></button>
+        </div>
+
+        <div class="w-full flex items-center space-x-3 text-xs text-zinc-400 font-mono">
+          <span id="time-current">0:00</span>
+          <div id="progress-bar-container" class="relative flex-1 h-1.5 bg-zinc-700/60 rounded-full cursor-pointer group">
+            <div id="progress-bar" class="absolute top-0 left-0 h-full bg-purple-500 rounded-full group-hover:bg-purple-400 w-0"></div>
+          </div>
+          <span id="time-total">0:00</span>
+        </div>
+      </div>
+
+      <!-- Volume Right -->
+      <div class="w-1/4 hidden lg:flex items-center justify-end space-x-3">
+        <button id="btn-mute" class="text-zinc-400 hover:text-white text-xs"><i id="vol-icon" class="fa-solid fa-volume-high"></i></button>
+        <input id="volume-slider" type="range" min="0" max="1" step="0.01" value="1"
+               class="w-24 h-1.5 bg-zinc-700 rounded-full appearance-none cursor-pointer accent-purple-500">
+      </div>
+    </div>
+  </div>
+
+</div>
+
+<audio id="audio-engine" preload="auto"></audio>
+<script src="/static/js/app.js"></script>
+{% endblock %}

@@ -4,6 +4,7 @@ import uvicorn
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.sessions import SessionMiddleware
 
 from Backend.config import Config
 from Backend.database.db import init_db
@@ -39,6 +40,13 @@ app = FastAPI(
     description="High-Res FLAC & MP3 streaming server powered by Telegram & OpenSubsonic",
     version="1.0.0",
     lifespan=lifespan,
+)
+
+# Session middleware for Admin Console authentication
+app.add_middleware(
+    SessionMiddleware,
+    secret_key="telegram_music_secret_session_key_random_seed",
+    max_age=86400 * 30,  # 30 days
 )
 
 # Static files

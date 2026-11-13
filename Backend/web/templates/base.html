@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <title>{% block title %}Telegram Music{% endblock %}</title>
+
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css">
+  <script src="https://cdn.tailwindcss.com/3.4.16"></script>
+
+  <style>
+    :root {
+      --primary: #A855F7;
+      --on-primary: #FFFFFF;
+      --bg: #09090B;
+      --card: #141416;
+      --card-high: #1E1E22;
+      --border: #27272A;
+      --text: #FAFAFA;
+      --text-sec: #A1A1AA;
+      --danger: #EF4444;
+      --ok: #10B981;
+      --radius: 18px;
+    }
+
+    body {
+      font-family: 'Space Grotesk', -apple-system, BlinkMacSystemFont, sans-serif;
+      background-color: var(--bg);
+      color: var(--text);
+    }
+
+    .font-mono {
+      font-family: 'JetBrains Mono', monospace;
+    }
+
+    .glass-panel {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+    }
+
+    .btn-primary {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.5rem;
+      border-radius: 9999px;
+      font-weight: 600;
+      background: var(--primary);
+      color: var(--on-primary);
+      transition: all 0.2s ease;
+    }
+    .btn-primary:hover {
+      filter: brightness(1.1);
+      transform: translateY(-1px);
+    }
+
+    .btn-ghost {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.5rem;
+      border-radius: 9999px;
+      font-weight: 500;
+      background: transparent;
+      color: var(--text);
+      border: 1px solid var(--border);
+      transition: all 0.2s ease;
+    }
+    .btn-ghost:hover {
+      background: var(--card-high);
+      border-color: #3F3F46;
+    }
+
+    .field {
+      width: 100%;
+      background: var(--card-high);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      color: var(--text);
+      outline: none;
+      transition: border-color 0.2s ease;
+    }
+    .field:focus {
+      border-color: var(--primary);
+      box-shadow: 0 0 0 2px rgba(168, 85, 247, 0.2);
+    }
+
+    .label-caps {
+      font-size: 0.75rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-sec);
+    }
+
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #27272A;
+      border-radius: 9999px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: #3F3F46;
+    }
+  </style>
+</head>
+<body class="min-h-screen flex flex-col">
+
+  {% if is_authenticated %}
+  <!-- Top Navigation Header -->
+  <header class="border-b border-zinc-800/80 bg-zinc-950/80 backdrop-blur-md sticky top-0 z-40 px-4 lg:px-8 py-3.5 flex items-center justify-between">
+    <div class="flex items-center space-x-6">
+      <a href="/" class="flex items-center space-x-3 group">
+        <span class="w-9 h-9 rounded-xl bg-purple-600 flex items-center justify-center text-white shadow-lg shadow-purple-500/20 group-hover:scale-105 transition">
+          <i class="fa-solid fa-music text-sm"></i>
+        </span>
+        <div>
+          <span class="text-base font-bold tracking-tight text-white block leading-none">TG Music</span>
+          <span class="text-[11px] text-zinc-400 font-mono leading-none">Telegram Cloud Server</span>
+        </div>
+      </a>
+
+      <nav class="hidden md:flex items-center space-x-1">
+        <a href="/" class="px-3.5 py-1.5 rounded-full text-xs font-semibold transition {% if active_page == 'dashboard' %}bg-zinc-800 text-white{% else %}text-zinc-400 hover:text-white hover:bg-zinc-900{% endif %}">
+          <i class="fa-solid fa-chart-simple mr-1.5 text-purple-400"></i>Dashboard
+        </a>
+        <a href="/player" class="px-3.5 py-1.5 rounded-full text-xs font-semibold transition {% if active_page == 'player' %}bg-zinc-800 text-white{% else %}text-zinc-400 hover:text-white hover:bg-zinc-900{% endif %}">
+          <i class="fa-solid fa-play mr-1.5 text-purple-400"></i>Web Player
+        </a>
+        <a href="/media" class="px-3.5 py-1.5 rounded-full text-xs font-semibold transition {% if active_page == 'media' %}bg-zinc-800 text-white{% else %}text-zinc-400 hover:text-white hover:bg-zinc-900{% endif %}">
+          <i class="fa-solid fa-compact-disc mr-1.5 text-purple-400"></i>Media Library
+        </a>
+        <a href="/settings" class="px-3.5 py-1.5 rounded-full text-xs font-semibold transition {% if active_page == 'settings' %}bg-zinc-800 text-white{% else %}text-zinc-400 hover:text-white hover:bg-zinc-900{% endif %}">
+          <i class="fa-solid fa-gear mr-1.5 text-purple-400"></i>Settings
+        </a>
+      </nav>
+    </div>
+
+    <div class="flex items-center space-x-3">
+      <span class="hidden sm:inline-flex items-center px-2.5 py-1 rounded-full text-xs bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 font-mono">
+        <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 mr-2 animate-pulse"></span>
+        @HydroFlacBot
+      </span>
+
+      <a href="/logout" class="btn-ghost px-3.5 py-1.5 text-xs text-zinc-400 hover:text-rose-400 hover:border-rose-500/30">
+        <i class="fa-solid fa-arrow-right-from-bracket"></i>
+        <span>Sign out</span>
+      </a>
+    </div>
+  </header>
+  {% endif %}
+
+  <!-- Main Content Wrapper -->
+  <main class="flex-1">
+    {% block content %}{% endblock %}
+  </main>
+
+  {% block scripts %}{% endblock %}
+</body>
+</html>

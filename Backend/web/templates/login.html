@@ -1,0 +1,73 @@
+{% extends "base.html" %}
+
+{% block title %}Sign in - Telegram Music Server{% endblock %}
+
+{% block content %}
+<div class="min-h-screen grid place-items-center px-4 bg-[radial-gradient(ellipse_at_top,_var(--tw-gradient-stops))] from-purple-900/20 via-zinc-950 to-zinc-950">
+  <div class="w-full max-w-sm">
+    <!-- Brand -->
+    <div class="flex items-center justify-center space-x-3 mb-8">
+      <span class="w-12 h-12 rounded-2xl bg-purple-600 flex items-center justify-center text-white shadow-xl shadow-purple-500/25">
+        <i class="fa-solid fa-music text-lg"></i>
+      </span>
+      <div>
+        <h1 class="text-xl font-bold tracking-tight text-white leading-tight">TG Music</h1>
+        <p class="text-xs text-zinc-400 font-mono">Audio Cloud Streamer</p>
+      </div>
+    </div>
+
+    <!-- Login Card -->
+    <div class="glass-panel p-7 sm:p-8 shadow-2xl bg-zinc-900/80 backdrop-blur-xl border border-zinc-800">
+      <h2 class="text-lg font-bold text-white">Sign in to console</h2>
+      <p class="text-xs text-zinc-400 mt-1 mb-6">Manage Telegram channels, Subsonic API, and audio streaming.</p>
+
+      {% if error %}
+      <div class="flex items-center space-x-2.5 text-xs text-rose-400 bg-rose-500/10 border border-rose-500/25 px-3.5 py-2.5 rounded-xl mb-5">
+        <i class="fa-solid fa-circle-exclamation"></i>
+        <span>{{ error }}</span>
+      </div>
+      {% endif %}
+
+      <form method="post" action="/login" class="space-y-4">
+        <div>
+          <label class="label-caps block mb-1.5">Username</label>
+          <input type="text" name="username" required autocomplete="username" spellcheck="false"
+                 class="field px-4 py-2.5 text-sm" placeholder="admin" autofocus>
+        </div>
+
+        <div>
+          <label class="label-caps block mb-1.5">Password</label>
+          <div class="relative">
+            <input type="password" id="password" name="password" required autocomplete="current-password"
+                   class="field pl-4 pr-11 py-2.5 text-sm" placeholder="••••••••">
+            <button type="button" onclick="togglePassword()" aria-label="Toggle password"
+                    class="absolute right-3 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-white transition">
+              <i id="eyeIcon" class="fa-solid fa-eye text-xs"></i>
+            </button>
+          </div>
+        </div>
+
+        <button type="submit" class="btn-primary w-full py-2.5 mt-2 text-sm">
+          <span>Sign in</span>
+          <i class="fa-solid fa-arrow-right text-xs"></i>
+        </button>
+      </form>
+    </div>
+
+    <p class="text-center text-[11px] text-zinc-500 mt-6 font-mono">
+      Default credentials: admin / admin (configured in config.env)
+    </p>
+  </div>
+</div>
+
+<script>
+function togglePassword() {
+  const input = document.getElementById('password');
+  const icon = document.getElementById('eyeIcon');
+  const show = input.type === 'password';
+  input.type = show ? 'text' : 'password';
+  icon.classList.toggle('fa-eye', !show);
+  icon.classList.toggle('fa-eye-slash', show);
+}
+</script>
+{% endblock %}

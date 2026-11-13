@@ -8,6 +8,7 @@ StreamBot = Client(
     api_id=Config.API_ID,
     api_hash=Config.API_HASH,
     bot_token=Config.BOT_TOKEN,
+    plugins={"root": "Backend/telegram/plugins"},
     sleep_threshold=30,
     workers=6,
     max_concurrent_transmissions=10,

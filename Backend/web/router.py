@@ -1,8 +1,9 @@
 import os
 from typing import Optional
-from fastapi import APIRouter, Header, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi import APIRouter, Form, Header, HTTPException, Query, Request, Response
+from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
 from fastapi.templating import Jinja2Templates
+
 from Backend.config import Config
 from Backend.database.db import MusicDB
 from Backend.telegram import bot, scanner
@@ -11,29 +12,130 @@ from Backend.streaming.utils import guess_audio_mime, parse_range_header
 template_dir = os.path.join(os.path.dirname(__file__), "templates")
 templates = Jinja2Templates(directory=template_dir)
 
-web_router = APIRouter(tags=["Web Player"])
+web_router = APIRouter(tags=["Web Console"])
+
+
+def is_authenticated(request: Request) -> bool:
+    return bool(request.session.get("authenticated"))
+
+
+@web_router.get("/login", response_class=HTMLResponse)
+async def login_get(request: Request):
+    if is_authenticated(request):
+        return RedirectResponse(url="/", status_code=302)
+    return templates.TemplateResponse(
+        request=request,
+        name="login.html",
+        context={"is_authenticated": False, "error": None},
+    )
+
+
+@web_router.post("/login", response_class=HTMLResponse)
+async def login_post(
+    request: Request,
+    username: str = Form(...),
+    password: str = Form(...),
+):
+    valid_user = (username.strip().lower() == Config.SUBSONIC_USER.lower())
+    valid_pass = (password.strip() == Config.SUBSONIC_PASS)
+
+    if valid_user and valid_pass:
+        request.session["authenticated"] = True
+        request.session["username"] = username.strip()
+        return RedirectResponse(url="/", status_code=302)
+
+    return templates.TemplateResponse(
+        request=request,
+        name="login.html",
+        context={"is_authenticated": False, "error": "Invalid username or password."},
+        status_code=401,
+    )
+
+
+@web_router.get("/logout")
+async def logout(request: Request):
+    request.session.clear()
+    return RedirectResponse(url="/login", status_code=302)
 
 
 @web_router.get("/", response_class=HTMLResponse)
-async def home_page(request: Request):
+async def dashboard_page(request: Request):
+    if not is_authenticated(request):
+        return RedirectResponse(url="/login", status_code=302)
+
     stats = await MusicDB.get_stats()
     return templates.TemplateResponse(
-        "index.html",
-        {
-            "request": request,
+        request=request,
+        name="dashboard.html",
+        context={
+            "is_authenticated": True,
+            "active_page": "dashboard",
             "stats": stats,
             "subsonic_user": Config.SUBSONIC_USER,
-            "subsonic_port": Config.PORT,
+            "subsonic_pass": Config.SUBSONIC_PASS,
             "music_channels": Config.MUSIC_CHANNELS,
         },
     )
 
 
+@web_router.get("/player", response_class=HTMLResponse)
+async def player_page(request: Request):
+    if not is_authenticated(request):
+        return RedirectResponse(url="/login", status_code=302)
+
+    stats = await MusicDB.get_stats()
+    return templates.TemplateResponse(
+        request=request,
+        name="player.html",
+        context={
+            "is_authenticated": True,
+            "active_page": "player",
+            "stats": stats,
+            "subsonic_user": Config.SUBSONIC_USER,
+            "subsonic_pass": Config.SUBSONIC_PASS,
+            "music_channels": Config.MUSIC_CHANNELS,
+        },
+    )
+
+
+@web_router.get("/media", response_class=HTMLResponse)
+async def media_page(request: Request):
+    if not is_authenticated(request):
+        return RedirectResponse(url="/login", status_code=302)
+
+    return templates.TemplateResponse(
+        request=request,
+        name="media.html",
+        context={
+            "is_authenticated": True,
+            "active_page": "media",
+            "config": Config,
+        },
+    )
+
+
+@web_router.get("/settings", response_class=HTMLResponse)
+async def settings_page(request: Request):
+    if not is_authenticated(request):
+        return RedirectResponse(url="/login", status_code=302)
+
+    return templates.TemplateResponse(
+        request=request,
+        name="settings.html",
+        context={
+            "is_authenticated": True,
+            "active_page": "settings",
+            "config": Config,
+        },
+    )
+
+
+# --- REST API for Player ---
+
 @web_router.get("/api/tracks")
 async def api_get_tracks(album_id: Optional[str] = None):
     if album_id:
         return await MusicDB.get_tracks_by_album(album_id)
-    # Search all
     res = await MusicDB.search("", limit=100)
     return res["tracks"]
 
@@ -56,7 +158,6 @@ async def api_search(q: str = Query(...)):
 @web_router.post("/api/scan")
 async def api_trigger_scan():
     for ch in Config.MUSIC_CHANNELS:
-        # Launch background scan
         import asyncio
         asyncio.create_task(scanner.scan_channel(ch))
     return {"status": "scan_started", "channels": Config.MUSIC_CHANNELS}

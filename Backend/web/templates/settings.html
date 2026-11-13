@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+
+{% block title %}Settings - Telegram Music Server{% endblock %}
+
+{% block content %}
+<div class="max-w-4xl mx-auto px-4 lg:px-8 py-8 space-y-6">
+
+  <div>
+    <h1 class="text-2xl font-bold tracking-tight text-white">Server Settings</h1>
+    <p class="text-xs text-zinc-400 mt-1">Configuration parameters loaded from your environment.</p>
+  </div>
+
+  <div class="glass-panel p-6 bg-zinc-900/40 space-y-5">
+    <h2 class="text-sm font-bold text-white uppercase tracking-wider text-purple-400">Telegram Bot Configuration</h2>
+    
+    <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs font-mono">
+      <div class="bg-zinc-950 p-3.5 rounded-xl border border-zinc-800">
+        <span class="label-caps block mb-1">Bot Username</span>
+        <span class="text-emerald-400">@HydroFlacBot</span>
+      </div>
+
+      <div class="bg-zinc-950 p-3.5 rounded-xl border border-zinc-800">
+        <span class="label-caps block mb-1">Owner User ID</span>
+        <span class="text-zinc-200">{{ config.OWNER_ID }}</span>
+      </div>
+
+      <div class="bg-zinc-950 p-3.5 rounded-xl border border-zinc-800 sm:col-span-2">
+        <span class="label-caps block mb-1">Monitored Music Channels</span>
+        <span class="text-zinc-200">{{ config.MUSIC_CHANNELS|join(', ') }}</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="glass-panel p-6 bg-zinc-900/40 space-y-5">
+    <h2 class="text-sm font-bold text-white uppercase tracking-wider text-purple-400">Subsonic API Credentials</h2>
+    
+    <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs font-mono">
+      <div class="bg-zinc-950 p-3.5 rounded-xl border border-zinc-800">
+        <span class="label-caps block mb-1">Subsonic Username</span>
+        <span class="text-zinc-200">{{ config.SUBSONIC_USER }}</span>
+      </div>
+
+      <div class="bg-zinc-950 p-3.5 rounded-xl border border-zinc-800">
+        <span class="label-caps block mb-1">Public Server URL</span>
+        <span class="text-purple-300">https://music.example.com/rest</span>
+      </div>
+    </div>
+  </div>
+
+</div>
+{% endblock %}

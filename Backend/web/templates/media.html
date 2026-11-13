@@ -1,0 +1,113 @@
+{% extends "base.html" %}
+
+{% block title %}Media Library - Telegram Music Server{% endblock %}
+
+{% block content %}
+<div class="max-w-7xl mx-auto px-4 lg:px-8 py-8 space-y-6">
+
+  <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+    <div>
+      <h1 class="text-2xl font-bold tracking-tight text-white">Media Library</h1>
+      <p class="text-xs text-zinc-400 mt-1">Browse and search all tracks indexed from your Telegram channels.</p>
+    </div>
+
+    <div class="w-full sm:w-80 relative">
+      <i class="fa-solid fa-magnifying-glass absolute left-3 top-2.5 text-zinc-500 text-xs"></i>
+      <input id="media-search" type="text" placeholder="Search by title, artist, or album..."
+             class="field pl-8 pr-4 py-2 text-xs">
+    </div>
+  </div>
+
+  <div class="glass-panel overflow-hidden bg-zinc-900/40">
+    <table class="w-full text-left text-xs text-zinc-400">
+      <thead class="bg-zinc-900/80 uppercase text-[10px] text-zinc-500 border-b border-zinc-800">
+        <tr>
+          <th class="py-3 px-4 w-12 text-center">#</th>
+          <th class="py-3 px-4">Title</th>
+          <th class="py-3 px-4">Artist</th>
+          <th class="py-3 px-4">Album</th>
+          <th class="py-3 px-4 text-center">Format</th>
+          <th class="py-3 px-4 text-right">Size</th>
+          <th class="py-3 px-4 text-right">Duration</th>
+          <th class="py-3 px-4 text-center w-24">Actions</th>
+        </tr>
+      </thead>
+      <tbody id="media-table-body" class="divide-y divide-zinc-800/40">
+        <tr>
+          <td colspan="8" class="text-center py-10 text-zinc-500">Loading library...</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+</div>
+
+<script>
+let allTracks = [];
+
+function fmtTime(s) {
+  if (!s || isNaN(s)) return "0:00";
+  const m = Math.floor(s/60);
+  const sec = Math.floor(s%60);
+  return `${m}:${sec < 10 ? '0' : ''}${sec}`;
+}
+
+function renderMedia(tracks) {
+  const tbody = document.getElementById("media-table-body");
+  if (!tracks.length) {
+    tbody.innerHTML = `<tr><td colspan="8" class="text-center py-10 text-zinc-500">No tracks match your query.</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = "";
+  tracks.forEach((t, i) => {
+    const tr = document.createElement("tr");
+    tr.className = "hover:bg-zinc-800/30 transition";
+    const sizeMb = (t.size / (1024*1024)).toFixed(1);
+    const fmt = (t.suffix || 'mp3').toUpperCase();
+    const isFlac = fmt === 'FLAC';
+    tr.innerHTML = `
+      <td class="py-3 px-4 text-center font-mono text-zinc-500">${i + 1}</td>
+      <td class="py-3 px-4 font-medium text-white flex items-center space-x-2.5">
+        <img src="/rest/getCoverArt?id=${t.id}" class="w-8 h-8 rounded bg-zinc-800 object-cover" onerror="this.src='/rest/getCoverArt?id=default'">
+        <span class="truncate max-w-xs">${t.title}</span>
+      </td>
+      <td class="py-3 px-4 text-zinc-300 truncate max-w-[150px]">${t.artist_name || 'Unknown'}</td>
+      <td class="py-3 px-4 text-zinc-400 truncate max-w-[150px]">${t.album_name || 'Singles'}</td>
+      <td class="py-3 px-4 text-center">
+        <span class="px-2 py-0.5 rounded text-[10px] font-mono ${isFlac ? 'bg-purple-500/20 text-purple-300 border border-purple-500/30' : 'bg-zinc-800 text-zinc-400'}">${fmt}</span>
+      </td>
+      <td class="py-3 px-4 text-right font-mono text-zinc-400">${sizeMb} MB</td>
+      <td class="py-3 px-4 text-right font-mono text-zinc-400">${fmtTime(t.duration)}</td>
+      <td class="py-3 px-4 text-center">
+        <a href="/api/stream/${t.id}" target="_blank" class="text-purple-400 hover:text-purple-300 font-medium text-[11px]" title="Stream directly">
+          <i class="fa-solid fa-arrow-up-right-from-square"></i> Stream
+        </a>
+      </td>
+    `;
+    tbody.appendChild(tr);
+  });
+}
+
+async function loadAll() {
+  const res = await fetch("/api/tracks");
+  allTracks = await res.json();
+  renderMedia(allTracks);
+}
+
+document.getElementById("media-search").addEventListener("input", (e) => {
+  const q = e.target.value.toLowerCase().trim();
+  if (!q) {
+    renderMedia(allTracks);
+    return;
+  }
+  const filtered = allTracks.filter(t =>
+    (t.title && t.title.toLowerCase().includes(q)) ||
+    (t.artist_name && t.artist_name.toLowerCase().includes(q)) ||
+    (t.album_name && t.album_name.toLowerCase().includes(q))
+  );
+  renderMedia(filtered);
+});
+
+loadAll();
+</script>
+{% endblock %}
