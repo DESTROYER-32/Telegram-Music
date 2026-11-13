@@ -1,0 +1,72 @@
+# 🎵 Telegram Music Server
+
+A high-performance, self-hosted **Telegram Music Streaming Server** built with **FastAPI**, **Kurigram**, and **MongoDB**, featuring full **OpenSubsonic API** compatibility and an embedded modern **Web Audio Player**.
+
+Turn any Telegram channel into an unlimited cloud music library and stream your FLACs, MP3s, and M4As to your phone, desktop, or browser with instant seeking.
+
+---
+
+## ✨ Key Features
+
+* **⚡ Direct Telegram Streaming:** Streams audio chunks directly from Telegram Data Centers on demand using MTProto byte ranges (`HTTP 206 Partial Content`). No downloading files to disk before playback.
+* **🎧 OpenSubsonic API Compatible:** Connect modern music apps like:
+  * **Android:** [Symfonium](https://symfonium.app/), Ultrasonic, DSub
+  * **iOS:** [Amperfy](https://github.com/BLeeEZ/amperfy), play:Sub, SubStreamer
+  * **Desktop:** [Feishin](https://github.com/jeffvli/feishin), [Supersonic](https://github.com/dweomer/supersonic), Strawberry
+  * Features supported: Offline caching, gapless playback, album art, search, scrobbling.
+* **🌐 Built-in Web Player:** Sleek, modern dark-mode web audio player with queue management, live search, volume controls, and seekbar.
+* **🔄 Live Auto-Indexing:** Monitors Telegram channels in real-time. Whenever a new song or album is forwarded or posted, it gets indexed automatically.
+* **🏷️ Smart Metadata:** Extracts title, artist, album, duration, and embedded cover art directly from Telegram audio headers and filenames.
+* **🐳 Docker Ready:** One-click deployment with `docker compose`.
+
+---
+
+## 🚀 Quick Start
+
+### 1. Clone & Configure
+
+```bash
+cd /home/ubuntu/Development/Telegram-Music
+cp sample_config.env config.env
+```
+
+Edit `config.env` with your credentials:
+```env
+API_ID=1234567
+API_HASH="your_telegram_api_hash"
+BOT_TOKEN="123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11"
+OWNER_ID=123456789
+MUSIC_CHANNELS="-1001234567890"
+DATABASE_URL=""
+PORT=8080
+SUBSONIC_USER="admin"
+SUBSONIC_PASS="admin"
+```
+
+> **Note:** Add your Telegram Bot to your music channel as an administrator (or member with read messages permission).
+
+### 2. Run with Docker Compose
+
+```bash
+docker compose up -d
+```
+
+### 3. Or Run with Local Python
+
+```bash
+pip install -r requirements.txt
+python -m Backend
+```
+
+Open `http://localhost:8080` in your browser.
+
+---
+
+## 📱 Connecting Subsonic Apps (e.g. Symfonium / Feishin)
+
+In any Subsonic client:
+1. **Server URL:** `http://<your-server-ip>:8080/rest` (or your domain/reverse proxy)
+2. **Username:** `admin` (or whatever is set in `config.env`)
+3. **Password:** `admin` (or whatever is set in `config.env`)
+
+Enjoy your private, unlimited cloud music library!

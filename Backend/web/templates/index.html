@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Telegram Music Player</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="stylesheet" href="/static/css/app.css">
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+</head>
+<body class="bg-zinc-950 text-zinc-100 flex h-screen overflow-hidden font-sans select-none">
+
+  <!-- Sidebar -->
+  <aside class="w-64 bg-zinc-900 flex flex-col justify-between border-r border-zinc-800 p-4">
+    <div>
+      <div class="flex items-center space-x-3 px-2 mb-8">
+        <div class="w-10 h-10 rounded-xl bg-purple-600 flex items-center justify-center text-white shadow-lg shadow-purple-500/20">
+          <i class="fa-solid fa-music text-xl"></i>
+        </div>
+        <div>
+          <h1 class="font-bold text-lg leading-tight tracking-wide">TG Music</h1>
+          <p class="text-xs text-zinc-400">Telegram Cloud Stream</p>
+        </div>
+      </div>
+
+      <nav class="space-y-1">
+        <button id="nav-tracks" class="nav-btn active w-full flex items-center space-x-3 px-3 py-2.5 rounded-lg text-sm font-medium transition">
+          <i class="fa-solid fa-compact-disc w-5 text-center text-purple-400"></i>
+          <span>Tracks</span>
+        </button>
+        <button id="nav-artists" class="nav-btn w-full flex items-center space-x-3 px-3 py-2.5 rounded-lg text-sm font-medium text-zinc-400 hover:text-white transition">
+          <i class="fa-solid fa-user-group w-5 text-center"></i>
+          <span>Artists</span>
+        </button>
+        <button id="nav-albums" class="nav-btn w-full flex items-center space-x-3 px-3 py-2.5 rounded-lg text-sm font-medium text-zinc-400 hover:text-white transition">
+          <i class="fa-solid fa-record-vinyl w-5 text-center"></i>
+          <span>Albums</span>
+        </button>
+      </nav>
+
+      <div class="mt-8 px-2">
+        <div class="text-xs font-semibold uppercase tracking-wider text-zinc-500 mb-3">Library Stats</div>
+        <div class="bg-zinc-950/60 p-3 rounded-lg border border-zinc-800/80 space-y-2 text-xs">
+          <div class="flex justify-between text-zinc-400">
+            <span>Total Tracks:</span>
+            <span class="text-zinc-200 font-semibold" id="stat-tracks">{{ stats.tracks }}</span>
+          </div>
+          <div class="flex justify-between text-zinc-400">
+            <span>Artists:</span>
+            <span class="text-zinc-200 font-semibold" id="stat-artists">{{ stats.artists }}</span>
+          </div>
+          <div class="flex justify-between text-zinc-400">
+            <span>Albums:</span>
+            <span class="text-zinc-200 font-semibold" id="stat-albums">{{ stats.albums }}</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="space-y-2">
+      <button id="btn-scan" class="w-full bg-zinc-800 hover:bg-zinc-700 text-zinc-200 hover:text-white text-xs font-medium py-2 px-3 rounded-lg border border-zinc-700/60 flex items-center justify-center space-x-2 transition">
+        <i class="fa-solid fa-rotate"></i>
+        <span>Scan Channels</span>
+      </button>
+
+      <button id="btn-subsonic-modal" class="w-full bg-purple-600/20 hover:bg-purple-600/30 text-purple-300 text-xs font-medium py-2 px-3 rounded-lg border border-purple-500/30 flex items-center justify-center space-x-2 transition">
+        <i class="fa-solid fa-mobile-screen"></i>
+        <span>Subsonic Apps</span>
+      </button>
+    </div>
+  </aside>
+
+  <!-- Main Area -->
+  <main class="flex-1 flex flex-col min-w-0 bg-gradient-to-b from-zinc-900 to-zinc-950 overflow-hidden">
+    <!-- Top Search Bar -->
+    <header class="h-16 border-b border-zinc-800/80 px-6 flex items-center justify-between">
+      <div class="relative w-96">
+        <i class="fa-solid fa-magnifying-glass absolute left-3 top-3 text-zinc-400 text-sm"></i>
+        <input id="search-input" type="text" placeholder="Search FLACs, MP3s, artists, albums..."
+               class="w-full bg-zinc-900/90 text-sm pl-9 pr-4 py-2 rounded-full border border-zinc-700/60 focus:outline-none focus:border-purple-500 transition text-zinc-200 placeholder-zinc-500">
+      </div>
+      <div class="flex items-center space-x-3 text-xs text-zinc-400">
+        <span class="inline-flex items-center px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+          <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 mr-1.5 animate-pulse"></span>
+          Direct Telegram Stream
+        </span>
+      </div>
+    </header>
+
+    <!-- Scrollable Content View -->
+    <div id="content-container" class="flex-1 overflow-y-auto p-6 space-y-4">
+      <div class="flex items-center justify-between mb-2">
+        <h2 id="view-title" class="text-xl font-bold tracking-tight text-white">All Tracks</h2>
+      </div>
+
+      <div class="overflow-hidden rounded-xl border border-zinc-800/60 bg-zinc-900/30">
+        <table class="w-full text-left text-sm text-zinc-400">
+          <thead class="bg-zinc-900/80 text-xs uppercase text-zinc-500 border-b border-zinc-800/60">
+            <tr>
+              <th scope="col" class="py-3 px-4 w-12 text-center">#</th>
+              <th scope="col" class="py-3 px-4">Title</th>
+              <th scope="col" class="py-3 px-4">Artist</th>
+              <th scope="col" class="py-3 px-4">Album</th>
+              <th scope="col" class="py-3 px-4 w-24 text-center">Format</th>
+              <th scope="col" class="py-3 px-4 w-24 text-right">Duration</th>
+            </tr>
+          </thead>
+          <tbody id="track-table-body" class="divide-y divide-zinc-800/40">
+            <!-- Dynamically populated -->
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Bottom Audio Player -->
+    <footer class="h-24 bg-zinc-900 border-t border-zinc-800 px-6 flex items-center justify-between select-none">
+      <!-- Currently Playing Info -->
+      <div class="flex items-center space-x-4 w-1/4 min-w-[200px]">
+        <img id="now-cover" src="/rest/getCoverArt?id=default" class="w-14 h-14 rounded-lg bg-zinc-800 object-cover shadow border border-zinc-700/50" alt="Cover">
+        <div class="truncate">
+          <div id="now-title" class="text-sm font-semibold text-white truncate">Select a track</div>
+          <div id="now-artist" class="text-xs text-zinc-400 truncate">No artist</div>
+        </div>
+      </div>
+
+      <!-- Controls & Progress -->
+      <div class="flex flex-col items-center w-2/4 max-w-xl">
+        <div class="flex items-center space-x-6 mb-2">
+          <button id="btn-shuffle" class="text-zinc-400 hover:text-white transition text-sm"><i class="fa-solid fa-shuffle"></i></button>
+          <button id="btn-prev" class="text-zinc-300 hover:text-white transition text-lg"><i class="fa-solid fa-backward-step"></i></button>
+          <button id="btn-play" class="w-10 h-10 rounded-full bg-white text-black flex items-center justify-center hover:scale-105 transition shadow-lg">
+            <i id="play-icon" class="fa-solid fa-play ml-0.5"></i>
+          </button>
+          <button id="btn-next" class="text-zinc-300 hover:text-white transition text-lg"><i class="fa-solid fa-forward-step"></i></button>
+          <button id="btn-repeat" class="text-zinc-400 hover:text-white transition text-sm"><i class="fa-solid fa-repeat"></i></button>
+        </div>
+
+        <div class="w-full flex items-center space-x-3 text-xs text-zinc-400">
+          <span id="time-current">0:00</span>
+          <div id="progress-bar-container" class="relative flex-1 h-1.5 bg-zinc-700/60 rounded-full cursor-pointer group">
+            <div id="progress-bar" class="absolute top-0 left-0 h-full bg-purple-500 rounded-full group-hover:bg-purple-400 w-0"></div>
+          </div>
+          <span id="time-total">0:00</span>
+        </div>
+      </div>
+
+      <!-- Volume & Extra -->
+      <div class="flex items-center justify-end space-x-3 w-1/4">
+        <button id="btn-mute" class="text-zinc-400 hover:text-white text-sm"><i id="vol-icon" class="fa-solid fa-volume-high"></i></button>
+        <input id="volume-slider" type="range" min="0" max="1" step="0.01" value="1"
+               class="w-24 h-1.5 bg-zinc-700 rounded-full appearance-none cursor-pointer accent-purple-500">
+      </div>
+    </footer>
+  </main>
+
+  <!-- Subsonic Connection Modal -->
+  <div id="subsonic-modal" class="fixed inset-0 bg-black/70 backdrop-blur-sm hidden flex items-center justify-center z-50 p-4">
+    <div class="bg-zinc-900 border border-zinc-800 rounded-2xl max-w-lg w-full p-6 space-y-4 shadow-2xl">
+      <div class="flex items-center justify-between border-b border-zinc-800 pb-3">
+        <h3 class="text-lg font-bold text-white flex items-center space-x-2">
+          <i class="fa-solid fa-mobile-screen text-purple-400"></i>
+          <span>Connect Subsonic Mobile & Desktop Apps</span>
+        </h3>
+        <button id="btn-close-modal" class="text-zinc-400 hover:text-white"><i class="fa-solid fa-xmark text-lg"></i></button>
+      </div>
+
+      <p class="text-xs text-zinc-400 leading-relaxed">
+        You can connect <b class="text-zinc-200">Symfonium</b> (Android), <b class="text-zinc-200">Amperfy</b> (iOS), or <b class="text-zinc-200">Feishin</b> (Desktop) to stream your Telegram FLAC library with offline caching and background playback!
+      </p>
+
+      <div class="bg-zinc-950 p-4 rounded-xl border border-zinc-800 space-y-2 text-xs font-mono">
+        <div class="flex justify-between">
+          <span class="text-zinc-500">Server URL:</span>
+          <span class="text-purple-300 font-semibold" id="subsonic-url">http://&lt;your-ip&gt;:{{ subsonic_port }}/rest</span>
+        </div>
+        <div class="flex justify-between">
+          <span class="text-zinc-500">Username:</span>
+          <span class="text-zinc-200">{{ subsonic_user }}</span>
+        </div>
+        <div class="flex justify-between">
+          <span class="text-zinc-500">Password:</span>
+          <span class="text-zinc-200">admin (or set in config.env)</span>
+        </div>
+      </div>
+
+      <div class="text-right">
+        <button id="btn-modal-ok" class="bg-purple-600 hover:bg-purple-500 text-white text-xs px-4 py-2 rounded-lg font-medium transition">Got it</button>
+      </div>
+    </div>
+  </div>
+
+  <audio id="audio-engine" preload="auto"></audio>
+  <script src="/static/js/app.js"></script>
+</body>
+</html>

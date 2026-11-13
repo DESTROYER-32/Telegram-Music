@@ -1,0 +1,28 @@
+/* Custom styles for Telegram Music Player */
+.nav-btn.active {
+  background-color: rgb(39 39 42);
+  color: #fff;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #27272a;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #3f3f46;
+}
+
+.playing-row {
+  background-color: rgba(168, 85, 247, 0.12) !important;
+  color: #c084fc !important;
+}

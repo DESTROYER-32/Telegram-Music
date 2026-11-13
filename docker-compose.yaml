@@ -1,0 +1,23 @@
+version: "3.8"
+
+services:
+  telegram-music:
+    build: .
+    container_name: telegram-music
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    env_file:
+      - config.env
+    depends_on:
+      - mongo
+
+  mongo:
+    image: mongo:7.0
+    container_name: telegram-music-mongo
+    restart: unless-stopped
+    volumes:
+      - mongo_data:/data/db
+
+volumes:
+  mongo_data:
