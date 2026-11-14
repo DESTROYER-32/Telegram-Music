@@ -104,11 +104,13 @@ class AudioStreamer:
         message_id: int,
         start_byte: int,
         end_byte: int,
+        stream_id: Optional[str] = None,
     ) -> AsyncGenerator[bytes, None]:
         """
         Streams a byte range [start_byte, end_byte] (inclusive) directly from Telegram's DC.
         """
         from Backend.telegram.clients import select_best_client, work_loads
+        from Backend.streaming.analytics import StreamMonitor
 
         file_id = await self.get_file_properties(chat_id, message_id)
         c_idx, c_client = select_best_client(file_id.dc_id)
@@ -205,9 +207,21 @@ class AudioStreamer:
 
                 if slice_data:
                     bytes_sent += len(slice_data)
+                    if stream_id:
+                        StreamMonitor.update_stream_progress(
+                            stream_id,
+                            len(slice_data),
+                            dc_id=file_id.dc_id,
+                            bot_index=c_idx,
+                        )
                     yield slice_data
         finally:
             work_loads[c_idx] = max(0, work_loads.get(c_idx, 1) - 1)
             stop_event.set()
             if not producer_task.done():
                 producer_task.cancel()
+            if stream_id:
+                StreamMonitor.finish_stream(
+                    stream_id,
+                    reason="completed" if bytes_sent >= total_req_bytes else "disconnected",
+                )

@@ -5,6 +5,12 @@ from Backend.config import Config
 from Backend.database.db import MusicDB
 from Backend.logger import LOGGER
 from Backend.telegram import bot
+from Backend.streaming.analytics import (
+    StreamMonitor,
+    detect_client_app,
+    detect_client_device,
+    extract_client_ip,
+)
 from Backend.streaming.utils import guess_audio_mime, parse_range_header
 from Backend.subsonic.auth import verify_subsonic_auth
 
@@ -599,11 +605,29 @@ async def stream_song(
     if request.method == "HEAD":
         return Response(status_code=206 if range_header else 200, headers=headers)
 
+    client_ip = extract_client_ip(request)
+    client_name = detect_client_app(
+        user_agent=request.headers.get("user-agent", ""),
+        query_client=params.get("c", ""),
+    )
+    client_device = detect_client_device(request.headers.get("user-agent", ""))
+
+    stream_id = StreamMonitor.create_stream_session(
+        track=track,
+        client_ip=client_ip,
+        client_name=client_name,
+        client_device=client_device,
+        range_start=start,
+        range_end=end,
+        total_size=file_size,
+    )
+
     generator = bot.streamer.stream_range(
         chat_id=track["channel_id"],
         message_id=track["message_id"],
         start_byte=start,
         end_byte=end,
+        stream_id=stream_id,
     )
 
     status_code = 206 if range_header else 200

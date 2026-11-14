@@ -25,6 +25,9 @@ async def init_db():
         await _db.artists.create_index([("name", 1)], unique=True)
         await _db.albums.create_index([("title", 1), ("artist_id", 1)], unique=True)
         await _db.channels.create_index([("channel_id", 1)], unique=True)
+        await _db.playback_history.create_index([("timestamp", -1)])
+        await _db.playback_history.create_index([("track_id", 1)])
+        await _db.tracks.create_index([("play_count", -1)])
 
         # Seed initial channels from Config if collection is empty
         channel_count = await _db.channels.count_documents({})
@@ -268,3 +271,113 @@ class MusicDB:
         clean["updated_at"] = time.time()
         await _db.settings.update_one({"_id": "app_settings"}, {"$set": clean}, upsert=True)
         return await MusicDB.get_settings()
+
+    # --- Playback Telemetry & History ---
+
+    @staticmethod
+    async def record_playback(session: Dict[str, Any]) -> None:
+        """Record completed stream session into history and increment play counts."""
+        now = time.time()
+        track_id = session.get("track_id")
+        history_doc = {
+            "stream_id": session.get("stream_id"),
+            "track_id": track_id,
+            "title": session.get("title"),
+            "artist_name": session.get("artist_name"),
+            "album_name": session.get("album_name"),
+            "suffix": session.get("suffix"),
+            "bitrate": session.get("bitrate"),
+            "client_name": session.get("client_name"),
+            "client_device": session.get("client_device"),
+            "client_ip": session.get("client_ip"),
+            "bytes_streamed": session.get("bytes_streamed", 0),
+            "duration": session.get("duration", 0),
+            "dc_id": session.get("dc_id"),
+            "bot_index": session.get("bot_index", 0),
+            "avg_mbps": session.get("avg_mbps", 0.0),
+            "status": session.get("status", "completed"),
+            "timestamp": now,
+        }
+        await _db.playback_history.insert_one(history_doc)
+
+        if track_id:
+            await _db.tracks.update_one(
+                {"id": track_id},
+                {
+                    "$inc": {"play_count": 1, "bytes_served": session.get("bytes_streamed", 0)},
+                    "$set": {"last_played_at": now},
+                },
+            )
+
+    @staticmethod
+    async def get_analytics_summary() -> Dict[str, Any]:
+        """Aggregate telemetry stats: today's streams, total bandwidth, top tracks/artists."""
+        from datetime import datetime, timezone
+
+        now = datetime.now(timezone.utc)
+        midnight_today = datetime(now.year, now.month, now.day, tzinfo=timezone.utc).timestamp()
+
+        # Count today's streams
+        today_streams = await _db.playback_history.count_documents({"timestamp": {"$gte": midnight_today}})
+        total_history = await _db.playback_history.count_documents({})
+
+        # Aggregate bandwidth
+        bandwidth_pipeline = [
+            {"$group": {
+                "_id": None,
+                "total_bytes": {"$sum": "$bytes_streamed"},
+                "today_bytes": {
+                    "$sum": {
+                        "$cond": [{"$gte": ["$timestamp", midnight_today]}, "$bytes_streamed", 0]
+                    }
+                }
+            }}
+        ]
+        bw_res = await _db.playback_history.aggregate(bandwidth_pipeline).to_list(1)
+        total_bytes = bw_res[0]["total_bytes"] if bw_res else 0
+        today_bytes = bw_res[0]["today_bytes"] if bw_res else 0
+
+        # Top 5 tracks by play_count
+        top_tracks_cursor = _db.tracks.find(
+            {"play_count": {"$gt": 0}},
+            {"_id": 0, "id": 1, "title": 1, "artist_name": 1, "album_name": 1, "suffix": 1, "play_count": 1}
+        ).sort("play_count", -1).limit(5)
+        top_tracks = await top_tracks_cursor.to_list(5)
+
+        # Top 5 artists by aggregated play_count
+        top_artists_pipeline = [
+            {"$match": {"play_count": {"$gt": 0}}},
+            {"$group": {
+                "_id": "$artist_name",
+                "total_plays": {"$sum": "$play_count"},
+                "track_count": {"$sum": 1}
+            }},
+            {"$sort": {"total_plays": -1}},
+            {"$limit": 5}
+        ]
+        top_artists_res = await _db.tracks.aggregate(top_artists_pipeline).to_list(5)
+        top_artists = [
+            {"name": item["_id"], "plays": item["total_plays"], "tracks": item["track_count"]}
+            for item in top_artists_res
+        ]
+
+        # Client breakdown
+        client_pipeline = [
+            {"$group": {"_id": "$client_name", "count": {"$sum": 1}}},
+            {"$sort": {"count": -1}},
+            {"$limit": 5}
+        ]
+        client_res = await _db.playback_history.aggregate(client_pipeline).to_list(5)
+        clients = [{"client": item["_id"] or "Unknown", "count": item["count"]} for item in client_res]
+
+        return {
+            "today_streams": today_streams,
+            "total_streams": total_history,
+            "today_bytes": today_bytes,
+            "today_mb": round(today_bytes / (1024 * 1024), 2),
+            "total_bytes": total_bytes,
+            "total_gb": round(total_bytes / (1024 * 1024 * 1024), 3),
+            "top_tracks": top_tracks,
+            "top_artists": top_artists,
+            "clients": clients,
+        }

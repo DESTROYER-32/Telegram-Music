@@ -7,6 +7,12 @@ from fastapi.templating import Jinja2Templates
 from Backend.config import Config
 from Backend.database.db import MusicDB
 from Backend.telegram import bot, scanner
+from Backend.streaming.analytics import (
+    StreamMonitor,
+    detect_client_app,
+    detect_client_device,
+    extract_client_ip,
+)
 from Backend.streaming.utils import guess_audio_mime, parse_range_header
 
 template_dir = os.path.join(os.path.dirname(__file__), "templates")
@@ -292,12 +298,49 @@ async def api_stream_audio(
     if request.method == "HEAD":
         return Response(status_code=206 if range_header else 200, headers=headers)
 
+    client_ip = extract_client_ip(request)
+    client_name = detect_client_app(user_agent=request.headers.get("user-agent", ""))
+    client_device = detect_client_device(request.headers.get("user-agent", ""))
+
+    stream_id = StreamMonitor.create_stream_session(
+        track=track,
+        client_ip=client_ip,
+        client_name=client_name,
+        client_device=client_device,
+        range_start=start,
+        range_end=end,
+        total_size=file_size,
+    )
+
     generator = bot.streamer.stream_range(
         chat_id=track["channel_id"],
         message_id=track["message_id"],
         start_byte=start,
         end_byte=end,
+        stream_id=stream_id,
     )
 
     status_code = 206 if range_header else 200
     return StreamingResponse(generator, status_code=status_code, headers=headers)
+
+
+# --- Live Stream Monitor & Telemetry Endpoints ---
+
+@web_router.get("/api/streams/active")
+async def api_get_active_streams():
+    """Return list of real-time active audio streams."""
+    return StreamMonitor.get_active_streams()
+
+
+@web_router.get("/api/streams/recent")
+async def api_get_recent_streams(limit: int = 15):
+    """Return recently finished or disconnected playback sessions."""
+    return StreamMonitor.get_recent_streams(limit=limit)
+
+
+@web_router.get("/api/analytics/summary")
+async def api_get_analytics_summary():
+    """Return aggregated audio playback analytics and bandwidth stats."""
+    summary = await MusicDB.get_analytics_summary()
+    summary["active_streams_count"] = len(StreamMonitor.get_active_streams())
+    return summary

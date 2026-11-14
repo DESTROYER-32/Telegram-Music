@@ -11,10 +11,10 @@
       <h1 class="text-2xl font-bold tracking-tight text-white flex items-center space-x-3">
         <span>Audio Server Dashboard</span>
         <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-mono bg-purple-500/10 text-purple-400 border border-purple-500/20">
-          v1.0.0
+          v1.1.0 • Hi-Fi Engine
         </span>
       </h1>
-      <p class="text-xs text-zinc-400 mt-1">High-Res FLAC & MP3 streaming directly from Telegram channels.</p>
+      <p class="text-xs text-zinc-400 mt-1">High-Res FLAC & MP3 streaming directly from Telegram channels with live telemetry.</p>
     </div>
 
     <div class="flex items-center space-x-3">
@@ -55,27 +55,112 @@
 
     <div class="glass-panel p-5 bg-zinc-900/40">
       <div class="flex items-center justify-between">
-        <span class="label-caps">Albums</span>
-        <span class="w-8 h-8 rounded-lg bg-pink-500/10 text-pink-400 flex items-center justify-center text-xs">
-          <i class="fa-solid fa-record-vinyl"></i>
+        <span class="label-caps">Active Listeners</span>
+        <span class="w-8 h-8 rounded-lg bg-emerald-500/10 text-emerald-400 flex items-center justify-center text-xs">
+          <i class="fa-solid fa-headphones"></i>
         </span>
       </div>
-      <div class="text-2xl font-bold text-white mt-2 font-mono">{{ stats.albums }}</div>
-      <p class="text-[11px] text-zinc-500 mt-1">Releases & Singles</p>
+      <div class="text-2xl font-bold text-white mt-2 font-mono flex items-center space-x-2">
+        <span id="stat-active-listeners">0</span>
+        <span id="stat-live-pulse" class="hidden w-2.5 h-2.5 rounded-full bg-emerald-400 animate-ping"></span>
+      </div>
+      <p class="text-[11px] text-emerald-400 mt-1 flex items-center">
+        <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 mr-1.5"></span>
+        <span id="stat-live-label">Standby</span>
+      </p>
     </div>
 
     <div class="glass-panel p-5 bg-zinc-900/40">
       <div class="flex items-center justify-between">
-        <span class="label-caps">Telegram Channels</span>
-        <span class="w-8 h-8 rounded-lg bg-emerald-500/10 text-emerald-400 flex items-center justify-center text-xs">
-          <i class="fa-solid fa-tower-broadcast"></i>
+        <span class="label-caps">Streamed Today</span>
+        <span class="w-8 h-8 rounded-lg bg-pink-500/10 text-pink-400 flex items-center justify-center text-xs">
+          <i class="fa-solid fa-bolt"></i>
         </span>
       </div>
-      <div class="text-2xl font-bold text-white mt-2 font-mono">{{ music_channels|length }}</div>
-      <p class="text-[11px] text-emerald-400 mt-1 flex items-center">
-        <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 mr-1.5"></span>
-        Active Watcher
-      </p>
+      <div class="text-2xl font-bold text-white mt-2 font-mono" id="stat-streamed-today">0 MB</div>
+      <p class="text-[11px] text-zinc-500 mt-1" id="stat-today-plays">0 playback sessions</p>
+    </div>
+  </div>
+
+  <!-- Live Stream Monitor / "Now Playing" Section -->
+  <div class="space-y-4">
+    <div class="flex items-center justify-between">
+      <div class="flex items-center space-x-2.5">
+        <div class="relative flex items-center justify-center">
+          <span class="w-3 h-3 rounded-full bg-purple-500 animate-ping opacity-75"></span>
+          <span class="w-2 h-2 rounded-full bg-purple-400 absolute"></span>
+        </div>
+        <h2 class="text-base font-bold text-white tracking-wide">Live Stream Monitor & Audio Telemetry</h2>
+      </div>
+      <div class="flex items-center space-x-2 text-xs text-zinc-400">
+        <span class="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-mono bg-zinc-800 text-zinc-300 border border-zinc-700">
+          <i class="fa-solid fa-arrows-rotate mr-1 text-purple-400 animate-spin" style="animation-duration: 4s;"></i>
+          Polling 2.5s
+        </span>
+      </div>
+    </div>
+
+    <!-- Active Streams Grid / Standby Banner -->
+    <div id="active-streams-container" class="space-y-3">
+      <!-- Injected by JavaScript -->
+      <div class="glass-panel p-6 bg-zinc-900/30 border border-zinc-800/80 text-center py-10 space-y-2">
+        <div class="w-12 h-12 rounded-full bg-zinc-800/80 text-zinc-500 flex items-center justify-center mx-auto text-lg">
+          <i class="fa-solid fa-compact-disc"></i>
+        </div>
+        <h3 class="text-sm font-semibold text-zinc-300">No Active Audio Streams</h3>
+        <p class="text-xs text-zinc-500 max-w-md mx-auto">
+          Start playback on <b>Symfonium</b>, <b>Feishin</b>, or the <b>Web Player</b> to monitor live bitrate, DC worker routing, and instantaneous transfer telemetry.
+        </p>
+      </div>
+    </div>
+  </div>
+
+  <!-- Telemetry Analytics & Top Content Grid -->
+  <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+    <!-- Top Streamed Tracks -->
+    <div class="glass-panel p-5 bg-zinc-900/40 space-y-4">
+      <div class="flex items-center justify-between border-b border-zinc-800 pb-3">
+        <h3 class="text-sm font-semibold text-white flex items-center space-x-2">
+          <i class="fa-solid fa-ranking-star text-purple-400 text-xs"></i>
+          <span>Top Streamed Tracks</span>
+        </h3>
+        <span class="text-[10px] font-mono uppercase text-zinc-500">All-time</span>
+      </div>
+      <div id="top-tracks-list" class="space-y-2.5 text-xs">
+        <div class="text-center py-6 text-zinc-500">Loading top tracks...</div>
+      </div>
+    </div>
+
+    <!-- Client Breakdown & Bandwidth -->
+    <div class="glass-panel p-5 bg-zinc-900/40 space-y-4">
+      <div class="flex items-center justify-between border-b border-zinc-800 pb-3">
+        <h3 class="text-sm font-semibold text-white flex items-center space-x-2">
+          <i class="fa-solid fa-network-wired text-blue-400 text-xs"></i>
+          <span>Subsonic Clients & Usage</span>
+        </h3>
+        <span class="text-[10px] font-mono uppercase text-zinc-500">Distribution</span>
+      </div>
+      <div id="clients-breakdown-list" class="space-y-2.5 text-xs">
+        <div class="text-center py-6 text-zinc-500">Loading client telemetry...</div>
+      </div>
+      <div class="pt-2 border-t border-zinc-800/60 flex items-center justify-between text-xs text-zinc-400">
+        <span>Lifetime Bandwidth</span>
+        <span class="font-mono text-purple-300 font-semibold" id="stat-total-gb">0.00 GB</span>
+      </div>
+    </div>
+
+    <!-- Recent Stream Log Ticker -->
+    <div class="glass-panel p-5 bg-zinc-900/40 space-y-4">
+      <div class="flex items-center justify-between border-b border-zinc-800 pb-3">
+        <h3 class="text-sm font-semibold text-white flex items-center space-x-2">
+          <i class="fa-solid fa-clock-rotate-left text-pink-400 text-xs"></i>
+          <span>Recent Stream History</span>
+        </h3>
+        <span class="text-[10px] font-mono uppercase text-zinc-500">Live Buffer</span>
+      </div>
+      <div id="recent-streams-list" class="space-y-2.5 text-xs overflow-y-auto max-h-[220px] pr-1">
+        <div class="text-center py-6 text-zinc-500">No completed streams yet.</div>
+      </div>
     </div>
   </div>
 
@@ -216,6 +301,237 @@ async function triggerScan() {
   }
 }
 
+// Format bytes into readable format
+function formatBytes(bytes) {
+  if (!bytes || bytes === 0) return "0 B";
+  const k = 1024;
+  const sizes = ["B", "KB", "MB", "GB", "TB"];
+  const i = Math.floor(Math.log(bytes) / Math.log(k));
+  return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + " " + sizes[i];
+}
+
+// Live Stream Monitor Poller
+async function pollStreamMonitor() {
+  try {
+    const [streamsRes, analyticsRes, recentRes] = await Promise.all([
+      fetch("/api/streams/active"),
+      fetch("/api/analytics/summary"),
+      fetch("/api/streams/recent?limit=8")
+    ]);
+
+    const activeStreams = await streamsRes.json();
+    const analytics = await analyticsRes.json();
+    const recentStreams = await recentRes.json();
+
+    updateActiveStreamsUI(activeStreams);
+    updateAnalyticsUI(analytics);
+    updateRecentStreamsUI(recentStreams);
+  } catch (err) {
+    console.debug("Telemetry poll error:", err);
+  }
+}
+
+function updateActiveStreamsUI(streams) {
+  const container = document.getElementById("active-streams-container");
+  const countEl = document.getElementById("stat-active-listeners");
+  const pulseEl = document.getElementById("stat-live-pulse");
+  const labelEl = document.getElementById("stat-live-label");
+
+  countEl.textContent = streams.length;
+  if (streams.length > 0) {
+    pulseEl.classList.remove("hidden");
+    labelEl.textContent = `${streams.length} streaming now`;
+    labelEl.className = "text-emerald-400 font-semibold";
+  } else {
+    pulseEl.classList.add("hidden");
+    labelEl.textContent = "Standby";
+    labelEl.className = "text-zinc-500";
+  }
+
+  if (!streams.length) {
+    container.innerHTML = `
+      <div class="glass-panel p-6 bg-zinc-900/30 border border-zinc-800/80 text-center py-10 space-y-2">
+        <div class="w-12 h-12 rounded-full bg-zinc-800/80 text-zinc-500 flex items-center justify-center mx-auto text-lg">
+          <i class="fa-solid fa-compact-disc"></i>
+        </div>
+        <h3 class="text-sm font-semibold text-zinc-300">No Active Audio Streams</h3>
+        <p class="text-xs text-zinc-500 max-w-md mx-auto">
+          Start playback on <b>Symfonium</b>, <b>Feishin</b>, or the <b>Web Player</b> to monitor live bitrate, DC worker routing, and instantaneous transfer telemetry.
+        </p>
+      </div>
+    `;
+    return;
+  }
+
+  let html = "";
+  streams.forEach(s => {
+    const isFlac = (s.suffix || "").toUpperCase() === "FLAC";
+    const streamedMb = (s.bytes_streamed / (1024 * 1024)).toFixed(1);
+    const totalMb = (s.total_size / (1024 * 1024)).toFixed(1);
+    const speed = s.speed_mbps > 0 ? `${s.speed_mbps} Mbps` : "0.0 Mbps";
+
+    html += `
+      <div class="glass-panel p-5 bg-gradient-to-r from-purple-950/30 via-zinc-900/60 to-zinc-900/40 border border-purple-500/30 relative overflow-hidden transition-all duration-300">
+        <!-- Ambient background glow for active audio -->
+        <div class="absolute -right-16 -top-16 w-48 h-48 bg-purple-600/10 rounded-full blur-3xl pointer-events-none"></div>
+
+        <div class="flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
+          <!-- Track Info & Artwork -->
+          <div class="flex items-center space-x-4 min-w-0">
+            <div class="relative shrink-0">
+              <img src="/rest/getCoverArt?id=${s.track_id}" class="w-16 h-16 rounded-xl bg-zinc-800 object-cover shadow-lg border border-purple-500/20" onerror="this.src='/rest/getCoverArt?id=default'">
+              <span class="absolute -bottom-1 -right-1 w-5 h-5 rounded-full bg-purple-600 text-white text-[10px] flex items-center justify-center shadow">
+                <i class="fa-solid fa-play ml-0.5"></i>
+              </span>
+            </div>
+
+            <div class="truncate">
+              <div class="flex items-center space-x-2">
+                <h4 class="text-sm font-bold text-white truncate">${s.title}</h4>
+                <span class="px-2 py-0.5 rounded text-[10px] font-mono uppercase font-bold tracking-wider ${isFlac ? 'bg-purple-500/20 text-purple-300 border border-purple-500/30' : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'}">
+                  ${s.suffix}
+                </span>
+              </div>
+              <div class="text-xs text-zinc-300 truncate mt-0.5">${s.artist_name} • <span class="text-zinc-500">${s.album_name}</span></div>
+
+              <!-- Metadata Chips -->
+              <div class="flex flex-wrap items-center gap-1.5 mt-2 text-[10px] font-mono">
+                <span class="px-2 py-0.5 rounded bg-zinc-800/90 text-zinc-300 border border-zinc-700/60 flex items-center">
+                  <i class="fa-solid fa-mobile-screen mr-1 text-purple-400"></i> ${s.client_name}
+                </span>
+                <span class="px-2 py-0.5 rounded bg-zinc-800/90 text-zinc-400 border border-zinc-700/60 flex items-center">
+                  <i class="fa-solid fa-robot mr-1 text-blue-400"></i> Bot #${s.bot_index} (DC ${s.dc_id})
+                </span>
+                <span class="px-2 py-0.5 rounded bg-zinc-800/90 text-zinc-400 border border-zinc-700/60 flex items-center">
+                  <i class="fa-solid fa-location-dot mr-1 text-pink-400"></i> ${s.client_ip}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Live Speed & Progress Telemetry -->
+          <div class="w-full md:w-64 shrink-0 space-y-2">
+            <div class="flex items-center justify-between text-xs font-mono">
+              <span class="inline-flex items-center text-emerald-400 font-bold">
+                <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 mr-1.5 animate-pulse"></span>
+                ⚡ ${speed}
+              </span>
+              <span class="text-zinc-400">${streamedMb} / ${totalMb} MB (${s.progress_pct}%)</span>
+            </div>
+
+            <!-- Buffer Progress Bar -->
+            <div class="w-full h-1.5 bg-zinc-800 rounded-full overflow-hidden border border-zinc-700/40">
+              <div class="h-full bg-gradient-to-r from-purple-500 to-pink-500 rounded-full transition-all duration-300" style="width: ${s.progress_pct}%;"></div>
+            </div>
+
+            <div class="flex items-center justify-between text-[10px] text-zinc-500 font-mono">
+              <span>Streaming ${s.elapsed_seconds}s</span>
+              <span>${s.status === 'active' ? '🟢 Active Feed' : '🟡 Buffering'}</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  });
+
+  container.innerHTML = html;
+}
+
+function updateAnalyticsUI(analytics) {
+  if (!analytics) return;
+
+  const todayEl = document.getElementById("stat-streamed-today");
+  const playsEl = document.getElementById("stat-today-plays");
+  const totalGbEl = document.getElementById("stat-total-gb");
+
+  if (analytics.today_mb !== undefined) {
+    todayEl.textContent = analytics.today_mb > 1024 
+      ? (analytics.today_mb / 1024).toFixed(2) + " GB" 
+      : analytics.today_mb + " MB";
+  }
+  if (analytics.today_streams !== undefined) {
+    playsEl.textContent = `${analytics.today_streams} playback session${analytics.today_streams === 1 ? '' : 's'}`;
+  }
+  if (analytics.total_gb !== undefined) {
+    totalGbEl.textContent = analytics.total_gb + " GB";
+  }
+
+  // Render Top Tracks
+  const topTracksContainer = document.getElementById("top-tracks-list");
+  if (analytics.top_tracks && analytics.top_tracks.length > 0) {
+    let trkHtml = "";
+    analytics.top_tracks.forEach((t, i) => {
+      trkHtml += `
+        <div class="flex items-center justify-between p-2 rounded-lg hover:bg-zinc-800/40 transition">
+          <div class="flex items-center space-x-2.5 truncate">
+            <span class="font-mono text-zinc-500 w-4 text-center">${i + 1}</span>
+            <img src="/rest/getCoverArt?id=${t.id}" class="w-7 h-7 rounded bg-zinc-800 object-cover shrink-0" onerror="this.src='/rest/getCoverArt?id=default'">
+            <div class="truncate">
+              <div class="text-zinc-200 font-medium truncate">${t.title}</div>
+              <div class="text-[10px] text-zinc-500 truncate">${t.artist_name}</div>
+            </div>
+          </div>
+          <span class="font-mono text-[11px] text-purple-400 px-2 py-0.5 rounded bg-purple-500/10 shrink-0">
+            ${t.play_count} plays
+          </span>
+        </div>
+      `;
+    });
+    topTracksContainer.innerHTML = trkHtml;
+  } else {
+    topTracksContainer.innerHTML = `<div class="text-center py-6 text-zinc-500">No play history recorded yet.</div>`;
+  }
+
+  // Render Client Distribution
+  const clientsContainer = document.getElementById("clients-breakdown-list");
+  if (analytics.clients && analytics.clients.length > 0) {
+    let clHtml = "";
+    analytics.clients.forEach(c => {
+      clHtml += `
+        <div class="flex items-center justify-between p-2 rounded-lg bg-zinc-950/40 border border-zinc-800/50">
+          <div class="flex items-center space-x-2">
+            <i class="fa-solid fa-compact-disc text-purple-400 text-xs"></i>
+            <span class="font-medium text-zinc-200">${c.client}</span>
+          </div>
+          <span class="font-mono text-[11px] text-zinc-400">${c.count} sessions</span>
+        </div>
+      `;
+    });
+    clientsContainer.innerHTML = clHtml;
+  } else {
+    clientsContainer.innerHTML = `<div class="text-center py-6 text-zinc-500">Waiting for client telemetry...</div>`;
+  }
+}
+
+function updateRecentStreamsUI(recentStreams) {
+  const container = document.getElementById("recent-streams-list");
+  if (!recentStreams || !recentStreams.length) {
+    container.innerHTML = `<div class="text-center py-6 text-zinc-500">No recent stream sessions yet.</div>`;
+    return;
+  }
+
+  let html = "";
+  recentStreams.forEach(s => {
+    const mb = (s.bytes_streamed / (1024 * 1024)).toFixed(1);
+    const speed = s.avg_mbps ? `${s.avg_mbps} Mbps` : "-";
+    const statusColor = s.status === "completed" ? "text-emerald-400" : "text-amber-400";
+
+    html += `
+      <div class="p-2 rounded-lg bg-zinc-950/40 border border-zinc-800/40 space-y-1">
+        <div class="flex items-center justify-between">
+          <span class="font-medium text-zinc-200 truncate pr-2">${s.title}</span>
+          <span class="text-[10px] font-mono ${statusColor}">${s.status}</span>
+        </div>
+        <div class="flex items-center justify-between text-[10px] text-zinc-500 font-mono">
+          <span>${s.client_name}</span>
+          <span>${mb} MB @ ${speed}</span>
+        </div>
+      </div>
+    `;
+  });
+  container.innerHTML = html;
+}
+
 async function loadRecent() {
   const res = await fetch("/api/tracks");
   const tracks = await res.json();
@@ -305,6 +621,9 @@ pBarBg.addEventListener("click", (e) => {
   if (audio.duration) audio.currentTime = pos * audio.duration;
 });
 
+// Initial boot
 loadRecent();
+pollStreamMonitor();
+setInterval(pollStreamMonitor, 2500);
 </script>
 {% endblock %}
