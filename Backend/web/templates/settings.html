@@ -1,51 +1,404 @@
 {% extends "base.html" %}
 
-{% block title %}Settings - Telegram Music Server{% endblock %}
+{% block title %}Settings & Library Sources - Telegram Music Server{% endblock %}
 
 {% block content %}
-<div class="max-w-4xl mx-auto px-4 lg:px-8 py-8 space-y-6">
+<div class="max-w-5xl mx-auto px-4 lg:px-8 py-8 space-y-8">
 
-  <div>
-    <h1 class="text-2xl font-bold tracking-tight text-white">Server Settings</h1>
-    <p class="text-xs text-zinc-400 mt-1">Configuration parameters loaded from your environment.</p>
+  <!-- Header -->
+  <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 pb-4 border-b border-zinc-800">
+    <div>
+      <h1 class="text-2xl font-bold tracking-tight text-white flex items-center space-x-3">
+        <span>Settings & Library Sources</span>
+      </h1>
+      <p class="text-xs text-zinc-400 mt-1">Manage Telegram music channels, multi-bot streaming workers, and OpenSubsonic settings.</p>
+    </div>
+
+    <div class="flex items-center space-x-3">
+      <button onclick="openAddChannelModal()" class="btn-primary px-4 py-2 text-xs">
+        <i class="fa-solid fa-plus text-[10px]"></i>
+        <span>Add Channel</span>
+      </button>
+    </div>
   </div>
 
-  <div class="glass-panel p-6 bg-zinc-900/40 space-y-5">
-    <h2 class="text-sm font-bold text-white uppercase tracking-wider text-purple-400">Telegram Bot Configuration</h2>
-    
-    <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs font-mono">
-      <div class="bg-zinc-950 p-3.5 rounded-xl border border-zinc-800">
-        <span class="label-caps block mb-1">Bot Username</span>
-        <span class="text-emerald-400">@HydroFlacBot</span>
+  <!-- Monitored Channels & Sources -->
+  <div class="glass-panel p-6 bg-zinc-900/40 space-y-4">
+    <div class="flex items-center justify-between">
+      <div>
+        <h2 class="text-sm font-bold text-white uppercase tracking-wider text-purple-400">Monitored Telegram Channels</h2>
+        <p class="text-xs text-zinc-400 mt-0.5">Channels monitored for live incoming FLAC/MP3 files and background library indexing.</p>
       </div>
+      <button onclick="loadChannels()" class="text-zinc-400 hover:text-white transition text-xs" title="Refresh channels">
+        <i class="fa-solid fa-rotate"></i>
+      </button>
+    </div>
 
-      <div class="bg-zinc-950 p-3.5 rounded-xl border border-zinc-800">
-        <span class="label-caps block mb-1">Owner User ID</span>
-        <span class="text-zinc-200">{{ config.OWNER_ID }}</span>
+    <div id="channels-list" class="space-y-3 pt-2">
+      <div class="p-8 text-center text-xs text-zinc-500">Loading channels...</div>
+    </div>
+  </div>
+
+  <!-- Multi-Bot Streaming Worker Pool -->
+  <div class="glass-panel p-6 bg-zinc-900/40 space-y-4">
+    <div class="flex items-center justify-between">
+      <div>
+        <h2 class="text-sm font-bold text-white uppercase tracking-wider text-purple-400">Multi-Bot Streaming Worker Pool</h2>
+        <p class="text-xs text-zinc-400 mt-0.5">Distribute audio streaming chunks across multiple bot tokens to bypass single-bot limits and boost FLAC download speeds.</p>
       </div>
+      <span id="pool-count-badge" class="text-xs font-mono px-2.5 py-1 rounded-full bg-purple-500/20 text-purple-300 border border-purple-500/30">1 Bot Active</span>
+    </div>
 
-      <div class="bg-zinc-950 p-3.5 rounded-xl border border-zinc-800 sm:col-span-2">
-        <span class="label-caps block mb-1">Monitored Music Channels</span>
-        <span class="text-zinc-200">{{ config.MUSIC_CHANNELS|join(', ') }}</span>
+    <!-- Active Client Cards -->
+    <div id="clients-container" class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3 pt-1">
+      <div class="p-4 rounded-xl bg-zinc-950 border border-zinc-800 animate-pulse text-xs text-zinc-500">Loading clients...</div>
+    </div>
+
+    <!-- Secondary Tokens Configuration -->
+    <div class="pt-4 border-t border-zinc-800/80 space-y-3">
+      <label class="label-caps block">Auxiliary Helper Bot Tokens (One per line)</label>
+      <textarea id="multi-tokens-input" rows="3" placeholder="7123456789:AAHxxxxxxxxxxxxxxxxxxxxxx&#10;7987654321:AAHyyyyyyyyyyyyyyyyyyyyyy"
+                class="field p-3 text-xs font-mono resize-none"></textarea>
+      <p class="text-[11px] text-zinc-500">Create secondary bots via @BotFather and paste their tokens above. They will automatically be pooled to parallelize chunk streaming.</p>
+
+      <div class="flex justify-end pt-1">
+        <button onclick="saveBotPool()" class="btn-primary px-4 py-2 text-xs">
+          <i class="fa-solid fa-bolt text-[10px]"></i>
+          <span>Save & Sync Worker Pool</span>
+        </button>
       </div>
     </div>
   </div>
 
+  <!-- OpenSubsonic API & Core Server Config -->
   <div class="glass-panel p-6 bg-zinc-900/40 space-y-5">
-    <h2 class="text-sm font-bold text-white uppercase tracking-wider text-purple-400">Subsonic API Credentials</h2>
-    
+    <div>
+      <h2 class="text-sm font-bold text-white uppercase tracking-wider text-purple-400">OpenSubsonic & Audio Streamer Settings</h2>
+      <p class="text-xs text-zinc-400 mt-0.5">Credentials and buffer configurations for client apps (Symfonium, Feishin, Amperfy).</p>
+    </div>
+
     <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs font-mono">
-      <div class="bg-zinc-950 p-3.5 rounded-xl border border-zinc-800">
-        <span class="label-caps block mb-1">Subsonic Username</span>
-        <span class="text-zinc-200">{{ config.SUBSONIC_USER }}</span>
+      <div>
+        <label class="label-caps block mb-1.5">Subsonic Username</label>
+        <input type="text" id="setting-subsonic-user" class="field px-3.5 py-2 text-xs" value="admin">
       </div>
 
-      <div class="bg-zinc-950 p-3.5 rounded-xl border border-zinc-800">
-        <span class="label-caps block mb-1">Public Server URL</span>
-        <span class="text-purple-300">https://music.example.com/rest</span>
+      <div>
+        <label class="label-caps block mb-1.5">Subsonic Password</label>
+        <input type="password" id="setting-subsonic-pass" class="field px-3.5 py-2 text-xs" value="admin">
       </div>
+
+      <div>
+        <label class="label-caps block mb-1.5">Public Server URL</label>
+        <input type="text" id="setting-base-url" class="field px-3.5 py-2 text-xs" placeholder="https://music.example.com">
+      </div>
+
+      <div>
+        <label class="label-caps block mb-1.5">Streaming Chunk Size (KB)</label>
+        <select id="setting-chunk-size" class="field px-3.5 py-2 text-xs">
+          <option value="256">256 KB (Fastest seek start)</option>
+          <option value="512" selected>512 KB (Recommended optimal)</option>
+          <option value="1024">1024 KB (1 MB, Max throughput)</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="flex justify-end pt-2 border-t border-zinc-800">
+      <button onclick="saveServerSettings()" class="btn-primary px-5 py-2 text-xs">
+        <i class="fa-solid fa-floppy-disk text-[10px]"></i>
+        <span>Save Server Settings</span>
+      </button>
     </div>
   </div>
 
 </div>
+
+<!-- Add Channel Modal -->
+<div id="add-channel-modal" class="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4 hidden">
+  <div class="w-full max-w-md glass-panel p-6 bg-zinc-900 border border-zinc-700 shadow-2xl space-y-4">
+    <div class="flex items-center justify-between pb-2 border-b border-zinc-800">
+      <h3 class="text-sm font-bold text-white flex items-center space-x-2">
+        <i class="fa-solid fa-folder-plus text-purple-400"></i>
+        <span>Add Telegram Channel</span>
+      </h3>
+      <button onclick="closeAddChannelModal()" class="text-zinc-400 hover:text-white transition">
+        <i class="fa-solid fa-xmark text-sm"></i>
+      </button>
+    </div>
+
+    <div class="space-y-3 text-xs">
+      <div>
+        <label class="label-caps block mb-1">Channel ID (Required)</label>
+        <input type="text" id="modal-channel-id" class="field px-3 py-2 text-xs font-mono" placeholder="EXAMPLE_CHANNEL_ID">
+        <p class="text-[10px] text-zinc-500 mt-1">Make sure @HydroFlacBot is added as an Administrator to this channel.</p>
+      </div>
+
+      <div>
+        <label class="label-caps block mb-1">Friendly Label / Title</label>
+        <input type="text" id="modal-channel-title" class="field px-3 py-2 text-xs" placeholder="e.g. Master FLAC Vault">
+      </div>
+
+      <div>
+        <label class="label-caps block mb-1">Channel Username (Optional)</label>
+        <input type="text" id="modal-channel-username" class="field px-3 py-2 text-xs font-mono" placeholder="@channel_username">
+      </div>
+    </div>
+
+    <div class="flex items-center justify-end space-x-2 pt-2">
+      <button onclick="closeAddChannelModal()" class="btn-ghost px-4 py-2 text-xs">Cancel</button>
+      <button onclick="submitAddChannel()" class="btn-primary px-4 py-2 text-xs">Add Channel</button>
+    </div>
+  </div>
+</div>
+
+<script>
+let scanStatusTimer = null;
+
+async function loadChannels() {
+  const container = document.getElementById("channels-list");
+  try {
+    const res = await fetch("/api/channels");
+    const channels = await res.json();
+    if (!channels.length) {
+      container.innerHTML = `<div class="p-6 text-center text-xs text-zinc-500">No channels added yet. Click 'Add Channel' above.</div>`;
+      return;
+    }
+
+    container.innerHTML = channels.map(ch => {
+      const prog = ch.scan_progress || {};
+      const status = prog.status || ch.scan_status || "idle";
+      const isScanning = status === "scanning";
+      const isPaused = status === "paused";
+      const pct = prog.percent || ch.scan_percent || 0;
+
+      let badgeColor = "bg-zinc-800 text-zinc-400";
+      if (status === "scanning") badgeColor = "bg-purple-500/20 text-purple-300 border border-purple-500/30 animate-pulse";
+      if (status === "completed") badgeColor = "bg-emerald-500/20 text-emerald-300 border border-emerald-500/30";
+      if (status === "paused") badgeColor = "bg-amber-500/20 text-amber-300 border border-amber-500/30";
+
+      return `
+        <div class="p-4 rounded-xl bg-zinc-950/70 border border-zinc-800/80 space-y-3" id="ch-card-${ch.channel_id}">
+          <div class="flex items-center justify-between">
+            <div class="flex items-center space-x-3 truncate">
+              <span class="w-8 h-8 rounded-lg bg-purple-600/20 border border-purple-500/30 flex items-center justify-center text-purple-400">
+                <i class="fa-solid fa-bullhorn text-xs"></i>
+              </span>
+              <div class="truncate">
+                <div class="text-xs font-semibold text-white truncate">${ch.title || 'Channel ' + ch.channel_id}</div>
+                <div class="text-[10px] text-zinc-500 font-mono">${ch.channel_id} ${ch.username ? '(@' + ch.username + ')' : ''}</div>
+              </div>
+            </div>
+
+            <div class="flex items-center space-x-2">
+              <span class="text-[10px] font-mono px-2 py-0.5 rounded-full ${badgeColor}">
+                ${status.toUpperCase()}
+              </span>
+              <span class="text-[10px] font-mono text-zinc-400 bg-zinc-900 px-2 py-0.5 rounded">
+                ${ch.total_tracks || 0} tracks
+              </span>
+            </div>
+          </div>
+
+          <!-- Progress Bar -->
+          <div class="space-y-1">
+            <div class="flex justify-between text-[10px] font-mono text-zinc-400">
+              <span>Progress: ${pct}%</span>
+              <span>Msg ID: ${prog.current_id || ch.last_scanned_id || 0} / ${prog.latest_id || ch.latest_msg_id || 'Auto'}</span>
+            </div>
+            <div class="w-full h-1.5 bg-zinc-800 rounded-full overflow-hidden">
+              <div class="h-full bg-purple-500 transition-all duration-300 ${isScanning ? 'animate-pulse' : ''}" style="width: ${pct}%"></div>
+            </div>
+          </div>
+
+          <!-- Controls -->
+          <div class="flex items-center justify-between pt-1 border-t border-zinc-900 text-xs">
+            <div class="flex items-center space-x-2">
+              ${isScanning ? `
+                <button onclick="pauseScan(${ch.channel_id})" class="btn-ghost px-2.5 py-1 text-[11px] text-amber-300 hover:text-amber-200">
+                  <i class="fa-solid fa-pause text-[10px]"></i><span>Pause</span>
+                </button>
+                <button onclick="cancelScan(${ch.channel_id})" class="btn-ghost px-2.5 py-1 text-[11px] text-red-400 hover:text-red-300">
+                  <i class="fa-solid fa-stop text-[10px]"></i><span>Cancel</span>
+                </button>
+              ` : `
+                <button onclick="startScan(${ch.channel_id})" class="btn-ghost px-2.5 py-1 text-[11px] text-purple-300 hover:text-purple-200">
+                  <i class="fa-solid fa-play text-[10px]"></i><span>${isPaused ? 'Resume' : 'Scan'}</span>
+                </button>
+              `}
+            </div>
+
+            <button onclick="deleteChannel(${ch.channel_id})" class="text-zinc-500 hover:text-red-400 transition text-[11px]" title="Remove Channel">
+              <i class="fa-solid fa-trash-can"></i>
+            </button>
+          </div>
+        </div>
+      `;
+    }).join("");
+  } catch (e) {
+    container.innerHTML = `<div class="p-4 text-xs text-red-400">Error loading channels: ${e}</div>`;
+  }
+}
+
+async function loadClients() {
+  const container = document.getElementById("clients-container");
+  const badge = document.getElementById("pool-count-badge");
+  try {
+    const res = await fetch("/api/clients");
+    const clients = await res.json();
+    if (badge) badge.textContent = `${clients.length} Bot${clients.length === 1 ? '' : 's'} Active`;
+
+    container.innerHTML = clients.map(c => `
+      <div class="p-3.5 rounded-xl bg-zinc-950 border border-zinc-800 space-y-2">
+        <div class="flex items-center justify-between">
+          <span class="text-[10px] font-mono uppercase px-2 py-0.5 rounded ${c.is_primary ? 'bg-purple-600/20 text-purple-300 border border-purple-500/30' : 'bg-zinc-800 text-zinc-300'}">
+            ${c.is_primary ? 'Primary Bot' : 'Helper #' + c.client_index}
+          </span>
+          <span class="flex items-center space-x-1 text-[10px] ${c.is_connected ? 'text-emerald-400' : 'text-zinc-500'}">
+            <span class="w-1.5 h-1.5 rounded-full ${c.is_connected ? 'bg-emerald-400 animate-ping' : 'bg-zinc-600'}"></span>
+            <span>${c.is_connected ? 'Online' : 'Offline'}</span>
+          </span>
+        </div>
+        <div class="text-xs font-semibold text-white truncate">${c.username}</div>
+        <div class="flex items-center justify-between text-[11px] text-zinc-400 font-mono">
+          <span>DC: <b class="text-zinc-200">${c.dc_id || 'Unknown'}</b></span>
+          <span>Load: <b class="text-purple-300">${c.workload} reqs</b></span>
+        </div>
+      </div>
+    `).join("");
+  } catch (e) {
+    container.innerHTML = `<div class="text-xs text-red-400">Failed to load client status.</div>`;
+  }
+}
+
+async function loadSettings() {
+  try {
+    const res = await fetch("/api/settings");
+    const s = await res.json();
+    if (s.subsonic_user) document.getElementById("setting-subsonic-user").value = s.subsonic_user;
+    if (s.subsonic_pass) document.getElementById("setting-subsonic-pass").value = s.subsonic_pass;
+    if (s.base_url) document.getElementById("setting-base-url").value = s.base_url;
+    if (s.streaming_chunk_size_kb) document.getElementById("setting-chunk-size").value = s.streaming_chunk_size_kb;
+    if (s.multi_tokens) document.getElementById("multi-tokens-input").value = s.multi_tokens.join("\n");
+  } catch (e) {
+    console.error("Failed to load settings:", e);
+  }
+}
+
+async function saveBotPool() {
+  const raw = document.getElementById("multi-tokens-input").value;
+  const tokens = raw.split("\n").map(t => t.trim()).filter(Boolean);
+  try {
+    await fetch("/api/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ multi_tokens: tokens }),
+    });
+    alert("Multi-bot pool synchronized successfully!");
+    loadClients();
+  } catch (e) {
+    alert("Failed to update bot pool: " + e);
+  }
+}
+
+async function saveServerSettings() {
+  const user = document.getElementById("setting-subsonic-user").value.trim();
+  const pass = document.getElementById("setting-subsonic-pass").value.trim();
+  const base_url = document.getElementById("setting-base-url").value.trim();
+  const chunk_size = parseInt(document.getElementById("setting-chunk-size").value);
+
+  try {
+    await fetch("/api/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        subsonic_user: user,
+        subsonic_pass: pass,
+        base_url: base_url,
+        streaming_chunk_size_kb: chunk_size,
+      }),
+    });
+    alert("Settings saved successfully!");
+  } catch (e) {
+    alert("Error saving settings: " + e);
+  }
+}
+
+// Channel actions
+async function startScan(cid) {
+  await fetch(`/api/channels/${cid}/scan`, { method: "POST" });
+  loadChannels();
+}
+
+async function pauseScan(cid) {
+  await fetch(`/api/channels/${cid}/pause`, { method: "POST" });
+  loadChannels();
+}
+
+async function cancelScan(cid) {
+  await fetch(`/api/channels/${cid}/cancel`, { method: "POST" });
+  loadChannels();
+}
+
+async function deleteChannel(cid) {
+  if (!confirm(`Are you sure you want to remove channel ${cid} from monitoring?`)) return;
+  await fetch(`/api/channels/${cid}`, { method: "DELETE" });
+  loadChannels();
+}
+
+function openAddChannelModal() {
+  document.getElementById("add-channel-modal").classList.remove("hidden");
+}
+
+function closeAddChannelModal() {
+  document.getElementById("add-channel-modal").classList.add("hidden");
+}
+
+async function submitAddChannel() {
+  const cid = document.getElementById("modal-channel-id").value.trim();
+  const title = document.getElementById("modal-channel-title").value.trim();
+  const username = document.getElementById("modal-channel-username").value.trim().replace("@", "");
+
+  if (!cid) return alert("Channel ID is required");
+
+  try {
+    const res = await fetch("/api/channels", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ channel_id: cid, title, username }),
+    });
+    if (!res.ok) {
+      const err = await res.json();
+      return alert(err.detail || "Failed to add channel");
+    }
+    closeAddChannelModal();
+    document.getElementById("modal-channel-id").value = "";
+    document.getElementById("modal-channel-title").value = "";
+    document.getElementById("modal-channel-username").value = "";
+    loadChannels();
+  } catch (e) {
+    alert("Error adding channel: " + e);
+  }
+}
+
+// Live polling for scan progress
+function pollScanStatus() {
+  scanStatusTimer = setInterval(async () => {
+    try {
+      const res = await fetch("/api/channels/scan_status");
+      const statusMap = await res.json();
+      const hasActive = Object.values(statusMap).some(s => s.status === "scanning");
+      if (hasActive) {
+        loadChannels();
+      }
+    } catch (e) {}
+  }, 3000);
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  loadChannels();
+  loadClients();
+  loadSettings();
+  pollScanStatus();
+});
+</script>
 {% endblock %}

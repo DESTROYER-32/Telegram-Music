@@ -38,25 +38,26 @@ class AudioStreamer:
         self._file_cache[key] = file_id
         return file_id
 
-    async def _get_media_session(self, dc_id: int) -> Session:
-        media_session = self.client.media_sessions.get(dc_id)
+    async def _get_media_session(self, dc_id: int, client: Optional[Client] = None) -> Session:
+        active_client = client or self.client
+        media_session = active_client.media_sessions.get(dc_id)
         if media_session:
             return media_session
 
         async with self._session_lock:
-            media_session = self.client.media_sessions.get(dc_id)
+            media_session = active_client.media_sessions.get(dc_id)
             if media_session:
                 return media_session
 
-            test_mode = await self.client.storage.test_mode()
-            current_dc = await self.client.storage.dc_id()
+            test_mode = await active_client.storage.test_mode()
+            current_dc = await active_client.storage.dc_id()
 
             if dc_id != current_dc:
-                auth_key = await Auth(self.client, dc_id, test_mode).create()
+                auth_key = await Auth(active_client, dc_id, test_mode).create()
             else:
-                auth_key = await self.client.storage.auth_key()
+                auth_key = await active_client.storage.auth_key()
 
-            session = Session(self.client, dc_id, auth_key, test_mode, is_media=True)
+            session = Session(active_client, dc_id, auth_key, test_mode, is_media=True)
             session.no_updates = True
             session.timeout = 30
             session.sleep_threshold = 60
@@ -66,7 +67,7 @@ class AudioStreamer:
                 auth_ok = False
                 for attempt in range(6):
                     try:
-                        exported = await self.client.invoke(raw.functions.auth.ExportAuthorization(dc_id=dc_id))
+                        exported = await active_client.invoke(raw.functions.auth.ExportAuthorization(dc_id=dc_id))
                         await session.send(raw.functions.auth.ImportAuthorization(id=exported.id, bytes=exported.bytes))
                         auth_ok = True
                         break
@@ -85,7 +86,7 @@ class AudioStreamer:
                         pass
                     raise ConnectionError(f"Could not authorize media session for DC {dc_id}")
 
-            self.client.media_sessions[dc_id] = session
+            active_client.media_sessions[dc_id] = session
             return session
 
     @staticmethod
@@ -107,8 +108,13 @@ class AudioStreamer:
         """
         Streams a byte range [start_byte, end_byte] (inclusive) directly from Telegram's DC.
         """
+        from Backend.telegram.clients import select_best_client, work_loads
+
         file_id = await self.get_file_properties(chat_id, message_id)
-        session = await self._get_media_session(file_id.dc_id)
+        c_idx, c_client = select_best_client(file_id.dc_id)
+        work_loads[c_idx] = work_loads.get(c_idx, 0) + 1
+
+        session = await self._get_media_session(file_id.dc_id, client=c_client)
         location = self._get_location(file_id)
 
         chunk_size = self.CHUNK_SIZE
@@ -140,10 +146,10 @@ class AudioStreamer:
                     if "AUTH_KEY_UNREGISTERED" in err_str or "auth_key" in err_str.lower() or "401" in err_str:
                         LOGGER.warning("Auth key invalidated on DC %s. Evicting and re-authorizing media session...", file_id.dc_id)
                         async with self._session_lock:
-                            self.client.media_sessions.pop(file_id.dc_id, None)
+                            c_client.media_sessions.pop(file_id.dc_id, None)
                         await asyncio.sleep(0.5)
                         try:
-                            session = await self._get_media_session(file_id.dc_id)
+                            session = await self._get_media_session(file_id.dc_id, client=c_client)
                         except Exception as reauth_err:
                             LOGGER.error("Re-authentication failed: %s", reauth_err)
                     elif "FILE_REFERENCE" in err_str or "file_reference" in err_str.lower():
@@ -201,6 +207,7 @@ class AudioStreamer:
                     bytes_sent += len(slice_data)
                     yield slice_data
         finally:
+            work_loads[c_idx] = max(0, work_loads.get(c_idx, 1) - 1)
             stop_event.set()
             if not producer_task.done():
                 producer_task.cancel()

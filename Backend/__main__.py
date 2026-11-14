@@ -10,6 +10,7 @@ from Backend.config import Config
 from Backend.database.db import init_db
 from Backend.logger import LOGGER
 from Backend.telegram.bot import StreamBot, init_bot
+from Backend.telegram.clients import initialize_clients, multi_clients
 from Backend.telegram.scanner import register_channel_listeners
 from Backend.subsonic.router import router as subsonic_router
 from Backend.web.router import web_router
@@ -47,8 +48,9 @@ async def start_services():
     await init_db()
     if Config.BOT_TOKEN and Config.API_ID:
         await init_bot()
+        await initialize_clients()
         register_channel_listeners()
-        LOGGER.info("Bot and channel listeners ready.")
+        LOGGER.info("Bot, client pool, and channel listeners ready.")
     else:
         LOGGER.warning("Telegram Bot credentials not configured in config.env! Bot client not started.")
 
@@ -69,8 +71,12 @@ async def stop_services():
     LOGGER.info("Shutting down Telegram Music Server...")
     if server:
         server.should_exit = True
-    if StreamBot.is_connected:
-        await StreamBot.stop()
+    for cid, client in list(multi_clients.items()):
+        if getattr(client, "is_connected", False):
+            try:
+                await client.stop()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

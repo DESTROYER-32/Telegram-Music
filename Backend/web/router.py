@@ -64,6 +64,7 @@ async def dashboard_page(request: Request):
         return RedirectResponse(url="/login", status_code=302)
 
     stats = await MusicDB.get_stats()
+    channels = await MusicDB.get_channels()
     return templates.TemplateResponse(
         request=request,
         name="dashboard.html",
@@ -73,7 +74,7 @@ async def dashboard_page(request: Request):
             "stats": stats,
             "subsonic_user": Config.SUBSONIC_USER,
             "subsonic_pass": Config.SUBSONIC_PASS,
-            "music_channels": Config.MUSIC_CHANNELS,
+            "music_channels": [ch["channel_id"] for ch in channels] if channels else Config.MUSIC_CHANNELS,
         },
     )
 
@@ -155,12 +156,110 @@ async def api_search(q: str = Query(...)):
     return await MusicDB.search(q, limit=30)
 
 
+@web_router.get("/api/channels")
+async def api_get_channels():
+    from Backend.telegram.scanner import scan_manager
+    channels = await MusicDB.get_channels()
+    for ch in channels:
+        cid = ch["channel_id"]
+        ch["scan_progress"] = scan_manager.get_progress(cid)
+    return channels
+
+
+@web_router.post("/api/channels")
+async def api_add_channel(request: Request):
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    channel_id_raw = data.get("channel_id")
+    if not channel_id_raw:
+        raise HTTPException(status_code=400, detail="Missing channel_id")
+
+    try:
+        channel_id = int(str(channel_id_raw).strip())
+    except ValueError:
+        raise HTTPException(status_code=400, detail="channel_id must be an integer (e.g. -1001737335544)")
+
+    title = data.get("title", "").strip()
+    username = data.get("username", "").strip()
+    doc = await MusicDB.add_channel(channel_id, title=title, username=username)
+    return {"status": "ok", "channel": doc}
+
+
+@web_router.delete("/api/channels/{channel_id}")
+async def api_delete_channel(channel_id: int):
+    from Backend.telegram.scanner import scan_manager
+    scan_manager.cancel_scan(channel_id)
+    success = await MusicDB.remove_channel(channel_id)
+    return {"status": "ok" if success else "not_found", "channel_id": channel_id}
+
+
+@web_router.post("/api/channels/{channel_id}/scan")
+async def api_channel_scan(channel_id: int):
+    from Backend.telegram.scanner import scan_manager
+    res = await scan_manager.start_scan(channel_id, resume=True)
+    return res
+
+
+@web_router.post("/api/channels/{channel_id}/pause")
+async def api_channel_pause(channel_id: int):
+    from Backend.telegram.scanner import scan_manager
+    success = scan_manager.pause_scan(channel_id)
+    return {"status": "paused" if success else "not_scanning", "channel_id": channel_id}
+
+
+@web_router.post("/api/channels/{channel_id}/cancel")
+async def api_channel_cancel(channel_id: int):
+    from Backend.telegram.scanner import scan_manager
+    success = scan_manager.cancel_scan(channel_id)
+    return {"status": "cancelled" if success else "not_found", "channel_id": channel_id}
+
+
+@web_router.get("/api/channels/scan_status")
+async def api_scan_status():
+    from Backend.telegram.scanner import scan_manager
+    return scan_manager.get_all_progress()
+
+
+@web_router.get("/api/clients")
+async def api_get_clients():
+    from Backend.telegram.clients import get_clients_status
+    return get_clients_status()
+
+
+@web_router.get("/api/settings")
+async def api_get_settings():
+    return await MusicDB.get_settings()
+
+
+@web_router.post("/api/settings")
+async def api_update_settings(request: Request):
+    try:
+        data = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON payload")
+
+    updated = await MusicDB.update_settings(data)
+
+    # If multi_tokens updated, hot-reload auxiliary clients
+    if "multi_tokens" in data:
+        from Backend.telegram.clients import reload_multi_token_clients
+        await reload_multi_token_clients(data["multi_tokens"])
+
+    return {"status": "ok", "settings": updated}
+
+
 @web_router.post("/api/scan")
 async def api_trigger_scan():
-    for ch in Config.MUSIC_CHANNELS:
-        import asyncio
-        asyncio.create_task(scanner.scan_channel(ch))
-    return {"status": "scan_started", "channels": Config.MUSIC_CHANNELS}
+    from Backend.telegram.scanner import scan_manager
+    channels = await MusicDB.get_channels()
+    results = []
+    for ch in channels:
+        if ch.get("is_active", True):
+            r = await scan_manager.start_scan(ch["channel_id"], resume=True)
+            results.append(r)
+    return {"status": "scans_started", "channels": results}
 
 
 @web_router.api_route("/api/stream/{track_id}", methods=["GET", "HEAD"])

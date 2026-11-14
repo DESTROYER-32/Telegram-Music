@@ -24,6 +24,28 @@ async def init_db():
         await _db.tracks.create_index([("title", "text"), ("artist_name", "text"), ("album_name", "text")])
         await _db.artists.create_index([("name", 1)], unique=True)
         await _db.albums.create_index([("title", 1), ("artist_id", 1)], unique=True)
+        await _db.channels.create_index([("channel_id", 1)], unique=True)
+
+        # Seed initial channels from Config if collection is empty
+        channel_count = await _db.channels.count_documents({})
+        if channel_count == 0 and Config.MUSIC_CHANNELS:
+            for ch in Config.MUSIC_CHANNELS:
+                await _db.channels.update_one(
+                    {"channel_id": int(ch)},
+                    {"$setOnInsert": {
+                        "channel_id": int(ch),
+                        "title": f"Channel {ch}",
+                        "username": "",
+                        "is_active": True,
+                        "scan_status": "idle",
+                        "last_scanned_id": 0,
+                        "total_tracks": 0,
+                        "created_at": time.time(),
+                        "updated_at": time.time(),
+                    }},
+                    upsert=True,
+                )
+
         LOGGER.info("Database initialized successfully.")
 
 
@@ -176,4 +198,73 @@ class MusicDB:
             "tracks": await _db.tracks.count_documents({}),
             "artists": await _db.artists.count_documents({}),
             "albums": await _db.albums.count_documents({}),
+            "channels": await _db.channels.count_documents({}),
         }
+
+    # --- Channels Management ---
+
+    @staticmethod
+    async def get_channels() -> List[Dict[str, Any]]:
+        cursor = _db.channels.find({}, {"_id": 0}).sort("created_at", -1)
+        channels = await cursor.to_list(length=100)
+        # Compute track counts for each channel
+        for ch in channels:
+            ch["total_tracks"] = await _db.tracks.count_documents({"channel_id": ch["channel_id"]})
+        return channels
+
+    @staticmethod
+    async def get_channel(channel_id: int) -> Optional[Dict[str, Any]]:
+        return await _db.channels.find_one({"channel_id": int(channel_id)}, {"_id": 0})
+
+    @staticmethod
+    async def add_channel(channel_id: int, title: str = "", username: str = "") -> Dict[str, Any]:
+        cid = int(channel_id)
+        doc = {
+            "channel_id": cid,
+            "title": title or f"Channel {cid}",
+            "username": username or "",
+            "is_active": True,
+            "scan_status": "idle",
+            "last_scanned_id": 0,
+            "total_tracks": 0,
+            "created_at": time.time(),
+            "updated_at": time.time(),
+        }
+        await _db.channels.update_one({"channel_id": cid}, {"$set": doc}, upsert=True)
+        return doc
+
+    @staticmethod
+    async def update_channel(channel_id: int, update_data: Dict[str, Any]) -> bool:
+        update_data["updated_at"] = time.time()
+        res = await _db.channels.update_one({"channel_id": int(channel_id)}, {"$set": update_data})
+        return res.matched_count > 0
+
+    @staticmethod
+    async def remove_channel(channel_id: int) -> bool:
+        cid = int(channel_id)
+        res = await _db.channels.delete_one({"channel_id": cid})
+        return res.deleted_count > 0
+
+    # --- Settings Management ---
+
+    @staticmethod
+    async def get_settings() -> Dict[str, Any]:
+        doc = await _db.settings.find_one({"_id": "app_settings"}, {"_id": 0})
+        if not doc:
+            doc = {
+                "multi_tokens": [],
+                "subsonic_user": Config.SUBSONIC_USER,
+                "subsonic_pass": Config.SUBSONIC_PASS,
+                "base_url": Config.BASE_URL,
+                "streaming_chunk_size_kb": 512,
+                "prefetch_chunks": 4,
+            }
+            await _db.settings.update_one({"_id": "app_settings"}, {"$set": doc}, upsert=True)
+        return doc
+
+    @staticmethod
+    async def update_settings(new_settings: Dict[str, Any]) -> Dict[str, Any]:
+        clean = {k: v for k, v in new_settings.items() if k != "_id"}
+        clean["updated_at"] = time.time()
+        await _db.settings.update_one({"_id": "app_settings"}, {"$set": clean}, upsert=True)
+        return await MusicDB.get_settings()
