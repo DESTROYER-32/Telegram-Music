@@ -14,7 +14,11 @@ from Backend.streaming.analytics import (
     detect_client_device,
     extract_client_ip,
 )
-from Backend.streaming.utils import guess_audio_mime, parse_range_header
+from Backend.streaming.utils import (
+    guess_audio_mime,
+    parse_range_header,
+    safe_content_disposition,
+)
 
 template_dir = os.path.join(os.path.dirname(__file__), "templates")
 templates = Jinja2Templates(directory=template_dir)
@@ -291,7 +295,7 @@ async def api_stream_audio(
         "Content-Type": mime,
         "Access-Control-Allow-Origin": "*",
         "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges",
-        "Content-Disposition": f'inline; filename="{file_name}"',
+        "Content-Disposition": safe_content_disposition(file_name, "inline"),
     }
     if range_header:
         headers["Content-Range"] = f"bytes {start}-{end}/{file_size}"

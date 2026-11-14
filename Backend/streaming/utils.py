@@ -1,5 +1,7 @@
 import mimetypes
+import re
 from typing import Tuple
+import urllib.parse
 from fastapi import HTTPException
 
 # Ensure common audio types are registered
@@ -68,3 +70,21 @@ def guess_audio_mime(filename: str) -> str:
     if fn.endswith(".wav"):
         return "audio/wav"
     return "application/octet-stream"
+
+
+def safe_content_disposition(filename: str, disposition_type: str = "inline") -> str:
+    """
+    Format a safe Content-Disposition header conforming to RFC 6266 and RFC 5987.
+    Ensures the ascii fallback contains only latin-1 printable characters without quotes,
+    and provides a UTF-8 percent-encoded filename* for non-ASCII Unicode characters.
+    """
+    clean_name = filename or "audio.mp3"
+    # Remove problematic characters like quotes, backslashes, control characters
+    ascii_clean = re.sub(r'[\r\n"\\]', '', clean_name)
+    # Strip any non-ASCII characters for the legacy filename parameter
+    ascii_fallback = ascii_clean.encode("ascii", "ignore").decode("ascii").strip()
+    if not ascii_fallback:
+        ascii_fallback = "audio.mp3"
+
+    quoted_utf8 = urllib.parse.quote(clean_name, safe=".-_")
+    return f"{disposition_type}; filename=\"{ascii_fallback}\"; filename*=UTF-8''{quoted_utf8}"
