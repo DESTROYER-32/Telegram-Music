@@ -108,6 +108,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
     if (dockTitle) dockTitle.textContent = t.title;
     if (dockArtist) dockArtist.textContent = t.artist_name || "Unknown Artist";
+    if (t.duration && timeTotal) timeTotal.textContent = fmtTime(t.duration);
 
     // Re-render queue highlight
     if (queueContainer) {
@@ -140,8 +141,27 @@ document.addEventListener("DOMContentLoaded", () => {
     if (playIcon) playIcon.className = "fa-solid fa-pause text-sm";
   });
 
+  audio.addEventListener("playing", () => {
+    if (playIcon) playIcon.className = "fa-solid fa-pause text-sm";
+  });
+
+  audio.addEventListener("waiting", () => {
+    if (playIcon) playIcon.className = "fa-solid fa-spinner fa-spin text-sm";
+  });
+
   audio.addEventListener("pause", () => {
     if (playIcon) playIcon.className = "fa-solid fa-play ml-0.5 text-sm";
+  });
+
+  audio.addEventListener("loadedmetadata", () => {
+    if (audio.duration && timeTotal) {
+      timeTotal.textContent = fmtTime(audio.duration);
+    }
+  });
+
+  audio.addEventListener("error", (e) => {
+    console.error("Audio playback error:", audio.error);
+    if (playIcon) playIcon.className = "fa-solid fa-circle-exclamation text-sm text-red-400";
   });
 
   audio.addEventListener("timeupdate", () => {

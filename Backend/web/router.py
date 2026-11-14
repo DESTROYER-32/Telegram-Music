@@ -130,33 +130,6 @@ async def settings_page(request: Request):
     )
 
 
-@web_router.get("/api/bot_status")
-async def bot_status():
-    from Backend.telegram.bot import StreamBot
-    import asyncio
-    
-    # Try explicit load
-    try:
-        StreamBot.load_plugins()
-        await asyncio.sleep(0.5)
-    except Exception as e:
-        load_err = str(e)
-    else:
-        load_err = None
-
-    handlers_summary = {}
-    for grp, h_list in StreamBot.dispatcher.groups.items():
-        handlers_summary[str(grp)] = [f"{type(h).__name__}" for h in h_list]
-    me = await StreamBot.get_me() if StreamBot.is_connected else None
-    return {
-        "is_connected": StreamBot.is_connected,
-        "me": {"id": me.id, "username": me.username} if me else None,
-        "groups": handlers_summary,
-        "load_err": load_err,
-        "plugins_config": StreamBot.plugins,
-    }
-
-
 # --- REST API for Player ---
 
 @web_router.get("/api/tracks")
@@ -204,12 +177,15 @@ async def api_stream_audio(
     start, end = parse_range_header(range_header, file_size)
     req_len = end - start + 1
     mime = track.get("mime_type") or guess_audio_mime(track.get("file_name", "song.mp3"))
+    file_name = track.get("file_name", "audio.mp3")
 
     headers = {
         "Accept-Ranges": "bytes",
         "Content-Length": str(req_len),
         "Content-Type": mime,
         "Access-Control-Allow-Origin": "*",
+        "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges",
+        "Content-Disposition": f'inline; filename="{file_name}"',
     }
     if range_header:
         headers["Content-Range"] = f"bytes {start}-{end}/{file_size}"

@@ -63,17 +63,27 @@ class AudioStreamer:
             await session.start()
 
             if dc_id != current_dc:
-                for _ in range(6):
+                auth_ok = False
+                for attempt in range(6):
                     try:
                         exported = await self.client.invoke(raw.functions.auth.ExportAuthorization(dc_id=dc_id))
                         await session.send(raw.functions.auth.ImportAuthorization(id=exported.id, bytes=exported.bytes))
+                        auth_ok = True
                         break
                     except AuthBytesInvalid:
                         await asyncio.sleep(0.5)
                     except OSError:
                         await asyncio.sleep(1.0)
+                    except Exception as e:
+                        LOGGER.warning("Error importing auth on DC %s (attempt %s/6): %s", dc_id, attempt + 1, e)
+                        await asyncio.sleep(1.0)
+                if not auth_ok:
+                    LOGGER.error("Failed to authorize media session for DC %s after 6 attempts!", dc_id)
+                    try:
+                        await session.stop()
                     except Exception:
-                        break
+                        pass
+                    raise ConnectionError(f"Could not authorize media session for DC {dc_id}")
 
             self.client.media_sessions[dc_id] = session
             return session
@@ -113,22 +123,45 @@ class AudioStreamer:
         stop_event = asyncio.Event()
 
         async def fetch_chunk(off: int) -> Optional[bytes]:
+            nonlocal session, location
             tries = 0
-            while tries < 3 and not stop_event.is_set():
+            while tries < 5 and not stop_event.is_set():
                 try:
                     res = await asyncio.wait_for(
                         session.send(raw.functions.upload.GetFile(location=location, offset=off, limit=chunk_size)),
                         timeout=15.0,
                     )
-                    return getattr(res, "bytes", None)
+                    chunk_bytes = getattr(res, "bytes", None)
+                    if chunk_bytes is not None:
+                        return chunk_bytes
+                    return None
                 except Exception as e:
-                    LOGGER.error("fetch_chunk error for chat=%s msg=%s offset=%s: %s", chat_id, message_id, off, e, exc_info=True)
+                    err_str = str(e)
+                    if "AUTH_KEY_UNREGISTERED" in err_str or "auth_key" in err_str.lower() or "401" in err_str:
+                        LOGGER.warning("Auth key invalidated on DC %s. Evicting and re-authorizing media session...", file_id.dc_id)
+                        async with self._session_lock:
+                            self.client.media_sessions.pop(file_id.dc_id, None)
+                        await asyncio.sleep(0.5)
+                        try:
+                            session = await self._get_media_session(file_id.dc_id)
+                        except Exception as reauth_err:
+                            LOGGER.error("Re-authentication failed: %s", reauth_err)
+                    elif "FILE_REFERENCE" in err_str or "file_reference" in err_str.lower():
+                        LOGGER.warning("File reference expired for chat=%s msg=%s. Refreshing...", chat_id, message_id)
+                        try:
+                            self._file_cache.pop((int(chat_id), int(message_id)), None)
+                            refreshed_fid = await self.get_file_properties(chat_id, message_id)
+                            location = self._get_location(refreshed_fid)
+                        except Exception as ref_err:
+                            LOGGER.error("Failed to refresh file location: %s", ref_err)
+
+                    LOGGER.error("fetch_chunk error for chat=%s msg=%s offset=%s (try %s/5): %s", chat_id, message_id, off, tries + 1, e)
                     tries += 1
                     wait_m = re.search(r"wait of (\d+) second", str(e), re.IGNORECASE)
                     if wait_m:
                         await asyncio.sleep(float(wait_m.group(1)) + random.uniform(0.5, 1.5))
                     else:
-                        await asyncio.sleep(0.5 * tries)
+                        await asyncio.sleep(min(0.5 * (2 ** (tries - 1)), 5.0))
             return None
 
         async def producer():

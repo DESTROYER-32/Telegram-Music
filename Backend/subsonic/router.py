@@ -533,6 +533,21 @@ async def get_playlists(request: Request):
     return subsonic_response({"playlists": {"playlist": []}})
 
 
+@router.api_route("/rest/getTranscodeDecision", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/getTranscodeDecision.view", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/rest/getTranscodeDecision", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/rest/getTranscodeDecision.view", methods=["GET", "POST", "HEAD"])
+async def get_transcode_decision(request: Request):
+    params = await get_params(request)
+    if not check_auth(params):
+        return subsonic_error(40, "Wrong username or password")
+    return subsonic_response({
+        "transcodeDecision": {
+            "transcode": False
+        }
+    })
+
+
 @router.api_route("/rest/scrobble", methods=["GET", "POST", "HEAD"])
 @router.api_route("/rest/scrobble.view", methods=["GET", "POST", "HEAD"])
 @router.api_route("/rest/rest/scrobble", methods=["GET", "POST", "HEAD"])
@@ -568,12 +583,15 @@ async def stream_song(
     start, end = parse_range_header(range_header, file_size)
     req_len = end - start + 1
     mime = track.get("mime_type") or guess_audio_mime(track.get("file_name", "song.mp3"))
+    file_name = track.get("file_name", "audio.mp3")
 
     headers = {
         "Accept-Ranges": "bytes",
         "Content-Length": str(req_len),
         "Content-Type": mime,
         "Access-Control-Allow-Origin": "*",
+        "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges",
+        "Content-Disposition": f'inline; filename="{file_name}"',
     }
     if range_header:
         headers["Content-Range"] = f"bytes {start}-{end}/{file_size}"
