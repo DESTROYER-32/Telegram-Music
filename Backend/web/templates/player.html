@@ -24,21 +24,53 @@
   </aside>
 
   <!-- Player Stage -->
-  <div class="flex-1 flex flex-col bg-gradient-to-b from-zinc-900 via-zinc-950 to-zinc-950 overflow-hidden">
-    <!-- Center Hero View -->
-    <div class="flex-1 flex flex-col items-center justify-center p-8 space-y-6">
-      <div class="relative group">
-        <img id="now-cover" src="/rest/getCoverArt?id=default" class="w-64 h-64 sm:w-80 sm:h-80 rounded-2xl bg-zinc-800 object-cover shadow-2xl border border-zinc-700/60 shadow-purple-900/10">
-        <div id="format-badge" class="absolute top-4 right-4 bg-zinc-950/80 backdrop-blur-md px-2.5 py-1 rounded-full text-xs font-mono border border-zinc-700 text-purple-300 font-semibold">
-          FLAC
+  <div class="flex-1 flex flex-col bg-gradient-to-b from-zinc-900 via-zinc-950 to-zinc-950 overflow-hidden relative">
+    
+    <!-- Top Stage Header: View Tabs -->
+    <div class="flex items-center justify-between px-8 pt-4 pb-2 z-10">
+      <div class="flex items-center space-x-2 bg-zinc-900/80 p-1 rounded-xl border border-zinc-800">
+        <button id="tab-art-btn" class="px-3 py-1 rounded-lg text-xs font-medium text-white bg-zinc-800 shadow">
+          <i class="fa-solid fa-compact-disc mr-1 text-purple-400"></i> Artwork
+        </button>
+        <button id="tab-lyrics-btn" class="px-3 py-1 rounded-lg text-xs font-medium text-zinc-400 hover:text-white transition">
+          <i class="fa-solid fa-microphone-lines mr-1 text-pink-400"></i> Lyrics
+        </button>
+      </div>
+
+      <div id="lyrics-badge" class="hidden items-center px-2 py-0.5 rounded text-[10px] font-mono bg-pink-500/10 text-pink-300 border border-pink-500/20">
+        <i class="fa-solid fa-bolt mr-1"></i> Synced LRC
+      </div>
+    </div>
+
+    <!-- Center Stage Container -->
+    <div class="flex-1 relative overflow-hidden flex flex-col items-center justify-center p-6">
+      
+      <!-- 1. Artwork Hero View -->
+      <div id="view-artwork" class="flex flex-col items-center justify-center space-y-6 w-full max-w-lg transition-all duration-300">
+        <div class="relative group">
+          <img id="now-cover" src="/rest/getCoverArt?id=default" class="w-64 h-64 sm:w-80 sm:h-80 rounded-2xl bg-zinc-800 object-cover shadow-2xl border border-zinc-700/60 shadow-purple-900/10">
+          <div id="format-badge" class="absolute top-4 right-4 bg-zinc-950/80 backdrop-blur-md px-2.5 py-1 rounded-full text-xs font-mono border border-zinc-700 text-purple-300 font-semibold">
+            FLAC
+          </div>
+        </div>
+
+        <div class="text-center w-full space-y-1">
+          <h2 id="now-title" class="text-2xl font-bold text-white tracking-tight truncate">Select a track to play</h2>
+          <p id="now-artist" class="text-sm text-zinc-400 truncate">Unknown Artist</p>
+          <p id="now-album" class="text-xs text-zinc-500 truncate">Singles</p>
         </div>
       </div>
 
-      <div class="text-center max-w-lg space-y-1">
-        <h2 id="now-title" class="text-2xl font-bold text-white tracking-tight truncate">Select a track to play</h2>
-        <p id="now-artist" class="text-sm text-zinc-400 truncate">Unknown Artist</p>
-        <p id="now-album" class="text-xs text-zinc-500 truncate">Singles</p>
+      <!-- 2. Synced Lyrics Karaoke View -->
+      <div id="view-lyrics" class="hidden flex-col items-center w-full max-w-2xl h-full py-4 overflow-hidden relative">
+        <div id="lyrics-scroll-container" class="w-full flex-1 overflow-y-auto px-4 py-8 space-y-4 text-center scroll-smooth">
+          <div class="text-center py-20 text-zinc-500 text-sm">
+            <i class="fa-solid fa-spinner fa-spin text-lg mb-2 text-pink-400"></i>
+            <div>Loading lyrics...</div>
+          </div>
+        </div>
       </div>
+
     </div>
 
     <!-- Bottom Audio Controls Dock -->

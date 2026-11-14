@@ -4,6 +4,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from Backend.config import Config
 from Backend.database.db import MusicDB
 from Backend.logger import LOGGER
+from Backend.metadata.enricher import LyricsEngine, MetadataEngine
 from Backend.telegram import bot
 from Backend.streaming.analytics import (
     StreamMonitor,
@@ -373,25 +374,15 @@ async def get_artist_info2(request: Request):
     params = await get_params(request)
     if not check_auth(params):
         return subsonic_error(40, "Wrong username or password")
+
+    artist_id = params.get("id")
+    artist = await MusicDB.get_artist(artist_id) if artist_id else None
+    artist_name = artist["name"] if artist else params.get("name", "")
+
+    details = await MetadataEngine.get_artist_details(artist_name)
     return subsonic_response({
-        "artistInfo2": {
-            "biography": "",
-            "musicBrainzId": "",
-            "lastFmUrl": "",
-            "smallImageUrl": "",
-            "mediumImageUrl": "",
-            "largeImageUrl": "",
-            "similarArtist": [],
-        },
-        "artistInfo": {
-            "biography": "",
-            "musicBrainzId": "",
-            "lastFmUrl": "",
-            "smallImageUrl": "",
-            "mediumImageUrl": "",
-            "largeImageUrl": "",
-            "similarArtist": [],
-        }
+        "artistInfo2": details,
+        "artistInfo": details,
     })
 
 
@@ -405,15 +396,15 @@ async def get_album_info2(request: Request):
     params = await get_params(request)
     if not check_auth(params):
         return subsonic_error(40, "Wrong username or password")
+
+    album_id = params.get("id")
+    album = await MusicDB.get_album(album_id) if album_id else None
+    album_title = album["title"] if album else ""
+    artist_name = album.get("artist_name", "") if album else ""
+
+    details = await MetadataEngine.get_album_details(album_title, artist_name)
     return subsonic_response({
-        "albumInfo": {
-            "notes": "",
-            "musicBrainzId": "",
-            "lastFmUrl": "",
-            "smallImageUrl": "",
-            "mediumImageUrl": "",
-            "largeImageUrl": ""
-        }
+        "albumInfo": details,
     })
 
 
@@ -441,6 +432,84 @@ async def get_similar_songs2(request: Request):
     return subsonic_response({
         "similarSongs2": {"song": []},
         "similarSongs": {"song": []}
+    })
+
+
+@router.api_route("/rest/getLyrics", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/getLyrics.view", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/rest/getLyrics", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/rest/getLyrics.view", methods=["GET", "POST", "HEAD"])
+async def get_lyrics(request: Request):
+    params = await get_params(request)
+    if not check_auth(params):
+        return subsonic_error(40, "Wrong username or password")
+
+    artist = params.get("artist", "")
+    title = params.get("title", "")
+    track_id = params.get("id")
+    if track_id and (not artist or not title):
+        track = await MusicDB.get_track(track_id)
+        if track:
+            artist = track.get("artist_name", "")
+            title = track.get("title", "")
+
+    lyrics_data = await LyricsEngine.get_lyrics(artist=artist, title=title)
+    content = lyrics_data.get("plain_lyrics") or lyrics_data.get("synced_lyrics") or ""
+
+    return subsonic_response({
+        "lyrics": {
+            "artist": artist,
+            "title": title,
+            "content": content,
+        }
+    })
+
+
+@router.api_route("/rest/getLyricsBySongId", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/getLyricsBySongId.view", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/rest/getLyricsBySongId", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/rest/getLyricsBySongId.view", methods=["GET", "POST", "HEAD"])
+async def get_lyrics_by_song_id(request: Request):
+    params = await get_params(request)
+    if not check_auth(params):
+        return subsonic_error(40, "Wrong username or password")
+
+    track_id = params.get("id")
+    if not track_id:
+        return subsonic_error(10, "Missing song id")
+
+    track = await MusicDB.get_track(track_id)
+    if not track:
+        return subsonic_error(70, "Song not found")
+
+    lyrics_data = await LyricsEngine.get_lyrics(
+        artist=track.get("artist_name", ""),
+        title=track.get("title", ""),
+        album=track.get("album_name", ""),
+        duration=track.get("duration", 0),
+    )
+
+    structured_lyrics = []
+    if lyrics_data.get("structured"):
+        structured_lyrics.append({
+            "lang": "eng",
+            "synced": True,
+            "offset": 0,
+            "line": lyrics_data["structured"],
+        })
+    elif lyrics_data.get("plain_lyrics"):
+        lines = [{"start": 0, "value": l} for l in lyrics_data["plain_lyrics"].splitlines() if l.strip()]
+        structured_lyrics.append({
+            "lang": "eng",
+            "synced": False,
+            "offset": 0,
+            "line": lines,
+        })
+
+    return subsonic_response({
+        "lyricsList": {
+            "structuredLyrics": structured_lyrics
+        }
     })
 
 
@@ -634,6 +703,9 @@ async def stream_song(
     return StreamingResponse(generator, status_code=status_code, headers=headers)
 
 
+_COVER_CACHE: Dict[str, bytes] = {}
+
+
 @router.api_route("/rest/getCoverArt", methods=["GET", "POST", "HEAD"])
 @router.api_route("/rest/getCoverArt.view", methods=["GET", "POST", "HEAD"])
 @router.api_route("/rest/rest/getCoverArt", methods=["GET", "POST", "HEAD"])
@@ -641,17 +713,80 @@ async def stream_song(
 async def get_cover_art(request: Request):
     params = await get_params(request)
     raw_id = params.get("id", "")
-    track_id = raw_id.replace("tr-", "").replace("al-", "").replace("art-", "")
+    target_id = raw_id.replace("tr-", "").replace("al-", "").replace("art-", "")
 
-    if track_id and track_id != "default":
-        track = await MusicDB.get_track(track_id)
-        if track and track.get("cover_file_id"):
-            try:
-                img_bytes = await bot.StreamBot.download_media(track["cover_file_id"], in_memory=True)
-                if img_bytes:
-                    return Response(content=img_bytes.getbuffer(), media_type="image/jpeg")
-            except Exception as e:
-                LOGGER.warning(f"Error downloading cover: {e}")
+    if target_id and target_id != "default":
+        # 1. Check Track
+        track = await MusicDB.get_track(target_id)
+        if track:
+            if track.get("cover_file_id"):
+                try:
+                    img_bytes = await bot.StreamBot.download_media(track["cover_file_id"], in_memory=True)
+                    if img_bytes:
+                        return Response(content=img_bytes.getbuffer(), media_type="image/jpeg")
+                except Exception as e:
+                    LOGGER.warning(f"Error downloading track cover: {e}")
+
+            # Check album for track
+            album = await MusicDB.get_album(track.get("album_id", ""))
+            if album and album.get("cover_file_id"):
+                try:
+                    img_bytes = await bot.StreamBot.download_media(album["cover_file_id"], in_memory=True)
+                    if img_bytes:
+                        return Response(content=img_bytes.getbuffer(), media_type="image/jpeg")
+                except Exception:
+                    pass
+
+        # 2. Check Album directly
+        album = await MusicDB.get_album(target_id)
+        if album:
+            if album.get("cover_file_id"):
+                try:
+                    img_bytes = await bot.StreamBot.download_media(album["cover_file_id"], in_memory=True)
+                    if img_bytes:
+                        return Response(content=img_bytes.getbuffer(), media_type="image/jpeg")
+                except Exception as e:
+                    LOGGER.warning(f"Error downloading album cover: {e}")
+
+            # Check enriched high-res artwork
+            large_url = album.get("large_image_url")
+            if not large_url and album.get("title") and album.get("artist_name"):
+                details = await MetadataEngine.get_album_details(album["title"], album["artist_name"])
+                large_url = details.get("largeImageUrl")
+
+            if large_url:
+                if large_url in _COVER_CACHE:
+                    return Response(content=_COVER_CACHE[large_url], media_type="image/jpeg")
+                try:
+                    import httpx
+                    async with httpx.AsyncClient(timeout=5.0) as client:
+                        resp = await client.get(large_url)
+                        if resp.status_code == 200:
+                            _COVER_CACHE[large_url] = resp.content
+                            return Response(content=resp.content, media_type="image/jpeg")
+                except Exception as e:
+                    LOGGER.debug(f"Error fetching remote album art: {e}")
+
+        # 3. Check Artist directly
+        artist = await MusicDB.get_artist(target_id)
+        if artist:
+            large_url = artist.get("large_image_url")
+            if not large_url and artist.get("name"):
+                details = await MetadataEngine.get_artist_details(artist["name"])
+                large_url = details.get("largeImageUrl")
+
+            if large_url:
+                if large_url in _COVER_CACHE:
+                    return Response(content=_COVER_CACHE[large_url], media_type="image/jpeg")
+                try:
+                    import httpx
+                    async with httpx.AsyncClient(timeout=5.0) as client:
+                        resp = await client.get(large_url)
+                        if resp.status_code == 200:
+                            _COVER_CACHE[large_url] = resp.content
+                            return Response(content=resp.content, media_type="image/jpeg")
+                except Exception as e:
+                    LOGGER.debug(f"Error fetching remote artist photo: {e}")
 
     # Fallback default artwork SVG
     svg = """<svg xmlns="http://www.w3.org/2000/svg" width="300" height="300" viewBox="0 0 100 100">

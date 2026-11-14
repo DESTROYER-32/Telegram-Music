@@ -33,16 +33,52 @@ document.addEventListener("DOMContentLoaded", () => {
   const queueCount = document.getElementById("queue-count");
   const searchInput = document.getElementById("search-input");
 
+  // Views & Tabs
+  const tabArtBtn = document.getElementById("tab-art-btn");
+  const tabLyricsBtn = document.getElementById("tab-lyrics-btn");
+  const viewArtwork = document.getElementById("view-artwork");
+  const viewLyrics = document.getElementById("view-lyrics");
+  const lyricsBadge = document.getElementById("lyrics-badge");
+  const lyricsContainer = document.getElementById("lyrics-scroll-container");
+
   let queue = [];
   let currentIndex = -1;
   let isShuffle = false;
   let isRepeat = false;
+
+  // Lyrics state
+  let currentLyrics = null;
+  let activeLyricIdx = -1;
 
   function fmtTime(sec) {
     if (!sec || isNaN(sec)) return "0:00";
     const m = Math.floor(sec / 60);
     const s = Math.floor(sec % 60);
     return `${m}:${s < 10 ? "0" : ""}${s}`;
+  }
+
+  // --- View Tab Toggling ---
+  if (tabArtBtn && tabLyricsBtn && viewArtwork && viewLyrics) {
+    tabArtBtn.addEventListener("click", () => {
+      tabArtBtn.className = "px-3 py-1 rounded-lg text-xs font-medium text-white bg-zinc-800 shadow";
+      tabLyricsBtn.className = "px-3 py-1 rounded-lg text-xs font-medium text-zinc-400 hover:text-white transition";
+      viewArtwork.classList.remove("hidden");
+      viewArtwork.classList.add("flex");
+      viewLyrics.classList.add("hidden");
+      viewLyrics.classList.remove("flex");
+    });
+
+    tabLyricsBtn.addEventListener("click", () => {
+      tabLyricsBtn.className = "px-3 py-1 rounded-lg text-xs font-medium text-white bg-zinc-800 shadow";
+      tabArtBtn.className = "px-3 py-1 rounded-lg text-xs font-medium text-zinc-400 hover:text-white transition";
+      viewLyrics.classList.remove("hidden");
+      viewLyrics.classList.add("flex");
+      viewArtwork.classList.add("hidden");
+      viewArtwork.classList.remove("flex");
+
+      // Auto scroll active lyric into view
+      scrollToActiveLyric();
+    });
   }
 
   async function loadLibrary() {
@@ -121,6 +157,119 @@ document.addEventListener("DOMContentLoaded", () => {
         }
       }
     }
+
+    // Load lyrics for the current track
+    loadTrackLyrics(t.id);
+  }
+
+  async function loadTrackLyrics(trackId) {
+    currentLyrics = null;
+    activeLyricIdx = -1;
+    if (lyricsBadge) lyricsBadge.classList.add("hidden");
+    if (lyricsContainer) {
+      lyricsContainer.innerHTML = `
+        <div class="text-center py-20 text-zinc-500 text-sm">
+          <i class="fa-solid fa-spinner fa-spin text-lg mb-2 text-pink-400"></i>
+          <div>Loading lyrics...</div>
+        </div>
+      `;
+    }
+
+    try {
+      const res = await fetch(`/api/tracks/${trackId}/lyrics`);
+      const data = await res.json();
+      currentLyrics = data;
+
+      if (!lyricsContainer) return;
+
+      if (data.synced && data.structured && data.structured.length > 0) {
+        if (lyricsBadge) {
+          lyricsBadge.classList.remove("hidden");
+          lyricsBadge.classList.add("flex");
+        }
+        let html = "";
+        data.structured.forEach((line, i) => {
+          html += `
+            <p id="lyric-line-${i}" 
+               data-start="${line.start}"
+               onclick="seekToLyric(${line.start / 1000})"
+               class="lyric-line text-lg font-medium text-zinc-500 hover:text-zinc-200 transition-all duration-200 cursor-pointer py-1.5 select-none">
+              ${line.value || "♪"}
+            </p>
+          `;
+        });
+        lyricsContainer.innerHTML = html;
+      } else if (data.plain_lyrics) {
+        let lines = data.plain_lyrics.split("\n");
+        let html = "";
+        lines.forEach(l => {
+          html += `<p class="text-base text-zinc-300 py-1 leading-relaxed">${l || " "}</p>`;
+        });
+        lyricsContainer.innerHTML = html;
+      } else {
+        lyricsContainer.innerHTML = `
+          <div class="text-center py-20 text-zinc-500 text-sm">
+            <i class="fa-solid fa-compact-disc text-2xl text-zinc-600 mb-2"></i>
+            <div>No lyrics available for this track.</div>
+          </div>
+        `;
+      }
+    } catch (e) {
+      if (lyricsContainer) {
+        lyricsContainer.innerHTML = `<div class="text-center py-20 text-zinc-500 text-sm">Could not load lyrics.</div>`;
+      }
+    }
+  }
+
+  // Seek on click
+  window.seekToLyric = function(sec) {
+    if (audio && !isNaN(sec)) {
+      audio.currentTime = sec;
+      if (audio.paused) audio.play();
+    }
+  };
+
+  function updateActiveLyric() {
+    if (!currentLyrics || !currentLyrics.synced || !currentLyrics.structured || !lyricsContainer) return;
+    const currentMs = audio.currentTime * 1000;
+    const lines = currentLyrics.structured;
+
+    let newIdx = -1;
+    for (let i = 0; i < lines.length; i++) {
+      if (currentMs >= lines[i].start) {
+        newIdx = i;
+      } else {
+        break;
+      }
+    }
+
+    if (newIdx !== activeLyricIdx) {
+      if (activeLyricIdx >= 0) {
+        const oldEl = document.getElementById(`lyric-line-${activeLyricIdx}`);
+        if (oldEl) {
+          oldEl.className = "lyric-line text-lg font-medium text-zinc-500 hover:text-zinc-200 transition-all duration-200 cursor-pointer py-1.5 select-none";
+        }
+      }
+
+      activeLyricIdx = newIdx;
+
+      if (activeLyricIdx >= 0) {
+        const newEl = document.getElementById(`lyric-line-${activeLyricIdx}`);
+        if (newEl) {
+          newEl.className = "lyric-line text-2xl font-bold text-white scale-105 transition-all duration-200 cursor-pointer py-2 select-none text-pink-400";
+          scrollToActiveLyric();
+        }
+      }
+    }
+  }
+
+  function scrollToActiveLyric() {
+    if (activeLyricIdx >= 0 && lyricsContainer) {
+      const activeEl = document.getElementById(`lyric-line-${activeLyricIdx}`);
+      if (activeEl) {
+        activeEl.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+    }
   }
 
   if (playBtn) {
@@ -170,6 +319,9 @@ document.addEventListener("DOMContentLoaded", () => {
     if (progressBar) progressBar.style.width = pct + "%";
     if (timeCurrent) timeCurrent.textContent = fmtTime(audio.currentTime);
     if (timeTotal) timeTotal.textContent = fmtTime(audio.duration);
+
+    // Highlight synchronized karaoke lyrics
+    updateActiveLyric();
   });
 
   if (progressContainer) {

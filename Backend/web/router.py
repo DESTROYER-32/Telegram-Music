@@ -6,6 +6,7 @@ from fastapi.templating import Jinja2Templates
 
 from Backend.config import Config
 from Backend.database.db import MusicDB
+from Backend.metadata.enricher import LyricsEngine, MetadataEngine
 from Backend.telegram import bot, scanner
 from Backend.streaming.analytics import (
     StreamMonitor,
@@ -344,3 +345,41 @@ async def api_get_analytics_summary():
     summary = await MusicDB.get_analytics_summary()
     summary["active_streams_count"] = len(StreamMonitor.get_active_streams())
     return summary
+
+
+# --- Metadata & Lyrics Endpoints ---
+
+@web_router.get("/api/tracks/{track_id}/lyrics")
+async def api_get_lyrics(track_id: str):
+    """Fetch synchronized LRC or plain lyrics for a track."""
+    track = await MusicDB.get_track(track_id)
+    if not track:
+        raise HTTPException(status_code=404, detail="Track not found")
+    return await LyricsEngine.get_lyrics(
+        artist=track.get("artist_name", ""),
+        title=track.get("title", ""),
+        album=track.get("album_name", ""),
+        duration=track.get("duration", 0),
+    )
+
+
+@web_router.get("/api/artists/{artist_id}/info")
+async def api_get_artist_info(artist_id: str):
+    """Fetch enriched artist biography, MusicBrainz ID, and photo."""
+    artist = await MusicDB.get_artist(artist_id)
+    if not artist:
+        raise HTTPException(status_code=404, detail="Artist not found")
+    details = await MetadataEngine.get_artist_details(artist["name"])
+    details["artist"] = artist
+    return details
+
+
+@web_router.get("/api/albums/{album_id}/info")
+async def api_get_album_info(album_id: str):
+    """Fetch enriched album notes, release date, and high-res cover art."""
+    album = await MusicDB.get_album(album_id)
+    if not album:
+        raise HTTPException(status_code=404, detail="Album not found")
+    details = await MetadataEngine.get_album_details(album["title"], album.get("artist_name", ""))
+    details["album"] = album
+    return details
