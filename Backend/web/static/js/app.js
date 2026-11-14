@@ -12,12 +12,16 @@ document.addEventListener("DOMContentLoaded", () => {
   const volIcon = document.getElementById("vol-icon");
   const volSlider = document.getElementById("volume-slider");
 
-  const progressContainer = document.getElementById("progress-bar-container");
-  const progressBar = document.getElementById("progress-bar");
+  // Waveform elements
+  const waveformCanvas = document.getElementById("waveform-canvas");
+  const waveformContainer = document.getElementById("waveform-container");
+  const waveformTooltip = document.getElementById("waveform-tooltip");
   const timeCurrent = document.getElementById("time-current");
   const timeTotal = document.getElementById("time-total");
 
-  // Hero views
+  // Hero & Vinyl views
+  const vinylAssembly = document.getElementById("vinyl-assembly");
+  const vinylLabelImg = document.getElementById("vinyl-label-img");
   const nowCover = document.getElementById("now-cover");
   const nowTitle = document.getElementById("now-title");
   const nowArtist = document.getElementById("now-artist");
@@ -27,11 +31,14 @@ document.addEventListener("DOMContentLoaded", () => {
   // Dock views
   const dockTitle = document.getElementById("dock-title");
   const dockArtist = document.getElementById("dock-artist");
+  const dockThumb = document.getElementById("dock-thumb");
 
   // Queue container
   const queueContainer = document.getElementById("queue-container");
   const queueCount = document.getElementById("queue-count");
   const searchInput = document.getElementById("search-input");
+  const qTabAll = document.getElementById("q-tab-all");
+  const qTabFlac = document.getElementById("q-tab-flac");
 
   // Views & Tabs
   const tabArtBtn = document.getElementById("tab-art-btn");
@@ -41,14 +48,20 @@ document.addEventListener("DOMContentLoaded", () => {
   const lyricsBadge = document.getElementById("lyrics-badge");
   const lyricsContainer = document.getElementById("lyrics-scroll-container");
 
+  let fullLibrary = [];
   let queue = [];
   let currentIndex = -1;
   let isShuffle = false;
   let isRepeat = false;
+  let filterFlacOnly = false;
 
   // Lyrics state
   let currentLyrics = null;
   let activeLyricIdx = -1;
+
+  // Waveform state
+  let waveformBars = [];
+  const TOTAL_BARS = 85;
 
   function fmtTime(sec) {
     if (!sec || isNaN(sec)) return "0:00";
@@ -57,11 +70,104 @@ document.addEventListener("DOMContentLoaded", () => {
     return `${m}:${s < 10 ? "0" : ""}${s}`;
   }
 
+  // --- Generate Deterministic Waveform Profile for Song ---
+  function generateWaveformProfile(trackId) {
+    let seed = 0;
+    if (trackId) {
+      for (let i = 0; i < trackId.length; i++) {
+        seed = (seed * 31 + trackId.charCodeAt(i)) & 0xffffffff;
+      }
+    }
+    const bars = [];
+    let prev = 0.45;
+    for (let i = 0; i < TOTAL_BARS; i++) {
+      // Pseudo random walk with envelope
+      seed = (seed * 9301 + 49297) % 233280;
+      const rnd = seed / 233280.0;
+      // Envelope shaping: lower at start and end
+      const envelope = Math.sin((i / TOTAL_BARS) * Math.PI);
+      const val = 0.2 + (0.8 * rnd * envelope) + (prev * 0.15);
+      bars.push(Math.min(1.0, Math.max(0.15, val)));
+      prev = val;
+    }
+    return bars;
+  }
+
+  // --- Draw Waveform Canvas ---
+  function drawWaveform() {
+    if (!waveformCanvas) return;
+    const ctx = waveformCanvas.getContext("2d");
+    const width = waveformCanvas.clientWidth || 400;
+    const height = waveformCanvas.clientHeight || 32;
+
+    if (waveformCanvas.width !== width || waveformCanvas.height !== height) {
+      waveformCanvas.width = width;
+      waveformCanvas.height = height;
+    }
+
+    ctx.clearRect(0, 0, width, height);
+
+    const progress = (audio && audio.duration) ? (audio.currentTime / audio.duration) : 0;
+    const barWidth = width / TOTAL_BARS;
+    const gap = 1.8;
+    const actualWidth = Math.max(1.5, barWidth - gap);
+
+    for (let i = 0; i < TOTAL_BARS; i++) {
+      const barHeight = Math.max(3, waveformBars[i] * height * 0.9);
+      const x = i * barWidth;
+      const y = (height - barHeight) / 2;
+      const isPlayed = (i / TOTAL_BARS) <= progress;
+
+      if (isPlayed) {
+        // Gradient fill for played bars: neon violet to pink
+        const grad = ctx.createLinearGradient(0, y, 0, y + barHeight);
+        grad.addColorStop(0, "#C084FC");
+        grad.addColorStop(1, "#EC4899");
+        ctx.fillStyle = grad;
+      } else {
+        // Dim zinc fill for unplayed
+        ctx.fillStyle = "#3F3F46";
+      }
+
+      // Rounded rectangle
+      ctx.beginPath();
+      const radius = 1.5;
+      ctx.roundRect ? ctx.roundRect(x, y, actualWidth, barHeight, radius) : ctx.rect(x, y, actualWidth, barHeight);
+      ctx.fill();
+    }
+  }
+
+  // Waveform Click to Seek & Hover Tooltip
+  if (waveformContainer && waveformCanvas) {
+    waveformContainer.addEventListener("mousemove", (e) => {
+      const rect = waveformContainer.getBoundingClientRect();
+      const pos = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+      if (waveformTooltip && audio.duration) {
+        waveformTooltip.classList.remove("hidden");
+        waveformTooltip.style.left = `${pos * 100}%`;
+        waveformTooltip.textContent = fmtTime(pos * audio.duration);
+      }
+    });
+
+    waveformContainer.addEventListener("mouseleave", () => {
+      if (waveformTooltip) waveformTooltip.classList.add("hidden");
+    });
+
+    waveformContainer.addEventListener("click", (e) => {
+      const rect = waveformContainer.getBoundingClientRect();
+      const pos = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+      if (audio.duration) {
+        audio.currentTime = pos * audio.duration;
+        drawWaveform();
+      }
+    });
+  }
+
   // --- View Tab Toggling ---
   if (tabArtBtn && tabLyricsBtn && viewArtwork && viewLyrics) {
     tabArtBtn.addEventListener("click", () => {
-      tabArtBtn.className = "px-3 py-1 rounded-lg text-xs font-medium text-white bg-zinc-800 shadow";
-      tabLyricsBtn.className = "px-3 py-1 rounded-lg text-xs font-medium text-zinc-400 hover:text-white transition";
+      tabArtBtn.className = "px-3.5 py-1.5 rounded-lg text-xs font-medium text-white bg-zinc-800 shadow flex items-center space-x-1.5";
+      tabLyricsBtn.className = "px-3.5 py-1.5 rounded-lg text-xs font-medium text-zinc-400 hover:text-white transition flex items-center space-x-1.5";
       viewArtwork.classList.remove("hidden");
       viewArtwork.classList.add("flex");
       viewLyrics.classList.add("hidden");
@@ -69,22 +175,53 @@ document.addEventListener("DOMContentLoaded", () => {
     });
 
     tabLyricsBtn.addEventListener("click", () => {
-      tabLyricsBtn.className = "px-3 py-1 rounded-lg text-xs font-medium text-white bg-zinc-800 shadow";
-      tabArtBtn.className = "px-3 py-1 rounded-lg text-xs font-medium text-zinc-400 hover:text-white transition";
+      tabLyricsBtn.className = "px-3.5 py-1.5 rounded-lg text-xs font-medium text-white bg-zinc-800 shadow flex items-center space-x-1.5";
+      tabArtBtn.className = "px-3.5 py-1.5 rounded-lg text-xs font-medium text-zinc-400 hover:text-white transition flex items-center space-x-1.5";
       viewLyrics.classList.remove("hidden");
       viewLyrics.classList.add("flex");
       viewArtwork.classList.add("hidden");
       viewArtwork.classList.remove("flex");
-
-      // Auto scroll active lyric into view
       scrollToActiveLyric();
     });
+  }
+
+  // --- Queue Filter Tabs ---
+  if (qTabAll && qTabFlac) {
+    qTabAll.addEventListener("click", () => {
+      filterFlacOnly = false;
+      qTabAll.className = "px-2.5 py-1 rounded font-medium text-white bg-zinc-800";
+      qTabFlac.className = "px-2.5 py-1 rounded font-medium text-zinc-400 hover:text-white transition";
+      applyFilters();
+    });
+    qTabFlac.addEventListener("click", () => {
+      filterFlacOnly = true;
+      qTabFlac.className = "px-2.5 py-1 rounded font-medium text-white bg-zinc-800";
+      qTabAll.className = "px-2.5 py-1 rounded font-medium text-zinc-400 hover:text-white transition";
+      applyFilters();
+    });
+  }
+
+  function applyFilters() {
+    let list = fullLibrary;
+    if (filterFlacOnly) {
+      list = list.filter(t => (t.suffix || "").toLowerCase() === "flac");
+    }
+    const q = searchInput ? searchInput.value.toLowerCase().trim() : "";
+    if (q) {
+      list = list.filter(t =>
+        (t.title && t.title.toLowerCase().includes(q)) ||
+        (t.artist_name && t.artist_name.toLowerCase().includes(q))
+      );
+    }
+    queue = list;
+    renderQueue(queue);
   }
 
   async function loadLibrary() {
     try {
       const res = await fetch("/api/tracks");
-      queue = await res.json();
+      fullLibrary = await res.json();
+      queue = [...fullLibrary];
       renderQueue(queue);
       if (queue.length > 0 && currentIndex === -1) {
         setTrack(0, false);
@@ -100,7 +237,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
     queueContainer.innerHTML = "";
     if (!tracks.length) {
-      queueContainer.innerHTML = `<div class="p-4 text-center text-xs text-zinc-500">No tracks found.</div>`;
+      queueContainer.innerHTML = `<div class="p-6 text-center text-xs text-zinc-500">No tracks match your filter.</div>`;
       return;
     }
 
@@ -112,12 +249,12 @@ document.addEventListener("DOMContentLoaded", () => {
       const isFlac = fmt === 'FLAC';
       
       item.innerHTML = `
-        <img src="/rest/getCoverArt?id=${t.id}" class="w-10 h-10 rounded-lg bg-zinc-800 object-cover flex-shrink-0" onerror="this.src='/rest/getCoverArt?id=default'">
-        <div class="truncate flex-1">
+        <img src="/rest/getCoverArt?id=${t.id}" class="w-9 h-9 rounded-lg bg-zinc-800 object-cover flex-shrink-0" onerror="this.src='/rest/getCoverArt?id=default'">
+        <div class="truncate flex-1 min-w-0">
           <div class="text-xs font-semibold text-white truncate ${idx === currentIndex ? 'text-purple-300' : ''}">${t.title}</div>
           <div class="text-[11px] text-zinc-400 truncate">${t.artist_name || 'Unknown'}</div>
         </div>
-        <span class="text-[9px] font-mono px-1.5 py-0.5 rounded ${isFlac ? 'bg-purple-500/20 text-purple-300' : 'bg-zinc-800 text-zinc-400'}">${fmt}</span>
+        <span class="text-[9px] font-mono px-1.5 py-0.5 rounded ${isFlac ? 'bg-purple-500/20 text-purple-300 border border-purple-500/30' : 'bg-zinc-800 text-zinc-400'}">${fmt}</span>
       `;
 
       item.addEventListener("click", () => setTrack(idx, true));
@@ -135,18 +272,25 @@ document.addEventListener("DOMContentLoaded", () => {
       audio.play().catch(e => console.warn("Auto-play blocked or failed:", e));
     }
 
+    // Generate waveform
+    waveformBars = generateWaveformProfile(t.id);
+    drawWaveform();
+
     // Update displays
+    const coverUrl = `/rest/getCoverArt?id=${t.id}`;
     if (nowTitle) nowTitle.textContent = t.title;
     if (nowArtist) nowArtist.textContent = t.artist_name || "Unknown Artist";
     if (nowAlbum) nowAlbum.textContent = t.album_name || "Singles";
-    if (nowCover) nowCover.src = `/rest/getCoverArt?id=${t.id}`;
+    if (nowCover) nowCover.src = coverUrl;
+    if (vinylLabelImg) vinylLabelImg.src = coverUrl;
+    if (dockThumb) dockThumb.src = coverUrl;
     if (formatBadge) formatBadge.textContent = (t.suffix || "flac").toUpperCase();
 
     if (dockTitle) dockTitle.textContent = t.title;
     if (dockArtist) dockArtist.textContent = t.artist_name || "Unknown Artist";
     if (t.duration && timeTotal) timeTotal.textContent = fmtTime(t.duration);
 
-    // Re-render queue highlight
+    // Queue highlight
     if (queueContainer) {
       const children = queueContainer.children;
       for (let i = 0; i < children.length; i++) {
@@ -158,7 +302,7 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     }
 
-    // Load lyrics for the current track
+    // Load lyrics
     loadTrackLyrics(t.id);
   }
 
@@ -221,11 +365,12 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
-  // Seek on click
+  // Seek on lyric line click
   window.seekToLyric = function(sec) {
     if (audio && !isNaN(sec)) {
       audio.currentTime = sec;
       if (audio.paused) audio.play();
+      drawWaveform();
     }
   };
 
@@ -272,6 +417,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
+  // --- Audio Event Listeners & Vinyl Turntable States ---
   if (playBtn) {
     playBtn.addEventListener("click", () => {
       if (!audio.src && queue.length > 0) {
@@ -288,10 +434,18 @@ document.addEventListener("DOMContentLoaded", () => {
 
   audio.addEventListener("play", () => {
     if (playIcon) playIcon.className = "fa-solid fa-pause text-sm";
+    if (vinylAssembly) {
+      vinylAssembly.classList.remove("stopped", "paused");
+      vinylAssembly.classList.add("playing");
+    }
   });
 
   audio.addEventListener("playing", () => {
     if (playIcon) playIcon.className = "fa-solid fa-pause text-sm";
+    if (vinylAssembly) {
+      vinylAssembly.classList.remove("stopped", "paused");
+      vinylAssembly.classList.add("playing");
+    }
   });
 
   audio.addEventListener("waiting", () => {
@@ -300,37 +454,39 @@ document.addEventListener("DOMContentLoaded", () => {
 
   audio.addEventListener("pause", () => {
     if (playIcon) playIcon.className = "fa-solid fa-play ml-0.5 text-sm";
+    if (vinylAssembly) {
+      vinylAssembly.classList.remove("playing");
+      vinylAssembly.classList.add("paused");
+    }
   });
 
   audio.addEventListener("loadedmetadata", () => {
     if (audio.duration && timeTotal) {
       timeTotal.textContent = fmtTime(audio.duration);
     }
+    drawWaveform();
   });
 
   audio.addEventListener("error", (e) => {
     console.error("Audio playback error:", audio.error);
     if (playIcon) playIcon.className = "fa-solid fa-circle-exclamation text-sm text-red-400";
+    if (vinylAssembly) {
+      vinylAssembly.classList.remove("playing");
+      vinylAssembly.classList.add("stopped");
+    }
   });
 
   audio.addEventListener("timeupdate", () => {
     if (!audio.duration) return;
-    const pct = (audio.currentTime / audio.duration) * 100;
-    if (progressBar) progressBar.style.width = pct + "%";
     if (timeCurrent) timeCurrent.textContent = fmtTime(audio.currentTime);
     if (timeTotal) timeTotal.textContent = fmtTime(audio.duration);
+
+    // Redraw waveform progress
+    drawWaveform();
 
     // Highlight synchronized karaoke lyrics
     updateActiveLyric();
   });
-
-  if (progressContainer) {
-    progressContainer.addEventListener("click", (e) => {
-      const rect = progressContainer.getBoundingClientRect();
-      const pos = (e.clientX - rect.left) / rect.width;
-      if (audio.duration) audio.currentTime = pos * audio.duration;
-    });
-  }
 
   if (prevBtn) {
     prevBtn.addEventListener("click", () => {
@@ -363,6 +519,7 @@ document.addEventListener("DOMContentLoaded", () => {
     shuffleBtn.addEventListener("click", () => {
       isShuffle = !isShuffle;
       shuffleBtn.classList.toggle("text-purple-400", isShuffle);
+      shuffleBtn.classList.toggle("text-zinc-500", !isShuffle);
     });
   }
 
@@ -370,6 +527,7 @@ document.addEventListener("DOMContentLoaded", () => {
     repeatBtn.addEventListener("click", () => {
       isRepeat = !isRepeat;
       repeatBtn.classList.toggle("text-purple-400", isRepeat);
+      repeatBtn.classList.toggle("text-zinc-500", !isRepeat);
     });
   }
 
@@ -393,22 +551,13 @@ document.addEventListener("DOMContentLoaded", () => {
 
   if (searchInput) {
     let timer = null;
-    searchInput.addEventListener("input", (e) => {
+    searchInput.addEventListener("input", () => {
       clearTimeout(timer);
-      const q = e.target.value.toLowerCase().trim();
-      timer = setTimeout(() => {
-        if (!q) {
-          renderQueue(queue);
-          return;
-        }
-        const filtered = queue.filter(t =>
-          (t.title && t.title.toLowerCase().includes(q)) ||
-          (t.artist_name && t.artist_name.toLowerCase().includes(q))
-        );
-        renderQueue(filtered);
-      }, 200);
+      timer = setTimeout(applyFilters, 150);
     });
   }
+
+  window.addEventListener("resize", drawWaveform);
 
   loadLibrary();
 });

@@ -524,6 +524,55 @@ async def get_bookmarks(request: Request):
     return subsonic_response({"bookmarks": {"bookmark": []}})
 
 
+@router.api_route("/rest/createBookmark", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/createBookmark.view", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/rest/createBookmark", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/rest/createBookmark.view", methods=["GET", "POST", "HEAD"])
+async def create_bookmark(request: Request):
+    params = await get_params(request)
+    if not check_auth(params):
+        return subsonic_error(40, "Wrong username or password")
+    return subsonic_response({})
+
+
+@router.api_route("/rest/deleteBookmark", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/deleteBookmark.view", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/rest/deleteBookmark", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/rest/deleteBookmark.view", methods=["GET", "POST", "HEAD"])
+async def delete_bookmark(request: Request):
+    params = await get_params(request)
+    if not check_auth(params):
+        return subsonic_error(40, "Wrong username or password")
+    return subsonic_response({})
+
+
+@router.api_route("/rest/getNowPlaying", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/getNowPlaying.view", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/rest/getNowPlaying", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/rest/getNowPlaying.view", methods=["GET", "POST", "HEAD"])
+async def get_now_playing(request: Request):
+    params = await get_params(request)
+    if not check_auth(params):
+        return subsonic_error(40, "Wrong username or password")
+
+    active = StreamMonitor.get_active_streams()
+    entries = []
+    for s in active:
+        entries.append({
+            "id": s["track_id"],
+            "title": s["title"],
+            "artist": s["artist_name"],
+            "album": s["album_name"],
+            "duration": s["duration"],
+            "bitRate": s["bitrate"],
+            "suffix": (s["suffix"] or "mp3").lower(),
+            "username": s["client_name"],
+            "minutesAgo": 0,
+            "playerId": s["bot_index"],
+        })
+    return subsonic_response({"nowPlaying": {"entry": entries}})
+
+
 @router.api_route("/rest/getSong", methods=["GET", "POST", "HEAD"])
 @router.api_route("/rest/getSong.view", methods=["GET", "POST", "HEAD"])
 @router.api_route("/rest/rest/getSong", methods=["GET", "POST", "HEAD"])

@@ -1,49 +1,133 @@
 {% extends "base.html" %}
 
-{% block title %}Media Library - Telegram Music Server{% endblock %}
+{% block title %}Media Library & Discography - Telegram Music Server{% endblock %}
 
 {% block content %}
 <div class="max-w-7xl mx-auto px-4 lg:px-8 py-8 space-y-6">
 
-  <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+  <!-- Header & View Switcher -->
+  <div class="flex flex-col md:flex-row md:items-center justify-between gap-4">
     <div>
-      <h1 class="text-2xl font-bold tracking-tight text-white">Media Library</h1>
-      <p class="text-xs text-zinc-400 mt-1">Browse and search all tracks indexed from your Telegram channels.</p>
+      <h1 class="text-2xl font-bold tracking-tight text-white flex items-center space-x-2.5">
+        <i class="fa-solid fa-compact-disc text-purple-400"></i>
+        <span>Audiophile Discography & Media Library</span>
+      </h1>
+      <p class="text-xs text-zinc-400 mt-1">Direct MTProto FLAC & MP3 streaming indexed from your Telegram channels.</p>
     </div>
 
-    <div class="w-full sm:w-80 relative">
+    <!-- Search input -->
+    <div class="w-full md:w-80 relative">
       <i class="fa-solid fa-magnifying-glass absolute left-3 top-2.5 text-zinc-500 text-xs"></i>
-      <input id="media-search" type="text" placeholder="Search by title, artist, or album..."
+      <input id="media-search" type="text" placeholder="Search title, artist, or release..."
              class="field pl-8 pr-4 py-2 text-xs">
     </div>
   </div>
 
-  <div class="glass-panel overflow-hidden bg-zinc-900/40">
+  <!-- Filters & View Switcher Toolbar -->
+  <div class="flex flex-wrap items-center justify-between gap-3 pt-1">
+    
+    <!-- View Switcher (Tracks / Albums / Artists) -->
+    <div class="flex items-center space-x-1.5 bg-zinc-900/90 p-1 rounded-xl border border-zinc-800 text-xs">
+      <button id="view-tracks-btn" onclick="switchView('tracks')" class="px-3.5 py-1.5 rounded-lg font-medium text-white bg-zinc-800 shadow flex items-center space-x-1.5">
+        <i class="fa-solid fa-music text-purple-400"></i>
+        <span>Tracks</span>
+      </button>
+      <button id="view-albums-btn" onclick="switchView('albums')" class="px-3.5 py-1.5 rounded-lg font-medium text-zinc-400 hover:text-white transition flex items-center space-x-1.5">
+        <i class="fa-solid fa-record-vinyl text-pink-400"></i>
+        <span>Albums</span>
+      </button>
+      <button id="view-artists-btn" onclick="switchView('artists')" class="px-3.5 py-1.5 rounded-lg font-medium text-zinc-400 hover:text-white transition flex items-center space-x-1.5">
+        <i class="fa-solid fa-user-group text-blue-400"></i>
+        <span>Artists</span>
+      </button>
+    </div>
+
+    <!-- Format Filter Pills -->
+    <div class="flex items-center space-x-2 text-xs font-mono">
+      <span class="text-zinc-500 text-[11px] uppercase mr-1">Format:</span>
+      <button id="filter-all" onclick="filterFormat('all')" class="px-2.5 py-1 rounded-lg bg-zinc-800 text-white font-medium border border-zinc-700">All</button>
+      <button id="filter-flac" onclick="filterFormat('flac')" class="px-2.5 py-1 rounded-lg bg-zinc-900 text-zinc-400 hover:text-purple-300 font-medium border border-zinc-800 transition">FLAC Lossless</button>
+      <button id="filter-mp3" onclick="filterFormat('mp3')" class="px-2.5 py-1 rounded-lg bg-zinc-900 text-zinc-400 hover:text-emerald-300 font-medium border border-zinc-800 transition">MP3 / AAC</button>
+    </div>
+
+  </div>
+
+  <!-- 1. Tracks View Table -->
+  <div id="container-tracks" class="glass-panel overflow-hidden bg-zinc-900/40">
     <table class="w-full text-left text-xs text-zinc-400">
-      <thead class="bg-zinc-900/80 uppercase text-[10px] text-zinc-500 border-b border-zinc-800">
+      <thead class="bg-zinc-900/90 uppercase text-[10px] text-zinc-500 border-b border-zinc-800">
         <tr>
-          <th class="py-3 px-4 w-12 text-center">#</th>
-          <th class="py-3 px-4">Title</th>
-          <th class="py-3 px-4">Artist</th>
-          <th class="py-3 px-4">Album</th>
-          <th class="py-3 px-4 text-center">Format</th>
-          <th class="py-3 px-4 text-right">Size</th>
-          <th class="py-3 px-4 text-right">Duration</th>
-          <th class="py-3 px-4 text-center w-24">Actions</th>
+          <th class="py-3.5 px-4 w-12 text-center">#</th>
+          <th class="py-3.5 px-4">Title</th>
+          <th class="py-3.5 px-4">Artist</th>
+          <th class="py-3.5 px-4">Album</th>
+          <th class="py-3.5 px-4 text-center">Format</th>
+          <th class="py-3.5 px-4 text-right">Size</th>
+          <th class="py-3.5 px-4 text-right">Duration</th>
+          <th class="py-3.5 px-4 text-center w-24">Play</th>
         </tr>
       </thead>
       <tbody id="media-table-body" class="divide-y divide-zinc-800/40">
         <tr>
-          <td colspan="8" class="text-center py-10 text-zinc-500">Loading library...</td>
+          <td colspan="8" class="text-center py-12 text-zinc-500">Loading tracks...</td>
         </tr>
       </tbody>
     </table>
   </div>
 
+  <!-- 2. Albums Discography Grid View -->
+  <div id="container-albums" class="hidden grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4">
+    <!-- Populated by JavaScript -->
+  </div>
+
+  <!-- 3. Artists Grid View -->
+  <div id="container-artists" class="hidden grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
+    <!-- Populated by JavaScript -->
+  </div>
+
 </div>
+
+<!-- Mini Player Floating Bar -->
+<div id="mini-player" class="fixed bottom-0 left-0 right-0 h-20 bg-zinc-950/95 backdrop-blur-xl border-t border-zinc-800 px-6 hidden items-center justify-between z-50">
+  <div class="flex items-center space-x-3.5 w-1/3 min-w-0">
+    <img id="player-thumb" src="/rest/getCoverArt?id=default" class="w-12 h-12 rounded-lg bg-zinc-800 object-cover border border-zinc-700/60 shadow shrink-0">
+    <div class="truncate">
+      <div id="player-title" class="text-sm font-semibold text-white truncate">Track Title</div>
+      <div id="player-artist" class="text-xs text-zinc-400 truncate">Artist</div>
+    </div>
+  </div>
+
+  <div class="flex flex-col items-center w-1/3">
+    <div class="flex items-center space-x-4 mb-1">
+      <button id="p-play-btn" class="w-9 h-9 rounded-full bg-white text-black flex items-center justify-center hover:scale-105 transition shadow">
+        <i id="p-icon" class="fa-solid fa-pause text-xs ml-0.5"></i>
+      </button>
+    </div>
+    <div class="w-full flex items-center space-x-2 text-[10px] font-mono text-zinc-400">
+      <span id="p-curr">0:00</span>
+      <div id="p-bar-bg" class="flex-1 h-1.5 bg-zinc-800 rounded-full cursor-pointer relative overflow-hidden">
+        <div id="p-bar" class="h-full bg-gradient-to-r from-purple-500 to-pink-500 rounded-full w-0"></div>
+      </div>
+      <span id="p-total">0:00</span>
+    </div>
+  </div>
+
+  <div class="flex justify-end w-1/3">
+    <a href="/player" class="btn-ghost px-3.5 py-1.5 text-xs text-purple-300">
+      <span>Full Player</span>
+      <i class="fa-solid fa-up-right-from-square text-[10px] ml-1"></i>
+    </a>
+  </div>
+</div>
+
+<audio id="global-audio" preload="auto"></audio>
 
 <script>
 let allTracks = [];
+let allAlbums = [];
+let allArtists = [];
+let currentView = "tracks";
+let formatFilter = "all";
 
 function fmtTime(s) {
   if (!s || isNaN(s)) return "0:00";
@@ -52,10 +136,79 @@ function fmtTime(s) {
   return `${m}:${sec < 10 ? '0' : ''}${sec}`;
 }
 
-function renderMedia(tracks) {
+function switchView(view) {
+  currentView = view;
+  const tBtn = document.getElementById("view-tracks-btn");
+  const aBtn = document.getElementById("view-albums-btn");
+  const rBtn = document.getElementById("view-artists-btn");
+
+  const tCont = document.getElementById("container-tracks");
+  const aCont = document.getElementById("container-albums");
+  const rCont = document.getElementById("container-artists");
+
+  // Reset tabs
+  [tBtn, aBtn, rBtn].forEach(b => {
+    b.className = "px-3.5 py-1.5 rounded-lg font-medium text-zinc-400 hover:text-white transition flex items-center space-x-1.5";
+  });
+  tCont.classList.add("hidden");
+  aCont.classList.add("hidden");
+  rCont.classList.add("hidden");
+
+  if (view === "tracks") {
+    tBtn.className = "px-3.5 py-1.5 rounded-lg font-medium text-white bg-zinc-800 shadow flex items-center space-x-1.5";
+    tCont.classList.remove("hidden");
+    renderTracks();
+  } else if (view === "albums") {
+    aBtn.className = "px-3.5 py-1.5 rounded-lg font-medium text-white bg-zinc-800 shadow flex items-center space-x-1.5";
+    aCont.classList.remove("hidden");
+    renderAlbums();
+  } else if (view === "artists") {
+    rBtn.className = "px-3.5 py-1.5 rounded-lg font-medium text-white bg-zinc-800 shadow flex items-center space-x-1.5";
+    rCont.classList.remove("hidden");
+    renderArtists();
+  }
+}
+
+function filterFormat(fmt) {
+  formatFilter = fmt;
+  const fAll = document.getElementById("filter-all");
+  const fFlac = document.getElementById("filter-flac");
+  const fMp3 = document.getElementById("filter-mp3");
+
+  [fAll, fFlac, fMp3].forEach(b => {
+    b.className = "px-2.5 py-1 rounded-lg bg-zinc-900 text-zinc-400 font-medium border border-zinc-800 transition";
+  });
+
+  if (fmt === "all") fAll.className = "px-2.5 py-1 rounded-lg bg-zinc-800 text-white font-medium border border-zinc-700";
+  if (fmt === "flac") fFlac.className = "px-2.5 py-1 rounded-lg bg-purple-950/80 text-purple-300 font-medium border border-purple-500/40";
+  if (fmt === "mp3") fMp3.className = "px-2.5 py-1 rounded-lg bg-emerald-950/80 text-emerald-300 font-medium border border-emerald-500/40";
+
+  if (currentView === "tracks") renderTracks();
+}
+
+function getFilteredTracks() {
+  let list = allTracks;
+  if (formatFilter === "flac") {
+    list = list.filter(t => (t.suffix || "").toLowerCase() === "flac");
+  } else if (formatFilter === "mp3") {
+    list = list.filter(t => ["mp3", "m4a", "aac"].includes((t.suffix || "").toLowerCase()));
+  }
+  const q = document.getElementById("media-search").value.toLowerCase().trim();
+  if (q) {
+    list = list.filter(t =>
+      (t.title && t.title.toLowerCase().includes(q)) ||
+      (t.artist_name && t.artist_name.toLowerCase().includes(q)) ||
+      (t.album_name && t.album_name.toLowerCase().includes(q))
+    );
+  }
+  return list;
+}
+
+function renderTracks() {
+  const tracks = getFilteredTracks();
   const tbody = document.getElementById("media-table-body");
   if (!tracks.length) {
-    tbody.innerHTML = `<tr><td colspan="8" class="text-center py-10 text-zinc-500">No tracks match your query.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="8" class="text-center py-12 text-zinc-500">No tracks match your query.</td></tr>`;
     return;
   }
   tbody.innerHTML = "";
@@ -68,8 +221,8 @@ function renderMedia(tracks) {
     tr.innerHTML = `
       <td class="py-3 px-4 text-center font-mono text-zinc-500">${i + 1}</td>
       <td class="py-3 px-4 font-medium text-white flex items-center space-x-2.5">
-        <img src="/rest/getCoverArt?id=${t.id}" class="w-8 h-8 rounded bg-zinc-800 object-cover" onerror="this.src='/rest/getCoverArt?id=default'">
-        <span class="truncate max-w-xs">${t.title}</span>
+        <img src="/rest/getCoverArt?id=${t.id}" class="w-8 h-8 rounded bg-zinc-800 object-cover shadow-sm shrink-0" onerror="this.src='/rest/getCoverArt?id=default'">
+        <span class="truncate max-w-xs font-semibold">${t.title}</span>
       </td>
       <td class="py-3 px-4 text-zinc-300 truncate max-w-[150px]">${t.artist_name || 'Unknown'}</td>
       <td class="py-3 px-4 text-zinc-400 truncate max-w-[150px]">${t.album_name || 'Singles'}</td>
@@ -79,35 +232,139 @@ function renderMedia(tracks) {
       <td class="py-3 px-4 text-right font-mono text-zinc-400">${sizeMb} MB</td>
       <td class="py-3 px-4 text-right font-mono text-zinc-400">${fmtTime(t.duration)}</td>
       <td class="py-3 px-4 text-center">
-        <a href="/api/stream/${t.id}" target="_blank" class="text-purple-400 hover:text-purple-300 font-medium text-[11px]" title="Stream directly">
-          <i class="fa-solid fa-arrow-up-right-from-square"></i> Stream
-        </a>
+        <button onclick="playMini('${t.id}', '${t.title.replace(/'/g, "\\'")}', '${(t.artist_name || '').replace(/'/g, "\\'")}')" class="w-7 h-7 rounded-full bg-purple-600 hover:bg-purple-500 text-white inline-flex items-center justify-center transition shadow">
+          <i class="fa-solid fa-play text-[10px] ml-0.5"></i>
+        </button>
       </td>
     `;
     tbody.appendChild(tr);
   });
 }
 
-async function loadAll() {
-  const res = await fetch("/api/tracks");
-  allTracks = await res.json();
-  renderMedia(allTracks);
-}
-
-document.getElementById("media-search").addEventListener("input", (e) => {
-  const q = e.target.value.toLowerCase().trim();
-  if (!q) {
-    renderMedia(allTracks);
+function renderAlbums() {
+  const container = document.getElementById("container-albums");
+  const q = document.getElementById("media-search").value.toLowerCase().trim();
+  let list = allAlbums;
+  if (q) {
+    list = list.filter(a =>
+      (a.title && a.title.toLowerCase().includes(q)) ||
+      (a.artist_name && a.artist_name.toLowerCase().includes(q))
+    );
+  }
+  if (!list.length) {
+    container.innerHTML = `<div class="col-span-full text-center py-12 text-zinc-500">No albums found.</div>`;
     return;
   }
-  const filtered = allTracks.filter(t =>
-    (t.title && t.title.toLowerCase().includes(q)) ||
-    (t.artist_name && t.artist_name.toLowerCase().includes(q)) ||
-    (t.album_name && t.album_name.toLowerCase().includes(q))
-  );
-  renderMedia(filtered);
+  let html = "";
+  list.forEach(a => {
+    html += `
+      <div class="glass-panel p-3.5 bg-zinc-900/40 hover:bg-zinc-900/80 transition space-y-2.5 group">
+        <div class="relative overflow-hidden rounded-xl bg-zinc-800 aspect-square border border-zinc-800/80 shadow">
+          <img src="/rest/getCoverArt?id=al-${a.id}" class="w-full h-full object-cover group-hover:scale-105 transition duration-300" onerror="this.src='/rest/getCoverArt?id=default'">
+          <div class="absolute bottom-2 right-2 px-2 py-0.5 rounded-full text-[10px] font-mono bg-zinc-950/80 backdrop-blur text-purple-300 border border-zinc-700">
+            ${a.song_count || 1} tracks
+          </div>
+        </div>
+        <div>
+          <h4 class="text-xs font-bold text-white truncate">${a.title}</h4>
+          <p class="text-[11px] text-zinc-400 truncate mt-0.5">${a.artist_name || 'Various Artists'}</p>
+        </div>
+      </div>
+    `;
+  });
+  container.innerHTML = html;
+}
+
+function renderArtists() {
+  const container = document.getElementById("container-artists");
+  const q = document.getElementById("media-search").value.toLowerCase().trim();
+  let list = allArtists;
+  if (q) {
+    list = list.filter(art => art.name && art.name.toLowerCase().includes(q));
+  }
+  if (!list.length) {
+    container.innerHTML = `<div class="col-span-full text-center py-12 text-zinc-500">No artists found.</div>`;
+    return;
+  }
+  let html = "";
+  list.forEach(art => {
+    html += `
+      <div class="glass-panel p-4 bg-zinc-900/40 hover:bg-zinc-900/80 transition flex flex-col items-center text-center space-y-2 group">
+        <div class="w-20 h-20 rounded-full overflow-hidden bg-zinc-800 border border-purple-500/30 shadow-md">
+          <img src="/rest/getCoverArt?id=art-${art.id}" class="w-full h-full object-cover group-hover:scale-105 transition duration-300" onerror="this.src='/rest/getCoverArt?id=default'">
+        </div>
+        <h4 class="text-xs font-bold text-white truncate w-full">${art.name}</h4>
+        <span class="text-[10px] font-mono text-zinc-500">${art.album_count || 1} releases</span>
+      </div>
+    `;
+  });
+  container.innerHTML = html;
+}
+
+async function loadLibrary() {
+  const [tracksRes, albumsRes, artistsRes] = await Promise.all([
+    fetch("/api/tracks"),
+    fetch("/api/albums"),
+    fetch("/api/artists")
+  ]);
+  allTracks = await tracksRes.json();
+  allAlbums = await albumsRes.json();
+  allArtists = await artistsRes.json();
+  renderTracks();
+}
+
+document.getElementById("media-search").addEventListener("input", () => {
+  if (currentView === "tracks") renderTracks();
+  else if (currentView === "albums") renderAlbums();
+  else if (currentView === "artists") renderArtists();
 });
 
-loadAll();
+// Mini Player Controls
+const audio = document.getElementById("global-audio");
+const miniPlayer = document.getElementById("mini-player");
+const pTitle = document.getElementById("player-title");
+const pArtist = document.getElementById("player-artist");
+const pThumb = document.getElementById("player-thumb");
+const pPlayBtn = document.getElementById("p-play-btn");
+const pIcon = document.getElementById("p-icon");
+const pBar = document.getElementById("p-bar");
+const pBarBg = document.getElementById("p-bar-bg");
+const pCurr = document.getElementById("p-curr");
+const pTotal = document.getElementById("p-total");
+
+function playMini(id, title, artist) {
+  audio.src = `/api/stream/${id}`;
+  audio.play();
+  pTitle.textContent = title;
+  pArtist.textContent = artist;
+  pThumb.src = `/rest/getCoverArt?id=${id}`;
+  miniPlayer.classList.remove("hidden");
+  miniPlayer.classList.add("flex");
+}
+
+pPlayBtn.addEventListener("click", () => {
+  if (audio.paused) audio.play();
+  else audio.pause();
+});
+audio.addEventListener("play", () => {
+  pIcon.className = "fa-solid fa-pause text-xs";
+});
+audio.addEventListener("pause", () => {
+  pIcon.className = "fa-solid fa-play text-xs ml-0.5";
+});
+audio.addEventListener("timeupdate", () => {
+  if (!audio.duration) return;
+  const pct = (audio.currentTime / audio.duration) * 100;
+  pBar.style.width = pct + "%";
+  pCurr.textContent = fmtTime(audio.currentTime);
+  pTotal.textContent = fmtTime(audio.duration);
+});
+pBarBg.addEventListener("click", (e) => {
+  const rect = pBarBg.getBoundingClientRect();
+  const pos = (e.clientX - rect.left) / rect.width;
+  if (audio.duration) audio.currentTime = pos * audio.duration;
+});
+
+loadLibrary();
 </script>
 {% endblock %}
