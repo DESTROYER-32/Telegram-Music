@@ -1,5 +1,7 @@
 document.addEventListener("DOMContentLoaded", () => {
-  const audio = document.getElementById("audio-engine");
+  const audio = document.getElementById("audio-engine") || document.getElementById("global-audio");
+  if (!audio) return;
+
   const playBtn = document.getElementById("btn-play");
   const playIcon = document.getElementById("play-icon");
   const prevBtn = document.getElementById("btn-prev");
@@ -15,227 +17,226 @@ document.addEventListener("DOMContentLoaded", () => {
   const timeCurrent = document.getElementById("time-current");
   const timeTotal = document.getElementById("time-total");
 
+  // Hero views
   const nowCover = document.getElementById("now-cover");
   const nowTitle = document.getElementById("now-title");
   const nowArtist = document.getElementById("now-artist");
+  const nowAlbum = document.getElementById("now-album");
+  const formatBadge = document.getElementById("format-badge");
 
-  const trackTableBody = document.getElementById("track-table-body");
+  // Dock views
+  const dockTitle = document.getElementById("dock-title");
+  const dockArtist = document.getElementById("dock-artist");
+
+  // Queue container
+  const queueContainer = document.getElementById("queue-container");
+  const queueCount = document.getElementById("queue-count");
   const searchInput = document.getElementById("search-input");
-  const scanBtn = document.getElementById("btn-scan");
-
-  const subsonicModal = document.getElementById("subsonic-modal");
-  const btnSubsonicModal = document.getElementById("btn-subsonic-modal");
-  const btnCloseModal = document.getElementById("btn-close-modal");
-  const btnModalOk = document.getElementById("btn-modal-ok");
-  const subsonicUrl = document.getElementById("subsonic-url");
 
   let queue = [];
   let currentIndex = -1;
   let isShuffle = false;
   let isRepeat = false;
 
-  // Format seconds -> mm:ss
-  function formatTime(sec) {
+  function fmtTime(sec) {
     if (!sec || isNaN(sec)) return "0:00";
     const m = Math.floor(sec / 60);
     const s = Math.floor(sec % 60);
     return `${m}:${s < 10 ? "0" : ""}${s}`;
   }
 
-  // Load and render tracks
-  async function loadTracks(albumId = null) {
+  async function loadLibrary() {
     try {
-      const url = albumId ? `/api/tracks?album_id=${albumId}` : "/api/tracks";
-      const res = await fetch(url);
+      const res = await fetch("/api/tracks");
       queue = await res.json();
-      renderTrackList(queue);
+      renderQueue(queue);
+      if (queue.length > 0 && currentIndex === -1) {
+        setTrack(0, false);
+      }
     } catch (e) {
       console.error("Failed to load tracks:", e);
     }
   }
 
-  function renderTrackList(tracks) {
-    trackTableBody.innerHTML = "";
-    if (tracks.length === 0) {
-      trackTableBody.innerHTML = `<tr><td colspan="6" class="text-center py-12 text-zinc-500">No tracks found. Add audio to your Telegram channel and click 'Scan Channels'.</td></tr>`;
+  function renderQueue(tracks) {
+    if (queueCount) queueCount.textContent = `${tracks.length} tracks`;
+    if (!queueContainer) return;
+
+    queueContainer.innerHTML = "";
+    if (!tracks.length) {
+      queueContainer.innerHTML = `<div class="p-4 text-center text-xs text-zinc-500">No tracks found.</div>`;
       return;
     }
 
-    tracks.forEach((track, idx) => {
-      const tr = document.createElement("tr");
-      tr.className = "hover:bg-zinc-800/40 cursor-pointer transition group";
-      if (idx === currentIndex) tr.classList.add("playing-row");
-
-      const formatBadge = (track.suffix || "mp3").toUpperCase();
-      const isFlac = formatBadge === "FLAC";
-      const badgeClass = isFlac ? "bg-purple-500/10 text-purple-400 border border-purple-500/20" : "bg-zinc-800 text-zinc-400";
-
-      tr.innerHTML = `
-        <td class="py-3 px-4 text-center font-mono text-xs text-zinc-500 group-hover:text-zinc-200">${idx + 1}</td>
-        <td class="py-3 px-4 font-medium text-white flex items-center space-x-3">
-          <img src="/rest/getCoverArt?id=${track.id}" class="w-8 h-8 rounded bg-zinc-800 object-cover border border-zinc-700/40" onerror="this.src='/rest/getCoverArt?id=default'">
-          <span class="truncate">${track.title}</span>
-        </td>
-        <td class="py-3 px-4 text-zinc-300 truncate">${track.artist_name || "Unknown"}</td>
-        <td class="py-3 px-4 text-zinc-400 truncate">${track.album_name || "Singles"}</td>
-        <td class="py-3 px-4 text-center">
-          <span class="text-[10px] px-2 py-0.5 rounded font-mono font-semibold ${badgeClass}">${formatBadge}</span>
-        </td>
-        <td class="py-3 px-4 text-right font-mono text-xs text-zinc-400">${formatTime(track.duration)}</td>
+    tracks.forEach((t, idx) => {
+      const item = document.createElement("div");
+      item.className = `p-2 rounded-xl flex items-center space-x-3 cursor-pointer hover:bg-zinc-800/60 transition group ${idx === currentIndex ? 'bg-purple-600/15 border border-purple-500/30' : ''}`;
+      
+      const fmt = (t.suffix || 'mp3').toUpperCase();
+      const isFlac = fmt === 'FLAC';
+      
+      item.innerHTML = `
+        <img src="/rest/getCoverArt?id=${t.id}" class="w-10 h-10 rounded-lg bg-zinc-800 object-cover flex-shrink-0" onerror="this.src='/rest/getCoverArt?id=default'">
+        <div class="truncate flex-1">
+          <div class="text-xs font-semibold text-white truncate ${idx === currentIndex ? 'text-purple-300' : ''}">${t.title}</div>
+          <div class="text-[11px] text-zinc-400 truncate">${t.artist_name || 'Unknown'}</div>
+        </div>
+        <span class="text-[9px] font-mono px-1.5 py-0.5 rounded ${isFlac ? 'bg-purple-500/20 text-purple-300' : 'bg-zinc-800 text-zinc-400'}">${fmt}</span>
       `;
 
-      tr.addEventListener("click", () => playTrack(idx));
-      trackTableBody.appendChild(tr);
+      item.addEventListener("click", () => setTrack(idx, true));
+      queueContainer.appendChild(item);
     });
   }
 
-  function playTrack(idx) {
+  function setTrack(idx, autoPlay = true) {
     if (idx < 0 || idx >= queue.length) return;
     currentIndex = idx;
-    const track = queue[currentIndex];
+    const t = queue[currentIndex];
 
-    audio.src = `/api/stream/${track.id}`;
-    audio.play();
+    audio.src = `/api/stream/${t.id}`;
+    if (autoPlay) {
+      audio.play().catch(e => console.warn("Auto-play blocked or failed:", e));
+    }
 
-    nowTitle.textContent = track.title;
-    nowArtist.textContent = track.artist_name || "Unknown";
-    nowCover.src = `/rest/getCoverArt?id=${track.id}`;
+    // Update displays
+    if (nowTitle) nowTitle.textContent = t.title;
+    if (nowArtist) nowArtist.textContent = t.artist_name || "Unknown Artist";
+    if (nowAlbum) nowAlbum.textContent = t.album_name || "Singles";
+    if (nowCover) nowCover.src = `/rest/getCoverArt?id=${t.id}`;
+    if (formatBadge) formatBadge.textContent = (t.suffix || "flac").toUpperCase();
 
-    // Highlight row
-    const rows = trackTableBody.querySelectorAll("tr");
-    rows.forEach((r, i) => {
-      if (i === currentIndex) r.classList.add("playing-row");
-      else r.classList.remove("playing-row");
+    if (dockTitle) dockTitle.textContent = t.title;
+    if (dockArtist) dockArtist.textContent = t.artist_name || "Unknown Artist";
+
+    // Re-render queue highlight
+    if (queueContainer) {
+      const children = queueContainer.children;
+      for (let i = 0; i < children.length; i++) {
+        if (i === currentIndex) {
+          children[i].classList.add("bg-purple-600/15", "border", "border-purple-500/30");
+        } else {
+          children[i].classList.remove("bg-purple-600/15", "border", "border-purple-500/30");
+        }
+      }
+    }
+  }
+
+  if (playBtn) {
+    playBtn.addEventListener("click", () => {
+      if (!audio.src && queue.length > 0) {
+        setTrack(0, true);
+        return;
+      }
+      if (audio.paused) {
+        audio.play().catch(e => console.warn("Play error:", e));
+      } else {
+        audio.pause();
+      }
     });
   }
 
-  // Playback events
-  playBtn.addEventListener("click", () => {
-    if (!audio.src && queue.length > 0) {
-      playTrack(0);
-      return;
-    }
-    if (audio.paused) {
-      audio.play();
-    } else {
-      audio.pause();
-    }
-  });
-
   audio.addEventListener("play", () => {
-    playIcon.classList.remove("fa-play");
-    playIcon.classList.add("fa-pause");
+    if (playIcon) playIcon.className = "fa-solid fa-pause text-sm";
   });
 
   audio.addEventListener("pause", () => {
-    playIcon.classList.remove("fa-pause");
-    playIcon.classList.add("fa-play");
+    if (playIcon) playIcon.className = "fa-solid fa-play ml-0.5 text-sm";
   });
 
   audio.addEventListener("timeupdate", () => {
     if (!audio.duration) return;
-    const percent = (audio.currentTime / audio.duration) * 100;
-    progressBar.style.width = `${percent}%`;
-    timeCurrent.textContent = formatTime(audio.currentTime);
-    timeTotal.textContent = formatTime(audio.duration);
+    const pct = (audio.currentTime / audio.duration) * 100;
+    if (progressBar) progressBar.style.width = pct + "%";
+    if (timeCurrent) timeCurrent.textContent = fmtTime(audio.currentTime);
+    if (timeTotal) timeTotal.textContent = fmtTime(audio.duration);
   });
 
-  progressContainer.addEventListener("click", (e) => {
-    const rect = progressContainer.getBoundingClientRect();
-    const pos = (e.clientX - rect.left) / rect.width;
-    if (audio.duration) {
-      audio.currentTime = pos * audio.duration;
-    }
-  });
+  if (progressContainer) {
+    progressContainer.addEventListener("click", (e) => {
+      const rect = progressContainer.getBoundingClientRect();
+      const pos = (e.clientX - rect.left) / rect.width;
+      if (audio.duration) audio.currentTime = pos * audio.duration;
+    });
+  }
 
-  prevBtn.addEventListener("click", () => {
-    if (currentIndex > 0) playTrack(currentIndex - 1);
-  });
+  if (prevBtn) {
+    prevBtn.addEventListener("click", () => {
+      if (currentIndex > 0) setTrack(currentIndex - 1, true);
+    });
+  }
 
-  nextBtn.addEventListener("click", () => {
-    if (isShuffle) {
-      const randIdx = Math.floor(Math.random() * queue.length);
-      playTrack(randIdx);
-    } else if (currentIndex < queue.length - 1) {
-      playTrack(currentIndex + 1);
-    } else if (isRepeat && queue.length > 0) {
-      playTrack(0);
-    }
-  });
+  if (nextBtn) {
+    nextBtn.addEventListener("click", () => {
+      if (isShuffle) {
+        setTrack(Math.floor(Math.random() * queue.length), true);
+      } else if (currentIndex < queue.length - 1) {
+        setTrack(currentIndex + 1, true);
+      } else if (isRepeat && queue.length > 0) {
+        setTrack(0, true);
+      }
+    });
+  }
 
   audio.addEventListener("ended", () => {
     if (isRepeat) {
       audio.currentTime = 0;
       audio.play();
-    } else {
+    } else if (nextBtn) {
       nextBtn.click();
     }
   });
 
-  shuffleBtn.addEventListener("click", () => {
-    isShuffle = !isShuffle;
-    shuffleBtn.classList.toggle("text-purple-400", isShuffle);
-  });
-
-  repeatBtn.addEventListener("click", () => {
-    isRepeat = !isRepeat;
-    repeatBtn.classList.toggle("text-purple-400", isRepeat);
-  });
-
-  volSlider.addEventListener("input", (e) => {
-    audio.volume = e.target.value;
-    updateVolIcon(audio.volume);
-  });
-
-  muteBtn.addEventListener("click", () => {
-    audio.muted = !audio.muted;
-    updateVolIcon(audio.muted ? 0 : audio.volume);
-  });
-
-  function updateVolIcon(vol) {
-    volIcon.className = "fa-solid " + (vol == 0 ? "fa-volume-xmark" : vol < 0.5 ? "fa-volume-low" : "fa-volume-high");
+  if (shuffleBtn) {
+    shuffleBtn.addEventListener("click", () => {
+      isShuffle = !isShuffle;
+      shuffleBtn.classList.toggle("text-purple-400", isShuffle);
+    });
   }
 
-  // Live search
-  let searchTimer = null;
-  searchInput.addEventListener("input", (e) => {
-    clearTimeout(searchTimer);
-    const query = e.target.value.trim();
-    searchTimer = setTimeout(async () => {
-      if (!query) {
-        loadTracks();
-        return;
+  if (repeatBtn) {
+    repeatBtn.addEventListener("click", () => {
+      isRepeat = !isRepeat;
+      repeatBtn.classList.toggle("text-purple-400", isRepeat);
+    });
+  }
+
+  if (volSlider) {
+    volSlider.addEventListener("input", (e) => {
+      audio.volume = e.target.value;
+      if (volIcon) {
+        volIcon.className = "fa-solid " + (audio.volume == 0 ? "fa-volume-xmark" : audio.volume < 0.5 ? "fa-volume-low" : "fa-volume-high");
       }
-      const res = await fetch(`/api/search?q=${encodeURIComponent(query)}`);
-      const data = await res.json();
-      queue = data.tracks;
-      renderTrackList(queue);
-    }, 250);
-  });
+    });
+  }
 
-  // Scan trigger
-  scanBtn.addEventListener("click", async () => {
-    scanBtn.disabled = true;
-    scanBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i><span>Scanning...</span>';
-    try {
-      await fetch("/api/scan", { method: "POST" });
-      setTimeout(() => {
-        scanBtn.disabled = false;
-        scanBtn.innerHTML = '<i class="fa-solid fa-rotate"></i><span>Scan Channels</span>';
-        loadTracks();
-      }, 4000);
-    } catch (e) {
-      scanBtn.disabled = false;
-      scanBtn.innerHTML = '<i class="fa-solid fa-rotate"></i><span>Scan Channels</span>';
-    }
-  });
+  if (muteBtn) {
+    muteBtn.addEventListener("click", () => {
+      audio.muted = !audio.muted;
+      if (volIcon) {
+        volIcon.className = "fa-solid " + (audio.muted ? "fa-volume-xmark" : audio.volume < 0.5 ? "fa-volume-low" : "fa-volume-high");
+      }
+    });
+  }
 
-  // Subsonic Modal
-  subsonicUrl.textContent = `${window.location.protocol}//${window.location.host}/rest`;
-  btnSubsonicModal.addEventListener("click", () => subsonicModal.classList.remove("hidden"));
-  btnCloseModal.addEventListener("click", () => subsonicModal.classList.add("hidden"));
-  btnModalOk.addEventListener("click", () => subsonicModal.classList.add("hidden"));
+  if (searchInput) {
+    let timer = null;
+    searchInput.addEventListener("input", (e) => {
+      clearTimeout(timer);
+      const q = e.target.value.toLowerCase().trim();
+      timer = setTimeout(() => {
+        if (!q) {
+          renderQueue(queue);
+          return;
+        }
+        const filtered = queue.filter(t =>
+          (t.title && t.title.toLowerCase().includes(q)) ||
+          (t.artist_name && t.artist_name.toLowerCase().includes(q))
+        );
+        renderQueue(filtered);
+      }, 200);
+    });
+  }
 
-  // Initial load
-  loadTracks();
+  loadLibrary();
 });

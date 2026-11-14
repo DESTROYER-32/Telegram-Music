@@ -122,6 +122,7 @@ class AudioStreamer:
                     )
                     return getattr(res, "bytes", None)
                 except Exception as e:
+                    LOGGER.error("fetch_chunk error for chat=%s msg=%s offset=%s: %s", chat_id, message_id, off, e, exc_info=True)
                     tries += 1
                     wait_m = re.search(r"wait of (\d+) second", str(e), re.IGNORECASE)
                     if wait_m:

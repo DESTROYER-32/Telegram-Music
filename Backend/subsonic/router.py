@@ -65,13 +65,24 @@ def check_auth(params: dict) -> bool:
     )
 
 
-# Register routes for both /rest/{endpoint} and /rest/{endpoint}.view and handles both GET and POST
-SUBSONIC_PATHS = [
-    "/rest/{method}",
-    "/rest/{method}.view",
-    "/rest/rest/{method}",
-    "/rest/rest/{method}.view",
-]
+def _format_song(tr: dict) -> dict:
+    return {
+        "id": tr["id"],
+        "parent": tr.get("album_id", ""),
+        "title": tr.get("title", "Unknown"),
+        "artist": tr.get("artist_name", "Unknown Artist"),
+        "artistId": tr.get("artist_id", ""),
+        "album": tr.get("album_name", "Singles"),
+        "albumId": tr.get("album_id", ""),
+        "track": tr.get("track_number", 1),
+        "discNumber": tr.get("disc_number", 1),
+        "duration": tr.get("duration", 0),
+        "size": tr.get("size", 0),
+        "suffix": tr.get("suffix", "mp3"),
+        "contentType": tr.get("mime_type", "audio/mpeg"),
+        "isVideo": False,
+        "coverArt": f"tr-{tr['id']}",
+    }
 
 
 @router.api_route("/rest/ping", methods=["GET", "POST", "HEAD"])
@@ -277,26 +288,7 @@ async def get_album(request: Request):
         return subsonic_error(70, "Album not found")
 
     tracks = await MusicDB.get_tracks_by_album(album_id)
-    songs = [
-        {
-            "id": tr["id"],
-            "parent": tr["album_id"],
-            "title": tr["title"],
-            "artist": tr.get("artist_name"),
-            "artistId": tr.get("artist_id"),
-            "album": tr.get("album_name"),
-            "albumId": tr.get("album_id"),
-            "track": tr.get("track_number", 1),
-            "discNumber": tr.get("disc_number", 1),
-            "duration": tr.get("duration", 0),
-            "size": tr.get("size", 0),
-            "suffix": tr.get("suffix", "mp3"),
-            "contentType": tr.get("mime_type", "audio/mpeg"),
-            "isVideo": False,
-            "coverArt": f"tr-{tr['id']}",
-        }
-        for tr in tracks
-    ]
+    songs = [_format_song(tr) for tr in tracks]
 
     return subsonic_response({
         "album": {
@@ -309,6 +301,152 @@ async def get_album(request: Request):
             "song": songs,
         }
     })
+
+
+@router.api_route("/rest/getAlbumList2", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/getAlbumList2.view", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/getAlbumList", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/getAlbumList.view", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/rest/getAlbumList2", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/rest/getAlbumList2.view", methods=["GET", "POST", "HEAD"])
+async def get_album_list(request: Request):
+    params = await get_params(request)
+    if not check_auth(params):
+        return subsonic_error(40, "Wrong username or password")
+
+    size = int(params.get("size", 500))
+    offset = int(params.get("offset", 0))
+
+    albums = await MusicDB.get_albums()
+    sliced = albums[offset:offset + size]
+
+    sub_albums = [
+        {
+            "id": alb["id"],
+            "name": alb["title"],
+            "title": alb["title"],
+            "artist": alb.get("artist_name"),
+            "artistId": alb.get("artist_id"),
+            "songCount": alb.get("song_count", 0),
+            "coverArt": f"al-{alb['id']}",
+            "year": alb.get("year", 2024),
+            "duration": 0,
+        }
+        for alb in sliced
+    ]
+
+    return subsonic_response({
+        "albumList2": {"album": sub_albums},
+        "albumList": {"album": sub_albums},
+    })
+
+
+@router.api_route("/rest/getStarred2", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/getStarred2.view", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/getStarred", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/getStarred.view", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/rest/getStarred2", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/rest/getStarred2.view", methods=["GET", "POST", "HEAD"])
+async def get_starred(request: Request):
+    params = await get_params(request)
+    if not check_auth(params):
+        return subsonic_error(40, "Wrong username or password")
+    return subsonic_response({
+        "starred2": {"artist": [], "album": [], "song": []},
+        "starred": {"artist": [], "album": [], "song": []},
+    })
+
+
+@router.api_route("/rest/getArtistInfo2", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/getArtistInfo2.view", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/getArtistInfo", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/getArtistInfo.view", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/rest/getArtistInfo2", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/rest/getArtistInfo2.view", methods=["GET", "POST", "HEAD"])
+async def get_artist_info2(request: Request):
+    params = await get_params(request)
+    if not check_auth(params):
+        return subsonic_error(40, "Wrong username or password")
+    return subsonic_response({
+        "artistInfo2": {
+            "biography": "",
+            "musicBrainzId": "",
+            "lastFmUrl": "",
+            "smallImageUrl": "",
+            "mediumImageUrl": "",
+            "largeImageUrl": "",
+            "similarArtist": [],
+        },
+        "artistInfo": {
+            "biography": "",
+            "musicBrainzId": "",
+            "lastFmUrl": "",
+            "smallImageUrl": "",
+            "mediumImageUrl": "",
+            "largeImageUrl": "",
+            "similarArtist": [],
+        }
+    })
+
+
+@router.api_route("/rest/getAlbumInfo2", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/getAlbumInfo2.view", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/getAlbumInfo", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/getAlbumInfo.view", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/rest/getAlbumInfo2", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/rest/getAlbumInfo2.view", methods=["GET", "POST", "HEAD"])
+async def get_album_info2(request: Request):
+    params = await get_params(request)
+    if not check_auth(params):
+        return subsonic_error(40, "Wrong username or password")
+    return subsonic_response({
+        "albumInfo": {
+            "notes": "",
+            "musicBrainzId": "",
+            "lastFmUrl": "",
+            "smallImageUrl": "",
+            "mediumImageUrl": "",
+            "largeImageUrl": ""
+        }
+    })
+
+
+@router.api_route("/rest/getTopSongs", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/getTopSongs.view", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/rest/getTopSongs", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/rest/getTopSongs.view", methods=["GET", "POST", "HEAD"])
+async def get_top_songs(request: Request):
+    params = await get_params(request)
+    if not check_auth(params):
+        return subsonic_error(40, "Wrong username or password")
+    return subsonic_response({"topSongs": {"song": []}})
+
+
+@router.api_route("/rest/getSimilarSongs2", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/getSimilarSongs2.view", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/getSimilarSongs", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/getSimilarSongs.view", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/rest/getSimilarSongs2", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/rest/getSimilarSongs2.view", methods=["GET", "POST", "HEAD"])
+async def get_similar_songs2(request: Request):
+    params = await get_params(request)
+    if not check_auth(params):
+        return subsonic_error(40, "Wrong username or password")
+    return subsonic_response({
+        "similarSongs2": {"song": []},
+        "similarSongs": {"song": []}
+    })
+
+
+@router.api_route("/rest/getBookmarks", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/getBookmarks.view", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/rest/getBookmarks", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/rest/getBookmarks.view", methods=["GET", "POST", "HEAD"])
+async def get_bookmarks(request: Request):
+    params = await get_params(request)
+    if not check_auth(params):
+        return subsonic_error(40, "Wrong username or password")
+    return subsonic_response({"bookmarks": {"bookmark": []}})
 
 
 @router.api_route("/rest/getSong", methods=["GET", "POST", "HEAD"])
@@ -328,22 +466,7 @@ async def get_song(request: Request):
     if not tr:
         return subsonic_error(70, "Song not found")
 
-    return subsonic_response({
-        "song": {
-            "id": tr["id"],
-            "title": tr["title"],
-            "artist": tr.get("artist_name"),
-            "artistId": tr.get("artist_id"),
-            "album": tr.get("album_name"),
-            "albumId": tr.get("album_id"),
-            "track": tr.get("track_number", 1),
-            "duration": tr.get("duration", 0),
-            "size": tr.get("size", 0),
-            "suffix": tr.get("suffix", "mp3"),
-            "contentType": tr.get("mime_type", "audio/mpeg"),
-            "coverArt": f"tr-{tr['id']}",
-        }
-    })
+    return subsonic_response({"song": _format_song(tr)})
 
 
 @router.api_route("/rest/search3", methods=["GET", "POST", "HEAD"])
@@ -358,23 +481,29 @@ async def search(request: Request):
         return subsonic_error(40, "Wrong username or password")
 
     q = params.get("query", "")
-    res = await MusicDB.search(q)
-    artists = [{"id": a["id"], "name": a["name"]} for a in res["artists"]]
+    art_offset = int(params.get("artistOffset", 0))
+    art_count = int(params.get("artistCount", 500))
+    alb_offset = int(params.get("albumOffset", 0))
+    alb_count = int(params.get("albumCount", 500))
+    song_offset = int(params.get("songOffset", 0))
+    song_count = int(params.get("songCount", 500))
+
+    res = await MusicDB.search(
+        query=q,
+        artist_offset=art_offset,
+        artist_limit=art_count if art_count > 0 else 500,
+        album_offset=alb_offset,
+        album_limit=alb_count if alb_count > 0 else 500,
+        song_offset=song_offset,
+        song_limit=song_count if song_count > 0 else 500,
+    )
+
+    artists = [{"id": a["id"], "name": a["name"], "albumCount": len(a.get("albums", [])), "coverArt": f"art-{a['id']}"} for a in res["artists"]] if art_count > 0 else []
     albums = [
-        {"id": a["id"], "name": a["title"], "artist": a.get("artist_name")}
+        {"id": a["id"], "name": a["title"], "title": a["title"], "artist": a.get("artist_name"), "artistId": a.get("artist_id"), "songCount": len(a.get("tracks", [])), "coverArt": f"al-{a['id']}"}
         for a in res["albums"]
-    ]
-    songs = [
-        {
-            "id": t["id"],
-            "title": t["title"],
-            "artist": t.get("artist_name"),
-            "album": t.get("album_name"),
-            "duration": t.get("duration", 0),
-            "suffix": t.get("suffix", "mp3"),
-        }
-        for t in res["tracks"]
-    ]
+    ] if alb_count > 0 else []
+    songs = [_format_song(t) for t in res["tracks"]] if song_count > 0 else []
 
     return subsonic_response({
         "searchResult3": {"artist": artists, "album": albums, "song": songs},
@@ -441,11 +570,13 @@ async def stream_song(
     mime = track.get("mime_type") or guess_audio_mime(track.get("file_name", "song.mp3"))
 
     headers = {
-        "Content-Range": f"bytes {start}-{end}/{file_size}",
         "Accept-Ranges": "bytes",
         "Content-Length": str(req_len),
         "Content-Type": mime,
+        "Access-Control-Allow-Origin": "*",
     }
+    if range_header:
+        headers["Content-Range"] = f"bytes {start}-{end}/{file_size}"
 
     if request.method == "HEAD":
         return Response(status_code=206 if range_header else 200, headers=headers)

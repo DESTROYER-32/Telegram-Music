@@ -1,5 +1,6 @@
 import asyncio
 from pyrogram import Client, enums, filters
+from pyrogram.handlers import CallbackQueryHandler, MessageHandler
 from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from Backend.config import Config
 from Backend.database.db import MusicDB
@@ -28,8 +29,10 @@ def start_markup():
     ])
 
 
-@Client.on_message(filters.command(["start", "help"]) & filters.private)
+@Client.on_message(filters.command(["start", "help"]), group=10)
 async def start_handler(client: Client, message: Message):
+    user_id = message.from_user.id if message.from_user else "unknown"
+    LOGGER.info(f"Received /start from user: {user_id}")
     base_url = get_base_url()
     stats = await MusicDB.get_stats()
     text = (
@@ -50,8 +53,9 @@ async def start_handler(client: Client, message: Message):
     )
 
 
-@Client.on_message(filters.command("stats") & filters.private)
+@Client.on_message(filters.command("stats"), group=10)
 async def stats_handler(client: Client, message: Message):
+    LOGGER.info(f"Received /stats from user: {message.from_user.id if message.from_user else 'unknown'}")
     stats = await MusicDB.get_stats()
     text = (
         "📊 <b>Telegram Music Library Stats:</b>\n\n"
@@ -63,8 +67,9 @@ async def stats_handler(client: Client, message: Message):
     await message.reply_text(text, parse_mode=enums.ParseMode.HTML)
 
 
-@Client.on_message(filters.command("scan") & filters.private)
+@Client.on_message(filters.command("scan"), group=10)
 async def scan_command_handler(client: Client, message: Message):
+    LOGGER.info(f"Received /scan from user: {message.from_user.id if message.from_user else 'unknown'}")
     if not Config.MUSIC_CHANNELS:
         return await message.reply_text("❌ No channels configured in MUSIC_CHANNELS.")
 
@@ -73,7 +78,7 @@ async def scan_command_handler(client: Client, message: Message):
         asyncio.create_task(scan_channel(ch))
 
 
-@Client.on_message(filters.private & (filters.audio | filters.document))
+@Client.on_message(filters.private & (filters.audio | filters.document), group=10)
 async def direct_audio_upload_handler(client: Client, message: Message):
     media = getattr(message, "audio", None) or getattr(message, "document", None)
     if not media:
@@ -163,3 +168,12 @@ async def callback_query_handler(client: Client, query: CallbackQuery):
             parse_mode=enums.ParseMode.HTML,
             disable_web_page_preview=True,
         )
+
+
+def register_bot_handlers(bot: Client):
+    bot.add_handler(MessageHandler(start_handler, filters.command(["start", "help"]) & filters.private))
+    bot.add_handler(MessageHandler(stats_handler, filters.command("stats") & filters.private))
+    bot.add_handler(MessageHandler(scan_command_handler, filters.command("scan") & filters.private))
+    bot.add_handler(MessageHandler(direct_audio_upload_handler, filters.private & (filters.audio | filters.document)))
+    bot.add_handler(CallbackQueryHandler(callback_query_handler))
+    LOGGER.info("Registered all Telegram Bot commands directly on client.")

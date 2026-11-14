@@ -133,19 +133,41 @@ class MusicDB:
         return album
 
     @staticmethod
-    async def search(query: str, limit: int = 20) -> Dict[str, List[Dict[str, Any]]]:
-        rgx = {"$regex": query, "$options": "i"}
-        artists_cursor = _db.artists.find({"name": rgx}, {"_id": 0}).limit(limit)
-        albums_cursor = _db.albums.find({"$or": [{"title": rgx}, {"artist_name": rgx}]}, {"_id": 0}).limit(limit)
-        tracks_cursor = _db.tracks.find(
-            {"$or": [{"title": rgx}, {"artist_name": rgx}, {"album_name": rgx}]},
-            {"_id": 0},
-        ).limit(limit)
+    async def search(
+        query: str,
+        artist_offset: int = 0,
+        artist_limit: int = 500,
+        album_offset: int = 0,
+        album_limit: int = 500,
+        song_offset: int = 0,
+        song_limit: int = 500,
+        limit: Optional[int] = None,
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        if limit is not None:
+            artist_limit = limit
+            album_limit = limit
+            song_limit = limit
+
+        # Clean query: strip quotes if present e.g. '""'
+        q = (query or "").strip().strip('"').strip("'")
+        if q:
+            rgx = {"$regex": q, "$options": "i"}
+            art_q = {"name": rgx}
+            alb_q = {"$or": [{"title": rgx}, {"artist_name": rgx}]}
+            trk_q = {"$or": [{"title": rgx}, {"artist_name": rgx}, {"album_name": rgx}]}
+        else:
+            art_q = {}
+            alb_q = {}
+            trk_q = {}
+
+        artists_cursor = _db.artists.find(art_q, {"_id": 0}).skip(artist_offset).limit(artist_limit)
+        albums_cursor = _db.albums.find(alb_q, {"_id": 0}).skip(album_offset).limit(album_limit)
+        tracks_cursor = _db.tracks.find(trk_q, {"_id": 0}).sort("updated_at", -1).skip(song_offset).limit(song_limit)
 
         return {
-            "artists": await artists_cursor.to_list(length=limit),
-            "albums": await albums_cursor.to_list(length=limit),
-            "tracks": await tracks_cursor.to_list(length=limit),
+            "artists": await artists_cursor.to_list(length=artist_limit),
+            "albums": await albums_cursor.to_list(length=album_limit),
+            "tracks": await tracks_cursor.to_list(length=song_limit),
         }
 
     @staticmethod
