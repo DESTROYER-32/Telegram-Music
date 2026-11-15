@@ -15,15 +15,22 @@ class AudioStreamer:
 
     def __init__(self, client: Client):
         self.client = client
-        self._file_cache: Dict[Tuple[int, int], FileId] = {}
+        self._file_cache: Dict[Tuple[str, int, int], FileId] = {}
         self._session_lock = asyncio.Lock()
 
-    async def get_file_properties(self, chat_id: int, message_id: int) -> FileId:
-        key = (int(chat_id), int(message_id))
+    async def get_file_properties(
+        self,
+        chat_id: int,
+        message_id: int,
+        client: Optional[Client] = None,
+    ) -> FileId:
+        active_client = client or self.client
+        client_tag = getattr(active_client, "name", "default")
+        key = (client_tag, int(chat_id), int(message_id))
         if key in self._file_cache:
             return self._file_cache[key]
 
-        message = await self.client.get_messages(chat_id, message_id)
+        message = await active_client.get_messages(chat_id, message_id)
         if not message or message.empty:
             raise FileNotFoundError(f"Message {message_id} in {chat_id} not found")
 
@@ -112,9 +119,22 @@ class AudioStreamer:
         from Backend.telegram.clients import select_best_client, work_loads
         from Backend.streaming.analytics import StreamMonitor
 
-        file_id = await self.get_file_properties(chat_id, message_id)
-        c_idx, c_client = select_best_client(file_id.dc_id)
+        primary_fid = await self.get_file_properties(chat_id, message_id, client=self.client)
+        c_idx, c_client = select_best_client(primary_fid.dc_id)
         work_loads[c_idx] = work_loads.get(c_idx, 0) + 1
+
+        # Use client-specific FileId so Telegram file references match the caller client
+        if c_client is not self.client:
+            try:
+                file_id = await self.get_file_properties(chat_id, message_id, client=c_client)
+            except Exception as bot_err:
+                LOGGER.warning("Worker bot #%s failed to probe message: %s. Using primary bot.", c_idx, bot_err)
+                work_loads[c_idx] = max(0, work_loads.get(c_idx, 1) - 1)
+                c_idx, c_client = 0, self.client
+                work_loads[c_idx] = work_loads.get(c_idx, 0) + 1
+                file_id = primary_fid
+        else:
+            file_id = primary_fid
 
         session = await self._get_media_session(file_id.dc_id, client=c_client)
         location = self._get_location(file_id)
@@ -131,7 +151,7 @@ class AudioStreamer:
         stop_event = asyncio.Event()
 
         async def fetch_chunk(off: int) -> Optional[bytes]:
-            nonlocal session, location
+            nonlocal session, location, c_client, c_idx
             tries = 0
             while tries < 5 and not stop_event.is_set():
                 try:
@@ -155,13 +175,24 @@ class AudioStreamer:
                         except Exception as reauth_err:
                             LOGGER.error("Re-authentication failed: %s", reauth_err)
                     elif "FILE_REFERENCE" in err_str or "file_reference" in err_str.lower():
-                        LOGGER.warning("File reference expired for chat=%s msg=%s. Refreshing...", chat_id, message_id)
+                        LOGGER.warning("File reference expired for chat=%s msg=%s on worker #%s. Refreshing...", chat_id, message_id, c_idx)
                         try:
-                            self._file_cache.pop((int(chat_id), int(message_id)), None)
-                            refreshed_fid = await self.get_file_properties(chat_id, message_id)
+                            c_tag = getattr(c_client, "name", "default")
+                            self._file_cache.pop((c_tag, int(chat_id), int(message_id)), None)
+                            refreshed_fid = await self.get_file_properties(chat_id, message_id, client=c_client)
                             location = self._get_location(refreshed_fid)
                         except Exception as ref_err:
                             LOGGER.error("Failed to refresh file location: %s", ref_err)
+
+                        # Fallback to primary client if auxiliary client fails repeatedly
+                        if tries >= 1 and c_client is not self.client:
+                            LOGGER.warning("Worker #%s failed file reference. Switching to primary bot.", c_idx)
+                            work_loads[c_idx] = max(0, work_loads.get(c_idx, 1) - 1)
+                            c_idx, c_client = 0, self.client
+                            work_loads[c_idx] = work_loads.get(c_idx, 0) + 1
+                            session = await self._get_media_session(primary_fid.dc_id, client=c_client)
+                            refreshed_fid = await self.get_file_properties(chat_id, message_id, client=c_client)
+                            location = self._get_location(refreshed_fid)
 
                     LOGGER.error("fetch_chunk error for chat=%s msg=%s offset=%s (try %s/5): %s", chat_id, message_id, off, tries + 1, e)
                     tries += 1
