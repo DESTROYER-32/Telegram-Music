@@ -1,0 +1,361 @@
+{% extends "base.html" %}
+
+{% block title %}Access & User Management - Telegram Music Server{% endblock %}
+
+{% block content %}
+<div class="max-w-7xl mx-auto px-4 lg:px-8 py-8 space-y-8">
+
+  <!-- Header -->
+  <div class="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-zinc-800 pb-6">
+    <div>
+      <h1 class="text-2xl font-bold tracking-tight text-white flex items-center space-x-3">
+        <span class="w-10 h-10 rounded-2xl bg-purple-600/20 border border-purple-500/30 flex items-center justify-center text-purple-400">
+          <i class="fa-solid fa-key text-base"></i>
+        </span>
+        <span>Access & Multi-User Management</span>
+      </h1>
+      <p class="text-xs text-zinc-400 mt-1">Manage personal streaming API tokens, bandwidth quotas (GB), account expiration, and Subsonic client logins.</p>
+    </div>
+
+    <div class="flex items-center space-x-3">
+      <button onclick="openCreateTokenModal()" class="btn-primary px-4 py-2 text-xs">
+        <i class="fa-solid fa-plus text-xs"></i>
+        <span>Create API Token</span>
+      </button>
+      <button onclick="openCreateUserModal()" class="btn-ghost px-4 py-2 text-xs">
+        <i class="fa-solid fa-user-plus text-xs"></i>
+        <span>Add Subsonic User</span>
+      </button>
+    </div>
+  </div>
+
+  <!-- Section 1: API Tokens & Bandwidth Quotas -->
+  <div class="space-y-4">
+    <div class="flex items-center justify-between">
+      <div>
+        <h2 class="text-lg font-bold text-white flex items-center space-x-2">
+          <i class="fa-solid fa-ticket text-purple-400"></i>
+          <span>Streaming API Tokens</span>
+        </h2>
+        <p class="text-xs text-zinc-400">Each token provides isolated access, per-user daily/monthly GB quotas, and automated expiry.</p>
+      </div>
+      <span class="text-xs font-mono text-zinc-500" id="token-count">{{ tokens|length }} tokens</span>
+    </div>
+
+    <div class="glass-panel overflow-hidden bg-zinc-900/40">
+      <div class="overflow-x-auto">
+        <table class="w-full text-left text-xs text-zinc-400">
+          <thead class="bg-zinc-900/90 uppercase text-[10px] text-zinc-500 border-b border-zinc-800">
+            <tr>
+              <th class="py-3 px-4">Name / Label</th>
+              <th class="py-3 px-4">Token Key</th>
+              <th class="py-3 px-4">Linked User</th>
+              <th class="py-3 px-4 text-center">Daily Quota</th>
+              <th class="py-3 px-4 text-center">Monthly Quota</th>
+              <th class="py-3 px-4 text-center">Expires</th>
+              <th class="py-3 px-4 text-right">Total Used</th>
+              <th class="py-3 px-4 text-center w-28">Actions</th>
+            </tr>
+          </thead>
+          <tbody id="tokens-table-body" class="divide-y divide-zinc-800/40">
+            {% if tokens %}
+              {% for t in tokens %}
+              <tr class="hover:bg-zinc-800/20 transition">
+                <td class="py-3.5 px-4 font-semibold text-white">
+                  <div class="flex items-center space-x-2">
+                    <span class="w-2 h-2 rounded-full {% if t.is_active %}bg-emerald-400{% else %}bg-zinc-600{% endif %}"></span>
+                    <span>{{ t.name }}</span>
+                    {% if t.is_admin %}<span class="px-1.5 py-0.5 rounded text-[9px] bg-purple-500/20 text-purple-300 font-mono">ADMIN</span>{% endif %}
+                  </div>
+                </td>
+                <td class="py-3.5 px-4 font-mono text-zinc-300">
+                  <div class="flex items-center space-x-2">
+                    <span>{{ t.token[:8] }}...{{ t.token[-6:] }}</span>
+                    <button onclick="copyToClipboard('{{ t.token }}', 'Token copied!')" class="text-zinc-500 hover:text-white" title="Copy Token">
+                      <i class="fa-regular fa-copy"></i>
+                    </button>
+                  </div>
+                </td>
+                <td class="py-3.5 px-4 font-mono text-zinc-400">{{ t.username }}</td>
+                <td class="py-3.5 px-4 text-center font-mono">
+                  {% if t.daily_limit_gb and t.daily_limit_gb > 0 %}
+                    <span class="text-amber-400 font-semibold">{{ t.daily_limit_gb }} GB/d</span>
+                  {% else %}
+                    <span class="text-zinc-500">Unlimited</span>
+                  {% endif %}
+                </td>
+                <td class="py-3.5 px-4 text-center font-mono">
+                  {% if t.monthly_limit_gb and t.monthly_limit_gb > 0 %}
+                    <span class="text-purple-400 font-semibold">{{ t.monthly_limit_gb }} GB/m</span>
+                  {% else %}
+                    <span class="text-zinc-500">Unlimited</span>
+                  {% endif %}
+                </td>
+                <td class="py-3.5 px-4 text-center font-mono">
+                  {% if t.expires_at %}
+                    <span class="text-zinc-300" id="exp-{{ loop.index }}">{{ t.expires_at|round|int }}</span>
+                  {% else %}
+                    <span class="text-zinc-500">Never</span>
+                  {% endif %}
+                </td>
+                <td class="py-3.5 px-4 text-right font-mono text-zinc-300">
+                  {{ ((t.usage.total_bytes|default(0)) / (1024*1024*1024))|round(2) }} GB
+                </td>
+                <td class="py-3.5 px-4 text-center">
+                  <button onclick="deleteToken('{{ t.token }}')" class="text-zinc-500 hover:text-rose-400 transition text-xs" title="Revoke Token">
+                    <i class="fa-solid fa-trash"></i>
+                  </button>
+                </td>
+              </tr>
+              {% endfor %}
+            {% else %}
+              <tr>
+                <td colspan="8" class="text-center py-10 text-zinc-500">No personal API tokens generated yet. Click "Create API Token" to generate one.</td>
+              </tr>
+            {% endif %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- Section 2: Subsonic User Accounts (for Symfonium, Feishin, Amperfy) -->
+  <div class="space-y-4 pt-4">
+    <div class="flex items-center justify-between">
+      <div>
+        <h2 class="text-lg font-bold text-white flex items-center space-x-2">
+          <i class="fa-solid fa-users text-purple-400"></i>
+          <span>Subsonic User Accounts</span>
+        </h2>
+        <p class="text-xs text-zinc-400">Users who can connect with dedicated credentials in apps like Symfonium, Feishin, Amperfy, and SubStreamer.</p>
+      </div>
+      <span class="text-xs font-mono text-zinc-500">{{ users|length + 1 }} accounts</span>
+    </div>
+
+    <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+      <!-- Default Master Admin Card -->
+      <div class="glass-panel p-5 space-y-4 border-purple-500/30 bg-purple-950/10 relative overflow-hidden">
+        <div class="flex items-start justify-between">
+          <div class="flex items-center space-x-3">
+            <span class="w-10 h-10 rounded-xl bg-purple-600 flex items-center justify-center text-white font-bold">
+              <i class="fa-solid fa-crown text-sm"></i>
+            </span>
+            <div>
+              <div class="text-sm font-bold text-white flex items-center space-x-1.5">
+                <span>{{ subsonic_user }}</span>
+                <span class="px-1.5 py-0.5 rounded text-[9px] bg-purple-500/20 text-purple-300 font-mono">PRIMARY</span>
+              </div>
+              <div class="text-[11px] text-zinc-400">Root Administrator</div>
+            </div>
+          </div>
+          <span class="px-2 py-0.5 rounded-full text-[10px] font-mono bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">Active</span>
+        </div>
+
+        <div class="bg-zinc-950/60 p-3 rounded-xl border border-zinc-800 text-[11px] space-y-1 font-mono text-zinc-300">
+          <div class="flex justify-between">
+            <span class="text-zinc-500">Subsonic URL:</span>
+            <span>http://&lt;server&gt;:8087/rest</span>
+          </div>
+          <div class="flex justify-between">
+            <span class="text-zinc-500">Username:</span>
+            <span class="text-white">{{ subsonic_user }}</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Custom Users -->
+      {% for u in users %}
+      <div class="glass-panel p-5 space-y-4 relative">
+        <div class="flex items-start justify-between">
+          <div class="flex items-center space-x-3">
+            <span class="w-10 h-10 rounded-xl bg-zinc-800 flex items-center justify-center text-zinc-300 font-bold">
+              <i class="fa-solid fa-user text-sm"></i>
+            </span>
+            <div>
+              <div class="text-sm font-bold text-white">{{ u.username }}</div>
+              <div class="text-[11px] text-zinc-400">{{ u.email|default('Listener') }}</div>
+            </div>
+          </div>
+          <button onclick="deleteUser('{{ u.username }}')" class="text-zinc-500 hover:text-rose-400 text-xs" title="Delete User">
+            <i class="fa-solid fa-trash"></i>
+          </button>
+        </div>
+
+        <div class="bg-zinc-950/60 p-3 rounded-xl border border-zinc-800 text-[11px] space-y-1 font-mono text-zinc-300">
+          <div class="flex justify-between">
+            <span class="text-zinc-500">Scrobbling:</span>
+            <span class="text-emerald-400">Enabled</span>
+          </div>
+          <div class="flex justify-between">
+            <span class="text-zinc-500">Role:</span>
+            <span>Listener</span>
+          </div>
+        </div>
+      </div>
+      {% endfor %}
+    </div>
+  </div>
+
+</div>
+
+<!-- Modal: Create API Token -->
+<div id="modal-token" class="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 hidden flex items-center justify-center p-4">
+  <div class="bg-zinc-900 border border-zinc-800 rounded-2xl max-w-md w-full p-6 space-y-5 shadow-2xl">
+    <div class="flex items-center justify-between">
+      <h3 class="text-base font-bold text-white flex items-center space-x-2">
+        <i class="fa-solid fa-key text-purple-400"></i>
+        <span>Create Streaming API Token</span>
+      </h3>
+      <button onclick="closeModal('modal-token')" class="text-zinc-400 hover:text-white"><i class="fa-solid fa-xmark"></i></button>
+    </div>
+
+    <form id="form-create-token" onsubmit="submitCreateToken(event)" class="space-y-4 text-xs">
+      <div>
+        <label class="block text-zinc-400 font-medium mb-1">Friendly Label / Device Name</label>
+        <input type="text" id="token-label" required placeholder="e.g. Phone Player, Living Room, Friend Dave" class="field px-3 py-2 text-xs">
+      </div>
+
+      <div class="grid grid-cols-2 gap-3">
+        <div>
+          <label class="block text-zinc-400 font-medium mb-1">Daily Limit (GB)</label>
+          <input type="number" id="token-daily" step="0.5" min="0" value="0" placeholder="0 = Unlimited" class="field px-3 py-2 text-xs">
+        </div>
+        <div>
+          <label class="block text-zinc-400 font-medium mb-1">Monthly Limit (GB)</label>
+          <input type="number" id="token-monthly" step="1" min="0" value="0" placeholder="0 = Unlimited" class="field px-3 py-2 text-xs">
+        </div>
+      </div>
+
+      <div>
+        <label class="block text-zinc-400 font-medium mb-1">Expiration (Days)</label>
+        <input type="number" id="token-days" min="0" value="0" placeholder="0 = Never expires" class="field px-3 py-2 text-xs">
+      </div>
+
+      <div class="pt-2 flex justify-end space-x-2">
+        <button type="button" onclick="closeModal('modal-token')" class="btn-ghost px-4 py-2 text-xs">Cancel</button>
+        <button type="submit" class="btn-primary px-5 py-2 text-xs">Generate Token</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- Modal: Create Subsonic User -->
+<div id="modal-user" class="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 hidden flex items-center justify-center p-4">
+  <div class="bg-zinc-900 border border-zinc-800 rounded-2xl max-w-md w-full p-6 space-y-5 shadow-2xl">
+    <div class="flex items-center justify-between">
+      <h3 class="text-base font-bold text-white flex items-center space-x-2">
+        <i class="fa-solid fa-user-plus text-purple-400"></i>
+        <span>Add Subsonic User Account</span>
+      </h3>
+      <button onclick="closeModal('modal-user')" class="text-zinc-400 hover:text-white"><i class="fa-solid fa-xmark"></i></button>
+    </div>
+
+    <form id="form-create-user" onsubmit="submitCreateUser(event)" class="space-y-4 text-xs">
+      <div>
+        <label class="block text-zinc-400 font-medium mb-1">Username</label>
+        <input type="text" id="user-username" required placeholder="e.g. musiclover" class="field px-3 py-2 text-xs">
+      </div>
+
+      <div>
+        <label class="block text-zinc-400 font-medium mb-1">Password</label>
+        <input type="password" id="user-password" required placeholder="Password for Subsonic app login" class="field px-3 py-2 text-xs">
+      </div>
+
+      <div>
+        <label class="block text-zinc-400 font-medium mb-1">Email (Optional)</label>
+        <input type="email" id="user-email" placeholder="user@example.com" class="field px-3 py-2 text-xs">
+      </div>
+
+      <div class="pt-2 flex justify-end space-x-2">
+        <button type="button" onclick="closeModal('modal-user')" class="btn-ghost px-4 py-2 text-xs">Cancel</button>
+        <button type="submit" class="btn-primary px-5 py-2 text-xs">Create User</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<script>
+function openCreateTokenModal() {
+  document.getElementById('modal-token').classList.remove('hidden');
+}
+function openCreateUserModal() {
+  document.getElementById('modal-user').classList.remove('hidden');
+}
+function closeModal(id) {
+  document.getElementById(id).classList.add('hidden');
+}
+
+async function submitCreateToken(e) {
+  e.preventDefault();
+  const name = document.getElementById('token-label').value.trim();
+  const daily = parseFloat(document.getElementById('token-daily').value) || 0;
+  const monthly = parseFloat(document.getElementById('token-monthly').value) || 0;
+  const days = parseInt(document.getElementById('token-days').value) || 0;
+
+  try {
+    const res = await fetch('/api/tokens', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, daily_limit_gb: daily, monthly_limit_gb: monthly, expires_days: days })
+    });
+    if (res.ok) {
+      window.location.reload();
+    } else {
+      const err = await res.json();
+      alert(err.detail || 'Failed to create token');
+    }
+  } catch (err) {
+    alert('Error creating token: ' + err);
+  }
+}
+
+async function deleteToken(token) {
+  if (!confirm('Revoke this API token immediately? Any connected clients will be disconnected.')) return;
+  try {
+    const res = await fetch(`/api/tokens/${token}`, { method: 'DELETE' });
+    if (res.ok) window.location.reload();
+  } catch (err) {
+    alert('Error deleting token: ' + err);
+  }
+}
+
+async function submitCreateUser(e) {
+  e.preventDefault();
+  const username = document.getElementById('user-username').value.trim();
+  const password = document.getElementById('user-password').value;
+  const email = document.getElementById('user-email').value.trim();
+
+  try {
+    const res = await fetch('/api/users', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username, password, email })
+    });
+    if (res.ok) {
+      window.location.reload();
+    } else {
+      const err = await res.json();
+      alert(err.detail || 'Failed to create user');
+    }
+  } catch (err) {
+    alert('Error creating user: ' + err);
+  }
+}
+
+async function deleteUser(username) {
+  if (!confirm(`Delete Subsonic account for '${username}'?`)) return;
+  try {
+    const res = await fetch(`/api/users/${username}`, { method: 'DELETE' });
+    if (res.ok) window.location.reload();
+  } catch (err) {
+    alert('Error deleting user: ' + err);
+  }
+}
+
+function copyToClipboard(text, msg) {
+  navigator.clipboard.writeText(text).then(() => {
+    alert(msg || 'Copied to clipboard!');
+  });
+}
+</script>
+{% endblock %}

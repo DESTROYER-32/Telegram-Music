@@ -1,6 +1,8 @@
+from collections import OrderedDict
 import mimetypes
 import re
-from typing import Tuple
+import time
+from typing import Any, Dict, Generic, Optional, Tuple, TypeVar
 import urllib.parse
 from fastapi import HTTPException
 
@@ -12,27 +14,87 @@ mimetypes.add_type("audio/ogg", ".ogg")
 mimetypes.add_type("audio/ogg", ".opus")
 mimetypes.add_type("audio/wav", ".wav")
 
+K = TypeVar("K")
+V = TypeVar("V")
+
+
+class LRUCache(Generic[K, V]):
+    """Bounded in-memory LRU cache with optional TTL."""
+    def __init__(self, maxsize: int = 1000, max_size: Optional[int] = None, ttl: Optional[float] = None):
+        self.maxsize = max_size if max_size is not None else maxsize
+        self.ttl = ttl
+        self._data: OrderedDict = OrderedDict()
+        self._timestamps: Dict[Any, float] = {}
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        if key not in self._data:
+            return default
+        if self.ttl and (time.time() - self._timestamps.get(key, 0) > self.ttl):
+            self.pop(key, None)
+            return default
+        self._data.move_to_end(key)
+        return self._data[key]
+
+    def __contains__(self, key: Any) -> bool:
+        return self.get(key) is not None
+
+    def __getitem__(self, key: Any) -> Any:
+        val = self.get(key)
+        if val is None:
+            raise KeyError(key)
+        return val
+
+    def __setitem__(self, key: Any, value: Any):
+        if key in self._data:
+            self._data.move_to_end(key)
+        self._data[key] = value
+        self._timestamps[key] = time.time()
+        while len(self._data) > self.maxsize:
+            oldest_key, _ = self._data.popitem(last=False)
+            self._timestamps.pop(oldest_key, None)
+
+    def set(self, key: Any, value: Any):
+        self[key] = value
+
+    def pop(self, key: Any, default: Any = None) -> Any:
+        self._timestamps.pop(key, None)
+        return self._data.pop(key, default)
+
+    def clear(self):
+        self._data.clear()
+        self._timestamps.clear()
+
+    def __len__(self) -> int:
+        return len(self._data)
+
 
 def parse_range_header(range_header: str, file_size: int) -> Tuple[int, int]:
     """Parse HTTP Range: bytes=start-end header into inclusive (start, end) offsets."""
+    if file_size <= 0:
+        return 0, 0
     if not range_header:
-        return 0, file_size - 1
+        return 0, max(0, file_size - 1)
 
     try:
-        val = range_header.replace("bytes=", "").strip()
+        val = re.sub(r"^bytes\s*=\s*", "", range_header.strip(), flags=re.IGNORECASE).strip()
+        # If multi-range, handle first range per RFC 7233
+        if "," in val:
+            val = val.split(",")[0].strip()
         parts = val.split("-")
-        if parts[0] == "":
+        p0 = parts[0].strip()
+        p1 = parts[1].strip()
+        if p0 == "":
             # e.g. bytes=-500 (last 500 bytes)
-            length = int(parts[1])
-            start = file_size - length
+            length = int(p1)
+            start = max(0, file_size - length)
             end = file_size - 1
-        elif parts[1] == "":
+        elif p1 == "":
             # e.g. bytes=500- (from 500 to end)
-            start = int(parts[0])
+            start = int(p0)
             end = file_size - 1
         else:
-            start = int(parts[0])
-            end = int(parts[1])
+            start = int(p0)
+            end = int(p1)
     except Exception:
         raise HTTPException(
             status_code=416,
@@ -44,7 +106,7 @@ def parse_range_header(range_header: str, file_size: int) -> Tuple[int, int]:
         start = 0
     if end >= file_size:
         end = file_size - 1
-    if end < start:
+    if end < start or start >= file_size:
         raise HTTPException(
             status_code=416,
             detail="Requested Range Not Satisfiable",
@@ -58,18 +120,62 @@ def guess_audio_mime(filename: str) -> str:
     mime, _ = mimetypes.guess_type(filename)
     if mime and mime.startswith("audio/"):
         return mime
-    fn = filename.lower()
+    fn = (filename or "").lower()
     if fn.endswith(".flac"):
         return "audio/flac"
     if fn.endswith(".mp3"):
         return "audio/mpeg"
-    if fn.endswith(".m4a"):
+    if fn.endswith(".m4a") or fn.endswith(".aac"):
         return "audio/mp4"
     if fn.endswith(".ogg") or fn.endswith(".opus"):
         return "audio/ogg"
     if fn.endswith(".wav"):
         return "audio/wav"
+    if fn.endswith(".webm"):
+        return "audio/webm"
     return "application/octet-stream"
+
+
+def normalize_audio_mime(filename: str, raw_mime: Optional[str] = None) -> str:
+    """
+    Ensure browser HTML5 <audio> tag compatibility.
+    Normalizes generic or vendor-specific Telegram MIME types (such as
+    application/octet-stream, audio/x-flac, audio/x-m4a, audio/x-wav)
+    into standard RFC-compliant audio MIME types that all web browsers can decode.
+    """
+    fn = (filename or "").lower()
+    ext = fn.rsplit(".", 1)[-1] if "." in fn else ""
+
+    # Known extension-first mapping for guaranteed browser decoding
+    ext_map = {
+        "flac": "audio/flac",
+        "mp3": "audio/mpeg",
+        "m4a": "audio/mp4",
+        "aac": "audio/mp4",
+        "ogg": "audio/ogg",
+        "opus": "audio/ogg",
+        "wav": "audio/wav",
+        "webm": "audio/webm",
+    }
+    if ext in ext_map:
+        return ext_map[ext]
+
+    if raw_mime:
+        rm = raw_mime.lower().strip()
+        if rm in ("audio/flac", "audio/x-flac") or "flac" in rm:
+            return "audio/flac"
+        if rm in ("audio/mpeg", "audio/mp3") or "mpeg" in rm or "mp3" in rm:
+            return "audio/mpeg"
+        if rm in ("audio/mp4", "audio/m4a", "audio/x-m4a", "audio/aac") or "mp4" in rm or "m4a" in rm:
+            return "audio/mp4"
+        if rm in ("audio/ogg", "audio/opus") or "ogg" in rm or "opus" in rm:
+            return "audio/ogg"
+        if rm in ("audio/wav", "audio/x-wav") or "wav" in rm:
+            return "audio/wav"
+        if rm.startswith("audio/"):
+            return rm
+
+    return guess_audio_mime(filename)
 
 
 def safe_content_disposition(filename: str, disposition_type: str = "inline") -> str:

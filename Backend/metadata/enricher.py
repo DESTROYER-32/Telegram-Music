@@ -2,10 +2,12 @@ import asyncio
 import re
 import time
 from typing import Any, Dict, List, Optional
+import urllib.parse
 import httpx
 from Backend.logger import LOGGER
 
-USER_AGENT = "TelegramMusicServer/1.1 (music@example.com)"
+USER_AGENT = "TelegramMusicServer/1.0 (+https://github.com/Telegram-Music)"
+_API_SEMAPHORE = asyncio.Semaphore(3)
 
 
 def parse_lrc_to_structured(synced_lrc: str) -> List[Dict[str, Any]]:
@@ -65,36 +67,43 @@ class LyricsEngine:
         cache_key = f"{artist_clean.lower()}_{title_clean.lower()}"
         cached = await _db.lyrics.find_one({"_id": cache_key})
         if cached:
-            return {
-                "synced": cached.get("is_synced", False),
-                "plain_lyrics": cached.get("plain_lyrics", ""),
-                "synced_lyrics": cached.get("synced_lyrics", ""),
-                "structured": cached.get("structured_lines", []),
-            }
+            has_lyrics = bool(cached.get("plain_lyrics") or cached.get("synced_lyrics"))
+            if has_lyrics or (time.time() - cached.get("created_at", 0) < 86400):
+                return {
+                    "synced": cached.get("is_synced", False),
+                    "plain_lyrics": cached.get("plain_lyrics", ""),
+                    "synced_lyrics": cached.get("synced_lyrics", ""),
+                    "structured": cached.get("structured_lines", []),
+                }
 
         # Query LRCLIB API
         data = None
         try:
-            async with httpx.AsyncClient(timeout=6.0, headers={"User-Agent": USER_AGENT}) as client:
-                params = {"artist_name": artist_clean, "track_name": title_clean}
-                if album:
-                    params["album_name"] = album
-                if duration and duration > 0:
-                    params["duration"] = str(duration)
+            async with _API_SEMAPHORE:
+                async with httpx.AsyncClient(timeout=6.0, headers={"User-Agent": USER_AGENT}) as client:
+                    params = {"artist_name": artist_clean, "track_name": title_clean}
+                    if album:
+                        params["album_name"] = album
+                    if duration and duration > 0:
+                        params["duration"] = str(duration)
 
-                resp = await client.get("https://lrclib.net/api/get", params=params)
-                if resp.status_code == 200:
-                    data = resp.json()
-                elif resp.status_code == 404:
-                    # Fallback to search endpoint
-                    search_resp = await client.get(
-                        "https://lrclib.net/api/search",
-                        params={"q": f"{title_clean} {artist_clean}"},
-                    )
-                    if search_resp.status_code == 200:
-                        results = search_resp.json()
-                        if results and isinstance(results, list):
-                            data = results[0]
+                    resp = await client.get("https://lrclib.net/api/get", params=params)
+                    if resp.status_code == 200:
+                        data = resp.json()
+                    elif resp.status_code == 404:
+                        # Fallback to search endpoint with proximity check
+                        search_resp = await client.get(
+                            "https://lrclib.net/api/search",
+                            params={"q": f"{title_clean} {artist_clean}"},
+                        )
+                        if search_resp.status_code == 200:
+                            results = search_resp.json()
+                            if results and isinstance(results, list):
+                                for candidate in results[:5]:
+                                    cand_title = (candidate.get("trackName") or candidate.get("name") or "").lower()
+                                    if title_clean.lower() in cand_title or cand_title in title_clean.lower():
+                                        data = candidate
+                                        break
         except Exception as e:
             LOGGER.debug(f"Lyrics lookup error for '{title_clean} - {artist_clean}': {e}")
 
@@ -155,75 +164,90 @@ class MetadataEngine:
             }
 
         artist_doc = await _db.artists.find_one({"name": name})
-        if artist_doc and artist_doc.get("enriched"):
-            return {
-                "biography": artist_doc.get("biography", ""),
-                "musicBrainzId": artist_doc.get("musicbrainz_id", ""),
-                "lastFmUrl": artist_doc.get("lastfm_url", ""),
-                "smallImageUrl": artist_doc.get("small_image_url", ""),
-                "mediumImageUrl": artist_doc.get("medium_image_url", ""),
-                "largeImageUrl": artist_doc.get("large_image_url", ""),
-                "similarArtist": artist_doc.get("similar_artists", []),
-            }
+        now = time.time()
+        if artist_doc:
+            if artist_doc.get("enriched"):
+                return {
+                    "biography": artist_doc.get("biography", ""),
+                    "musicBrainzId": artist_doc.get("musicbrainz_id", ""),
+                    "lastFmUrl": artist_doc.get("lastfm_url", ""),
+                    "smallImageUrl": artist_doc.get("small_image_url", ""),
+                    "mediumImageUrl": artist_doc.get("medium_image_url", ""),
+                    "largeImageUrl": artist_doc.get("large_image_url", ""),
+                    "similarArtist": artist_doc.get("similar_artists", []),
+                }
+            if now - artist_doc.get("enriched_failed_at", 0) < 86400:
+                return {
+                    "biography": "",
+                    "musicBrainzId": "",
+                    "lastFmUrl": "",
+                    "smallImageUrl": "",
+                    "mediumImageUrl": "",
+                    "largeImageUrl": "",
+                    "similarArtist": [],
+                }
 
         bio = ""
         image_small = ""
         image_med = ""
         image_large = ""
         mbid = ""
-        lastfm_url = f"https://www.last.fm/music/{name.replace(' ', '+')}"
+        lastfm_url = f"https://www.last.fm/music/{urllib.parse.quote_plus(name)}"
 
         try:
-            async with httpx.AsyncClient(timeout=6.0, headers={"User-Agent": USER_AGENT}) as client:
-                # 1. Deezer for high-res imagery
-                try:
-                    dz_res = await client.get(
-                        "https://api.deezer.com/search/artist",
-                        params={"q": name, "limit": 1},
-                    )
-                    if dz_res.status_code == 200:
-                        dz_data = dz_res.json().get("data", [])
-                        if dz_data:
-                            first_art = dz_data[0]
-                            image_small = first_art.get("picture_small") or ""
-                            image_med = first_art.get("picture_medium") or ""
-                            image_large = first_art.get("picture_xl") or first_art.get("picture_big") or ""
-                except Exception as e:
-                    LOGGER.debug(f"Deezer artist lookup failed for {name}: {e}")
+            async with _API_SEMAPHORE:
+                async with httpx.AsyncClient(timeout=6.0, headers={"User-Agent": USER_AGENT}) as client:
+                    # 1. Deezer for high-res imagery
+                    try:
+                        dz_res = await client.get(
+                            "https://api.deezer.com/search/artist",
+                            params={"q": name, "limit": 1},
+                        )
+                        if dz_res.status_code == 200:
+                            dz_data = dz_res.json().get("data", [])
+                            if dz_data:
+                                first_art = dz_data[0]
+                                image_small = first_art.get("picture_small") or ""
+                                image_med = first_art.get("picture_medium") or ""
+                                image_large = first_art.get("picture_xl") or first_art.get("picture_big") or ""
+                    except Exception as e:
+                        LOGGER.debug(f"Deezer artist lookup failed for {name}: {e}")
 
-                # 2. Wikipedia for biography
-                try:
-                    wiki_title = name.replace(" ", "_")
-                    wiki_res = await client.get(f"https://en.wikipedia.org/api/rest_v1/page/summary/{wiki_title}")
-                    if wiki_res.status_code == 200:
-                        wiki_data = wiki_res.json()
-                        bio = wiki_data.get("extract") or ""
-                    elif wiki_res.status_code == 404:
-                        # Try with (band) or (musician)
-                        for suffix in ["_(band)", "_(musician)", "_(singer)"]:
-                            alt_res = await client.get(f"https://en.wikipedia.org/api/rest_v1/page/summary/{wiki_title}{suffix}")
-                            if alt_res.status_code == 200:
-                                bio = alt_res.json().get("extract") or ""
-                                break
-                except Exception as e:
-                    LOGGER.debug(f"Wikipedia summary lookup failed for {name}: {e}")
+                    # 2. Wikipedia for biography
+                    try:
+                        wiki_title = urllib.parse.quote(name.replace(" ", "_"), safe="")
+                        wiki_res = await client.get(f"https://en.wikipedia.org/api/rest_v1/page/summary/{wiki_title}")
+                        if wiki_res.status_code == 200:
+                            wiki_data = wiki_res.json()
+                            bio = wiki_data.get("extract") or ""
+                        elif wiki_res.status_code == 404:
+                            # Try with (band) or (musician)
+                            for suffix in ["_(band)", "_(musician)", "_(singer)"]:
+                                alt_title = urllib.parse.quote(f"{name.replace(' ', '_')}{suffix}", safe="")
+                                alt_res = await client.get(f"https://en.wikipedia.org/api/rest_v1/page/summary/{alt_title}")
+                                if alt_res.status_code == 200:
+                                    bio = alt_res.json().get("extract") or ""
+                                    break
+                    except Exception as e:
+                        LOGGER.debug(f"Wikipedia summary lookup failed for {name}: {e}")
 
-                # 3. MusicBrainz for MBID
-                try:
-                    mb_res = await client.get(
-                        "https://musicbrainz.org/ws/2/artist/",
-                        params={"query": f'artist:"{name}"', "fmt": "json", "limit": 1},
-                    )
-                    if mb_res.status_code == 200:
-                        mb_artists = mb_res.json().get("artists", [])
-                        if mb_artists:
-                            mbid = mb_artists[0].get("id") or ""
-                except Exception as e:
-                    LOGGER.debug(f"MusicBrainz lookup failed for {name}: {e}")
+                    # 3. MusicBrainz for MBID
+                    try:
+                        mb_res = await client.get(
+                            "https://musicbrainz.org/ws/2/artist/",
+                            params={"query": f'artist:"{name}"', "fmt": "json", "limit": 1},
+                        )
+                        if mb_res.status_code == 200:
+                            mb_artists = mb_res.json().get("artists", [])
+                            if mb_artists:
+                                mbid = mb_artists[0].get("id") or ""
+                    except Exception as e:
+                        LOGGER.debug(f"MusicBrainz lookup failed for {name}: {e}")
         except Exception as e:
             LOGGER.warning(f"Error enriching artist {name}: {e}")
 
         # Update cache in MongoDB
+        has_data = bool(bio or mbid or image_large or image_med or image_small)
         update_data = {
             "biography": bio,
             "musicbrainz_id": mbid,
@@ -232,8 +256,9 @@ class MetadataEngine:
             "medium_image_url": image_med,
             "large_image_url": image_large,
             "similar_artists": [],
-            "enriched": True,
-            "enriched_at": time.time(),
+            "enriched": has_data,
+            "enriched_at": now if has_data else 0,
+            "enriched_failed_at": 0 if has_data else now,
         }
         await _db.artists.update_one({"name": name}, {"$set": update_data})
 
@@ -267,59 +292,71 @@ class MetadataEngine:
             }
 
         album_doc = await _db.albums.find_one({"title": title, "artist_name": artist})
-        if album_doc and album_doc.get("enriched"):
-            return {
-                "notes": album_doc.get("notes", ""),
-                "musicBrainzId": album_doc.get("musicbrainz_id", ""),
-                "lastFmUrl": album_doc.get("lastfm_url", ""),
-                "smallImageUrl": album_doc.get("small_image_url", ""),
-                "mediumImageUrl": album_doc.get("medium_image_url", ""),
-                "largeImageUrl": album_doc.get("large_image_url", ""),
-            }
+        now = time.time()
+        if album_doc:
+            if album_doc.get("enriched"):
+                return {
+                    "notes": album_doc.get("notes", ""),
+                    "musicBrainzId": album_doc.get("musicbrainz_id", ""),
+                    "lastFmUrl": album_doc.get("lastfm_url", ""),
+                    "smallImageUrl": album_doc.get("small_image_url", ""),
+                    "mediumImageUrl": album_doc.get("medium_image_url", ""),
+                    "largeImageUrl": album_doc.get("large_image_url", ""),
+                }
+            if now - album_doc.get("enriched_failed_at", 0) < 86400:
+                return {
+                    "notes": "",
+                    "musicBrainzId": "",
+                    "lastFmUrl": "",
+                    "smallImageUrl": "",
+                    "mediumImageUrl": "",
+                    "largeImageUrl": "",
+                }
 
         notes = ""
         mbid = ""
         image_small = ""
         image_med = ""
         image_large = ""
-        lastfm_url = f"https://www.last.fm/music/{artist.replace(' ', '+')}/{title.replace(' ', '+')}"
+        lastfm_url = f"https://www.last.fm/music/{urllib.parse.quote_plus(artist)}/{urllib.parse.quote_plus(title)}"
 
         try:
-            async with httpx.AsyncClient(timeout=6.0, headers={"User-Agent": USER_AGENT}) as client:
-                # 1. Deezer album search for cover art & release info
-                try:
-                    dz_res = await client.get(
-                        "https://api.deezer.com/search/album",
-                        params={"q": f'artist:"{artist}" album:"{title}"', "limit": 1},
-                    )
-                    if dz_res.status_code == 200:
-                        dz_data = dz_res.json().get("data", [])
-                        if dz_data:
-                            first_alb = dz_data[0]
-                            image_small = first_alb.get("cover_small") or ""
-                            image_med = first_alb.get("cover_medium") or ""
-                            image_large = first_alb.get("cover_xl") or first_alb.get("cover_big") or ""
-                            genre = first_alb.get("genre_id")
-                            notes = f"Release by {artist}. Track count: {first_alb.get('nb_tracks', 'N/A')}."
-                except Exception as e:
-                    LOGGER.debug(f"Deezer album lookup failed for {title}: {e}")
+            async with _API_SEMAPHORE:
+                async with httpx.AsyncClient(timeout=6.0, headers={"User-Agent": USER_AGENT}) as client:
+                    # 1. Deezer album search for cover art & release info
+                    try:
+                        dz_res = await client.get(
+                            "https://api.deezer.com/search/album",
+                            params={"q": f'artist:"{artist}" album:"{title}"', "limit": 1},
+                        )
+                        if dz_res.status_code == 200:
+                            dz_data = dz_res.json().get("data", [])
+                            if dz_data:
+                                first_alb = dz_data[0]
+                                image_small = first_alb.get("cover_small") or ""
+                                image_med = first_alb.get("cover_medium") or ""
+                                image_large = first_alb.get("cover_xl") or first_alb.get("cover_big") or ""
+                                notes = f"Release by {artist}. Track count: {first_alb.get('nb_tracks', 'N/A')}."
+                    except Exception as e:
+                        LOGGER.debug(f"Deezer album lookup failed for {title}: {e}")
 
-                # 2. MusicBrainz for album MBID
-                try:
-                    mb_res = await client.get(
-                        "https://musicbrainz.org/ws/2/release/",
-                        params={"query": f'release:"{title}" AND artist:"{artist}"', "fmt": "json", "limit": 1},
-                    )
-                    if mb_res.status_code == 200:
-                        releases = mb_res.json().get("releases", [])
-                        if releases:
-                            mbid = releases[0].get("id") or ""
-                except Exception as e:
-                    LOGGER.debug(f"MusicBrainz release lookup failed for {title}: {e}")
+                    # 2. MusicBrainz for album MBID
+                    try:
+                        mb_res = await client.get(
+                            "https://musicbrainz.org/ws/2/release/",
+                            params={"query": f'release:"{title}" AND artist:"{artist}"', "fmt": "json", "limit": 1},
+                        )
+                        if mb_res.status_code == 200:
+                            releases = mb_res.json().get("releases", [])
+                            if releases:
+                                mbid = releases[0].get("id") or ""
+                    except Exception as e:
+                        LOGGER.debug(f"MusicBrainz release lookup failed for {title}: {e}")
         except Exception as e:
             LOGGER.warning(f"Error enriching album {title}: {e}")
 
         # Update cache in MongoDB
+        has_data = bool(notes or mbid or image_large or image_med or image_small)
         update_data = {
             "notes": notes,
             "musicbrainz_id": mbid,
@@ -327,8 +364,9 @@ class MetadataEngine:
             "small_image_url": image_small,
             "medium_image_url": image_med,
             "large_image_url": image_large,
-            "enriched": True,
-            "enriched_at": time.time(),
+            "enriched": has_data,
+            "enriched_at": now if has_data else 0,
+            "enriched_failed_at": 0 if has_data else now,
         }
         await _db.albums.update_one({"title": title, "artist_name": artist}, {"$set": update_data})
 

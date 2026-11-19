@@ -17,8 +17,6 @@ services:
     image: mongo:7.0
     container_name: telegram-music-mongo
     restart: unless-stopped
-    ports:
-      - "27017:27017"
     volumes:
       - mongo_data:/data/db
 

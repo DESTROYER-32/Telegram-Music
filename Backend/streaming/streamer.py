@@ -2,12 +2,13 @@ import asyncio
 import math
 import random
 import re
-from typing import AsyncGenerator, Dict, Optional, Tuple, Union
+from typing import AsyncGenerator, Optional
 from pyrogram import Client, raw
-from pyrogram.errors import AuthBytesInvalid
+from pyrogram.errors import AuthBytesInvalid, FloodWait
 from pyrogram.file_id import FileId
 from pyrogram.session import Auth, Session
 from Backend.logger import LOGGER
+from Backend.streaming.utils import LRUCache
 
 
 class AudioStreamer:
@@ -15,7 +16,7 @@ class AudioStreamer:
 
     def __init__(self, client: Client):
         self.client = client
-        self._file_cache: Dict[Tuple[str, int, int], FileId] = {}
+        self._file_cache = LRUCache(maxsize=5000, ttl=3600.0)
         self._session_lock = asyncio.Lock()
 
     async def get_file_properties(
@@ -105,6 +106,26 @@ class AudioStreamer:
             thumb_size=file_id.thumbnail_size,
         )
 
+    async def get_initial_chunk(
+        self,
+        chat_id: int,
+        message_id: int,
+        size: int = 262144,
+    ) -> Optional[bytes]:
+        """Fetch the first chunk (~256 KB) of an audio message for tag inspection."""
+        try:
+            file_id = await self.get_file_properties(chat_id, message_id, client=self.client)
+            session = await self._get_media_session(file_id.dc_id, client=self.client)
+            location = self._get_location(file_id)
+            res = await asyncio.wait_for(
+                session.send(raw.functions.upload.GetFile(location=location, offset=0, limit=size)),
+                timeout=12.0,
+            )
+            return getattr(res, "bytes", None)
+        except Exception as e:
+            LOGGER.debug("Could not read initial chunk for chat=%s msg=%s: %s", chat_id, message_id, e)
+            return None
+
     async def stream_range(
         self,
         chat_id: int,
@@ -116,114 +137,147 @@ class AudioStreamer:
         """
         Streams a byte range [start_byte, end_byte] (inclusive) directly from Telegram's DC.
         """
-        from Backend.telegram.clients import select_best_client, work_loads
+        from Backend.database.db import MusicDB
+        from Backend.telegram.clients import client_failures, select_best_client, work_loads
         from Backend.streaming.analytics import StreamMonitor
 
         primary_fid = await self.get_file_properties(chat_id, message_id, client=self.client)
         c_idx, c_client = select_best_client(primary_fid.dc_id)
         work_loads[c_idx] = work_loads.get(c_idx, 0) + 1
 
-        # Use client-specific FileId so Telegram file references match the caller client
-        if c_client is not self.client:
-            try:
-                file_id = await self.get_file_properties(chat_id, message_id, client=c_client)
-            except Exception as bot_err:
-                LOGGER.warning("Worker bot #%s failed to probe message: %s. Using primary bot.", c_idx, bot_err)
-                work_loads[c_idx] = max(0, work_loads.get(c_idx, 1) - 1)
-                c_idx, c_client = 0, self.client
-                work_loads[c_idx] = work_loads.get(c_idx, 0) + 1
-                file_id = primary_fid
-        else:
-            file_id = primary_fid
-
-        session = await self._get_media_session(file_id.dc_id, client=c_client)
-        location = self._get_location(file_id)
-
-        chunk_size = self.CHUNK_SIZE
-        offset = (start_byte // chunk_size) * chunk_size
-        first_cut = start_byte - offset
-        total_req_bytes = end_byte - start_byte + 1
-        last_chunk_offset = (end_byte // chunk_size) * chunk_size
-        last_cut = (end_byte - last_chunk_offset) + 1
-        part_count = int(math.ceil((end_byte - offset + 1) / chunk_size))
-
-        q: asyncio.Queue = asyncio.Queue(maxsize=4)
+        producer_task = None
         stop_event = asyncio.Event()
-
-        async def fetch_chunk(off: int) -> Optional[bytes]:
-            nonlocal session, location, c_client, c_idx
-            tries = 0
-            while tries < 5 and not stop_event.is_set():
-                try:
-                    res = await asyncio.wait_for(
-                        session.send(raw.functions.upload.GetFile(location=location, offset=off, limit=chunk_size)),
-                        timeout=15.0,
-                    )
-                    chunk_bytes = getattr(res, "bytes", None)
-                    if chunk_bytes is not None:
-                        return chunk_bytes
-                    return None
-                except Exception as e:
-                    err_str = str(e)
-                    if "AUTH_KEY_UNREGISTERED" in err_str or "auth_key" in err_str.lower() or "401" in err_str:
-                        LOGGER.warning("Auth key invalidated on DC %s. Evicting and re-authorizing media session...", file_id.dc_id)
-                        async with self._session_lock:
-                            c_client.media_sessions.pop(file_id.dc_id, None)
-                        await asyncio.sleep(0.5)
-                        try:
-                            session = await self._get_media_session(file_id.dc_id, client=c_client)
-                        except Exception as reauth_err:
-                            LOGGER.error("Re-authentication failed: %s", reauth_err)
-                    elif "FILE_REFERENCE" in err_str or "file_reference" in err_str.lower():
-                        LOGGER.warning("File reference expired for chat=%s msg=%s on worker #%s. Refreshing...", chat_id, message_id, c_idx)
-                        try:
-                            c_tag = getattr(c_client, "name", "default")
-                            self._file_cache.pop((c_tag, int(chat_id), int(message_id)), None)
-                            refreshed_fid = await self.get_file_properties(chat_id, message_id, client=c_client)
-                            location = self._get_location(refreshed_fid)
-                        except Exception as ref_err:
-                            LOGGER.error("Failed to refresh file location: %s", ref_err)
-
-                        # Fallback to primary client if auxiliary client fails repeatedly
-                        if tries >= 1 and c_client is not self.client:
-                            LOGGER.warning("Worker #%s failed file reference. Switching to primary bot.", c_idx)
-                            work_loads[c_idx] = max(0, work_loads.get(c_idx, 1) - 1)
-                            c_idx, c_client = 0, self.client
-                            work_loads[c_idx] = work_loads.get(c_idx, 0) + 1
-                            session = await self._get_media_session(primary_fid.dc_id, client=c_client)
-                            refreshed_fid = await self.get_file_properties(chat_id, message_id, client=c_client)
-                            location = self._get_location(refreshed_fid)
-
-                    LOGGER.error("fetch_chunk error for chat=%s msg=%s offset=%s (try %s/5): %s", chat_id, message_id, off, tries + 1, e)
-                    tries += 1
-                    wait_m = re.search(r"wait of (\d+) second", str(e), re.IGNORECASE)
-                    if wait_m:
-                        await asyncio.sleep(float(wait_m.group(1)) + random.uniform(0.5, 1.5))
-                    else:
-                        await asyncio.sleep(min(0.5 * (2 ** (tries - 1)), 5.0))
-            return None
-
-        async def producer():
-            try:
-                for idx in range(part_count):
-                    if stop_event.is_set():
-                        break
-                    cur_offset = offset + (idx * chunk_size)
-                    chunk_bytes = await fetch_chunk(cur_offset)
-                    if chunk_bytes is None:
-                        break
-                    await q.put(chunk_bytes)
-            finally:
-                await q.put(None)
-
-        producer_task = asyncio.create_task(producer())
+        bytes_sent = 0
+        total_req_bytes = max(1, end_byte - start_byte + 1)
+        dc_id = primary_fid.dc_id
 
         try:
+            # Use client-specific FileId so Telegram file references match the caller client
+            if c_client is not self.client:
+                try:
+                    file_id = await self.get_file_properties(chat_id, message_id, client=c_client)
+                except Exception as bot_err:
+                    LOGGER.warning("Worker bot #%s failed to probe message: %s. Using primary bot.", c_idx, bot_err)
+                    work_loads[c_idx] = max(0, work_loads.get(c_idx, 1) - 1)
+                    client_failures[c_idx] = client_failures.get(c_idx, 0) + 1
+                    c_idx, c_client = 0, self.client
+                    work_loads[c_idx] = work_loads.get(c_idx, 0) + 1
+                    file_id = primary_fid
+            else:
+                file_id = primary_fid
+
+            dc_id = file_id.dc_id
+            session = await self._get_media_session(file_id.dc_id, client=c_client)
+            location = self._get_location(file_id)
+
+            chunk_size_kb = MusicDB.get_cached_setting("streaming_chunk_size_kb", 512)
+            clamped_kb = min(512, max(64, chunk_size_kb))
+            chunk_size = (clamped_kb * 1024 // 4096) * 4096
+            if chunk_size == 0:
+                chunk_size = 524288
+            prefetch = max(1, MusicDB.get_cached_setting("prefetch_chunks", 4))
+
+            offset = (start_byte // chunk_size) * chunk_size
+            first_cut = start_byte - offset
+            last_chunk_offset = (end_byte // chunk_size) * chunk_size
+            last_cut = (end_byte - last_chunk_offset) + 1
+            part_count = int(math.ceil((end_byte - offset + 1) / chunk_size))
+
+            q: asyncio.Queue = asyncio.Queue(maxsize=prefetch)
+
+            async def fetch_chunk(off: int) -> Optional[bytes]:
+                nonlocal session, location, c_client, c_idx
+                tries = 0
+                while tries < 5 and not stop_event.is_set():
+                    try:
+                        res = await asyncio.wait_for(
+                            session.send(raw.functions.upload.GetFile(location=location, offset=off, limit=chunk_size)),
+                            timeout=15.0,
+                        )
+                        chunk_bytes = getattr(res, "bytes", None)
+                        if chunk_bytes is not None:
+                            if client_failures.get(c_idx, 0) > 0:
+                                client_failures[c_idx] -= 1
+                            return chunk_bytes
+                        return None
+                    except FloodWait as fw:
+                        LOGGER.warning("FloodWait of %s seconds on worker #%s", fw.value, c_idx)
+                        tries += 1
+                        await asyncio.sleep(float(fw.value) + random.uniform(0.5, 1.5))
+                    except Exception as e:
+                        err_str = str(e)
+                        client_failures[c_idx] = client_failures.get(c_idx, 0) + 1
+                        if "AUTH_KEY_UNREGISTERED" in err_str or "auth_key" in err_str.lower() or "401" in err_str:
+                            LOGGER.warning("Auth key invalidated on DC %s. Evicting and re-authorizing media session...", file_id.dc_id)
+                            async with self._session_lock:
+                                c_client.media_sessions.pop(file_id.dc_id, None)
+                            await asyncio.sleep(0.5)
+                            try:
+                                session = await self._get_media_session(file_id.dc_id, client=c_client)
+                            except Exception as reauth_err:
+                                LOGGER.error("Re-authentication failed: %s", reauth_err)
+                        elif "FILE_REFERENCE" in err_str or "file_reference" in err_str.lower():
+                            LOGGER.warning("File reference expired for chat=%s msg=%s on worker #%s. Refreshing...", chat_id, message_id, c_idx)
+                            try:
+                                # Purge all cached file_ids for this chat_id and message_id across all client tags
+                                stale_keys = [k for k in list(self._file_cache.keys()) if k[1] == int(chat_id) and k[2] == int(message_id)]
+                                for k in stale_keys:
+                                    self._file_cache.pop(k, None)
+                                refreshed_fid = await self.get_file_properties(chat_id, message_id, client=c_client)
+                                location = self._get_location(refreshed_fid)
+                            except Exception as ref_err:
+                                LOGGER.error("Failed to refresh file location: %s", ref_err)
+
+                            # Fallback to primary client if auxiliary client fails repeatedly
+                            if tries >= 1 and c_client is not self.client:
+                                LOGGER.warning("Worker #%s failed file reference. Switching to primary bot.", c_idx)
+                                work_loads[c_idx] = max(0, work_loads.get(c_idx, 1) - 1)
+                                c_idx, c_client = 0, self.client
+                                work_loads[c_idx] = work_loads.get(c_idx, 0) + 1
+                                session = await self._get_media_session(primary_fid.dc_id, client=c_client)
+                                refreshed_fid = await self.get_file_properties(chat_id, message_id, client=c_client)
+                                location = self._get_location(refreshed_fid)
+
+                        LOGGER.error("fetch_chunk error for chat=%s msg=%s offset=%s (try %s/5): %s", chat_id, message_id, off, tries + 1, e)
+                        tries += 1
+                        wait_m = re.search(r"wait of (\d+) second", str(e), re.IGNORECASE)
+                        if wait_m:
+                            await asyncio.sleep(float(wait_m.group(1)) + random.uniform(0.5, 1.5))
+                        else:
+                            await asyncio.sleep(min(0.5 * (2 ** (tries - 1)), 5.0))
+                return None
+
+            async def producer():
+                try:
+                    for idx in range(part_count):
+                        if stop_event.is_set():
+                            break
+                        cur_offset = offset + (idx * chunk_size)
+                        chunk_bytes = await fetch_chunk(cur_offset)
+                        if chunk_bytes is None:
+                            break
+                        await q.put(chunk_bytes)
+                except asyncio.CancelledError:
+                    pass
+                except Exception as e:
+                    LOGGER.error("Stream producer encountered error: %s", e)
+                finally:
+                    try:
+                        q.put_nowait(None)
+                    except (asyncio.QueueFull, Exception):
+                        pass
+
+            producer_task = asyncio.create_task(producer())
+
             current_part = 0
-            bytes_sent = 0
             while bytes_sent < total_req_bytes:
                 chunk = await q.get()
                 if chunk is None:
+                    if bytes_sent < total_req_bytes:
+                        LOGGER.error("Stream truncated: served %s/%s bytes for chat=%s msg=%s", bytes_sent, total_req_bytes, chat_id, message_id)
+                        if stream_id:
+                            StreamMonitor.finish_stream(stream_id, reason="error")
+                        raise IOError(f"Audio stream incomplete: received {bytes_sent} of {total_req_bytes} bytes")
                     break
 
                 current_part += 1
@@ -242,14 +296,14 @@ class AudioStreamer:
                         StreamMonitor.update_stream_progress(
                             stream_id,
                             len(slice_data),
-                            dc_id=file_id.dc_id,
+                            dc_id=dc_id,
                             bot_index=c_idx,
                         )
                     yield slice_data
         finally:
             work_loads[c_idx] = max(0, work_loads.get(c_idx, 1) - 1)
             stop_event.set()
-            if not producer_task.done():
+            if producer_task and not producer_task.done():
                 producer_task.cancel()
             if stream_id:
                 StreamMonitor.finish_stream(

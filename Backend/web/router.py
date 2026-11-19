@@ -1,13 +1,20 @@
 import os
 from typing import Optional
-from fastapi import APIRouter, Form, Header, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, Form, Header, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
 from fastapi.templating import Jinja2Templates
 
 from Backend.config import Config
 from Backend.database.db import MusicDB
 from Backend.metadata.enricher import LyricsEngine, MetadataEngine
-from Backend.telegram import bot, scanner
+from Backend.telegram import bot
+from Backend.subsonic.auth import (
+    get_effective_subsonic_creds,
+    is_ip_rate_limited,
+    record_auth_failure,
+    record_auth_success,
+    safe_str_compare,
+)
 from Backend.streaming.analytics import (
     StreamMonitor,
     detect_client_app,
@@ -16,6 +23,7 @@ from Backend.streaming.analytics import (
 )
 from Backend.streaming.utils import (
     guess_audio_mime,
+    normalize_audio_mime,
     parse_range_header,
     safe_content_disposition,
 )
@@ -28,6 +36,51 @@ web_router = APIRouter(tags=["Web Console"])
 
 def is_authenticated(request: Request) -> bool:
     return bool(request.session.get("authenticated"))
+
+
+def require_session(request: Request):
+    if not is_authenticated(request):
+        raise HTTPException(status_code=401, detail="Authentication required")
+    return True
+
+
+async def require_stream_access(request: Request):
+    if request.method == "OPTIONS":
+        return True
+
+    if is_authenticated(request):
+        return True
+
+    # 1. API Token Check
+    token = request.query_params.get("token") or request.headers.get("X-API-Token")
+    if token:
+        res = await MusicDB.verify_token_access(token)
+        if res.get("valid"):
+            request.state.token = res.get("token")
+            return True
+        reason = res.get("reason", "unauthorized")
+        if reason == "expired":
+            raise HTTPException(status_code=403, detail="Subscription / Access token has expired")
+        if "limit_exceeded" in reason:
+            raise HTTPException(status_code=429, detail=f"Bandwidth quota exceeded: {reason}")
+        raise HTTPException(status_code=401, detail="Invalid API token")
+
+    # 2. Subsonic Query Param Check
+    u = request.query_params.get("u")
+    p = request.query_params.get("p")
+    t = request.query_params.get("t")
+    s = request.query_params.get("s")
+    if u and (p or (t and s)):
+        from Backend.subsonic.auth import verify_subsonic_auth_async
+        client_ip = extract_client_ip(request)
+        if await verify_subsonic_auth_async(u=u, p=p, t=t, s=s, client_ip=client_ip):
+            return True
+
+    raise HTTPException(status_code=401, detail="Authentication required")
+
+
+api_router = APIRouter(dependencies=[Depends(require_session)])
+stream_api_router = APIRouter(dependencies=[Depends(require_stream_access)])
 
 
 @web_router.get("/login", response_class=HTMLResponse)
@@ -47,14 +100,26 @@ async def login_post(
     username: str = Form(...),
     password: str = Form(...),
 ):
-    valid_user = (username.strip().lower() == Config.SUBSONIC_USER.lower())
-    valid_pass = (password.strip() == Config.SUBSONIC_PASS)
+    client_ip = extract_client_ip(request)
+    if is_ip_rate_limited(client_ip):
+        return templates.TemplateResponse(
+            request=request,
+            name="login.html",
+            context={"is_authenticated": False, "error": "Too many failed attempts. Please try again later."},
+            status_code=429,
+        )
+
+    expected_user, expected_pass = get_effective_subsonic_creds()
+    valid_user = safe_str_compare(username.strip().lower(), expected_user.lower())
+    valid_pass = safe_str_compare(password.strip(), expected_pass)
 
     if valid_user and valid_pass:
+        record_auth_success(client_ip)
         request.session["authenticated"] = True
         request.session["username"] = username.strip()
         return RedirectResponse(url="/", status_code=302)
 
+    record_auth_failure(client_ip)
     return templates.TemplateResponse(
         request=request,
         name="login.html",
@@ -74,6 +139,7 @@ async def dashboard_page(request: Request):
     if not is_authenticated(request):
         return RedirectResponse(url="/login", status_code=302)
 
+    expected_user, expected_pass = get_effective_subsonic_creds()
     stats = await MusicDB.get_stats()
     channels = await MusicDB.get_channels()
     return templates.TemplateResponse(
@@ -83,8 +149,8 @@ async def dashboard_page(request: Request):
             "is_authenticated": True,
             "active_page": "dashboard",
             "stats": stats,
-            "subsonic_user": Config.SUBSONIC_USER,
-            "subsonic_pass": Config.SUBSONIC_PASS,
+            "subsonic_user": expected_user,
+            "subsonic_pass": expected_pass,
             "music_channels": [ch["channel_id"] for ch in channels] if channels else Config.MUSIC_CHANNELS,
         },
     )
@@ -95,6 +161,7 @@ async def player_page(request: Request):
     if not is_authenticated(request):
         return RedirectResponse(url="/login", status_code=302)
 
+    expected_user, expected_pass = get_effective_subsonic_creds()
     stats = await MusicDB.get_stats()
     return templates.TemplateResponse(
         request=request,
@@ -103,8 +170,8 @@ async def player_page(request: Request):
             "is_authenticated": True,
             "active_page": "player",
             "stats": stats,
-            "subsonic_user": Config.SUBSONIC_USER,
-            "subsonic_pass": Config.SUBSONIC_PASS,
+            "subsonic_user": expected_user,
+            "subsonic_pass": expected_pass,
             "music_channels": Config.MUSIC_CHANNELS,
         },
     )
@@ -142,32 +209,62 @@ async def settings_page(request: Request):
     )
 
 
+@web_router.get("/access", response_class=HTMLResponse)
+async def access_page(request: Request):
+    if not is_authenticated(request):
+        return RedirectResponse(url="/login", status_code=302)
+
+    expected_user, expected_pass = get_effective_subsonic_creds()
+    tokens = await MusicDB.get_api_tokens()
+    users = await MusicDB.get_users()
+    return templates.TemplateResponse(
+        request=request,
+        name="access_manage.html",
+        context={
+            "is_authenticated": True,
+            "active_page": "access",
+            "tokens": tokens,
+            "users": users,
+            "subsonic_user": expected_user,
+            "subsonic_pass": expected_pass,
+            "config": Config,
+        },
+    )
+
+
 # --- REST API for Player ---
 
-@web_router.get("/api/tracks")
-async def api_get_tracks(album_id: Optional[str] = None):
+@api_router.get("/api/tracks")
+async def api_get_tracks(
+    album_id: Optional[str] = None,
+    q: str = Query("", description="Search query"),
+    limit: int = Query(500, ge=1, le=2000),
+    offset: int = Query(0, ge=0),
+):
     if album_id:
         return await MusicDB.get_tracks_by_album(album_id)
-    res = await MusicDB.search("", limit=100)
-    return res["tracks"]
+    if q.strip():
+        res = await MusicDB.search(q.strip(), song_limit=limit, song_offset=offset)
+        return res["tracks"]
+    return await MusicDB.get_tracks(limit=limit, offset=offset)
 
 
-@web_router.get("/api/artists")
+@api_router.get("/api/artists")
 async def api_get_artists():
     return await MusicDB.get_artists()
 
 
-@web_router.get("/api/albums")
+@api_router.get("/api/albums")
 async def api_get_albums(artist_id: Optional[str] = None):
     return await MusicDB.get_albums(artist_id)
 
 
-@web_router.get("/api/search")
+@api_router.get("/api/search")
 async def api_search(q: str = Query(...)):
     return await MusicDB.search(q, limit=30)
 
 
-@web_router.get("/api/channels")
+@api_router.get("/api/channels")
 async def api_get_channels():
     from Backend.telegram.scanner import scan_manager
     channels = await MusicDB.get_channels()
@@ -177,7 +274,7 @@ async def api_get_channels():
     return channels
 
 
-@web_router.post("/api/channels")
+@api_router.post("/api/channels")
 async def api_add_channel(request: Request):
     try:
         data = await request.json()
@@ -198,7 +295,7 @@ async def api_add_channel(request: Request):
     return {"status": "ok", "channel": doc}
 
 
-@web_router.delete("/api/channels/{channel_id}")
+@api_router.delete("/api/channels/{channel_id}")
 async def api_delete_channel(channel_id: int):
     from Backend.telegram.scanner import scan_manager
     scan_manager.cancel_scan(channel_id)
@@ -206,45 +303,45 @@ async def api_delete_channel(channel_id: int):
     return {"status": "ok" if success else "not_found", "channel_id": channel_id}
 
 
-@web_router.post("/api/channels/{channel_id}/scan")
+@api_router.post("/api/channels/{channel_id}/scan")
 async def api_channel_scan(channel_id: int):
     from Backend.telegram.scanner import scan_manager
     res = await scan_manager.start_scan(channel_id, resume=True)
     return res
 
 
-@web_router.post("/api/channels/{channel_id}/pause")
+@api_router.post("/api/channels/{channel_id}/pause")
 async def api_channel_pause(channel_id: int):
     from Backend.telegram.scanner import scan_manager
     success = scan_manager.pause_scan(channel_id)
     return {"status": "paused" if success else "not_scanning", "channel_id": channel_id}
 
 
-@web_router.post("/api/channels/{channel_id}/cancel")
+@api_router.post("/api/channels/{channel_id}/cancel")
 async def api_channel_cancel(channel_id: int):
     from Backend.telegram.scanner import scan_manager
     success = scan_manager.cancel_scan(channel_id)
     return {"status": "cancelled" if success else "not_found", "channel_id": channel_id}
 
 
-@web_router.get("/api/channels/scan_status")
+@api_router.get("/api/channels/scan_status")
 async def api_scan_status():
     from Backend.telegram.scanner import scan_manager
     return scan_manager.get_all_progress()
 
 
-@web_router.get("/api/clients")
+@api_router.get("/api/clients")
 async def api_get_clients():
     from Backend.telegram.clients import get_clients_status
     return get_clients_status()
 
 
-@web_router.get("/api/settings")
+@api_router.get("/api/settings")
 async def api_get_settings():
     return await MusicDB.get_settings()
 
 
-@web_router.post("/api/settings")
+@api_router.post("/api/settings")
 async def api_update_settings(request: Request):
     try:
         data = await request.json()
@@ -261,7 +358,7 @@ async def api_update_settings(request: Request):
     return {"status": "ok", "settings": updated}
 
 
-@web_router.post("/api/scan")
+@api_router.post("/api/scan")
 async def api_trigger_scan():
     from Backend.telegram.scanner import scan_manager
     channels = await MusicDB.get_channels()
@@ -273,35 +370,51 @@ async def api_trigger_scan():
     return {"status": "scans_started", "channels": results}
 
 
-@web_router.api_route("/api/stream/{track_id}", methods=["GET", "HEAD"])
+@stream_api_router.api_route("/api/stream/{track_id}", methods=["GET", "HEAD"])
 async def api_stream_audio(
     request: Request,
     track_id: str,
     range_header: Optional[str] = Header(None, alias="Range"),
 ):
+    if not bot.streamer:
+        raise HTTPException(
+            status_code=503,
+            detail="Telegram streaming engine is not initialized. Please verify Telegram bot credentials.",
+        )
+
     track = await MusicDB.get_track(track_id)
     if not track:
         raise HTTPException(status_code=404, detail="Track not found")
 
     file_size = track.get("size", 0)
-    start, end = parse_range_header(range_header, file_size)
-    req_len = end - start + 1
-    mime = track.get("mime_type") or guess_audio_mime(track.get("file_name", "song.mp3"))
+    has_range = bool(range_header and file_size > 0)
+    if file_size > 0:
+        start, end = parse_range_header(range_header, file_size)
+        req_len = end - start + 1
+    else:
+        start, end = 0, 0
+        req_len = None
+
+    mime = normalize_audio_mime(track.get("file_name", "audio.mp3"), track.get("mime_type"))
     file_name = track.get("file_name", "audio.mp3")
 
     headers = {
         "Accept-Ranges": "bytes",
-        "Content-Length": str(req_len),
         "Content-Type": mime,
         "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+        "Access-Control-Allow-Headers": "Range, Content-Type, Accept, Authorization, X-API-Token",
         "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges",
         "Content-Disposition": safe_content_disposition(file_name, "inline"),
+        "Cache-Control": "public, max-age=3600",
     }
-    if range_header:
+    if req_len is not None:
+        headers["Content-Length"] = str(req_len)
+    if has_range:
         headers["Content-Range"] = f"bytes {start}-{end}/{file_size}"
 
     if request.method == "HEAD":
-        return Response(status_code=206 if range_header else 200, headers=headers)
+        return Response(status_code=206 if has_range else 200, headers=headers, media_type=mime)
 
     client_ip = extract_client_ip(request)
     client_name = detect_client_app(user_agent=request.headers.get("user-agent", ""))
@@ -313,7 +426,7 @@ async def api_stream_audio(
         client_name=client_name,
         client_device=client_device,
         range_start=start,
-        range_end=end,
+        range_end=end if end > 0 else file_size,
         total_size=file_size,
     )
 
@@ -321,29 +434,48 @@ async def api_stream_audio(
         chat_id=track["channel_id"],
         message_id=track["message_id"],
         start_byte=start,
-        end_byte=end,
+        end_byte=end if end > 0 else (file_size - 1 if file_size > 0 else 0),
         stream_id=stream_id,
     )
 
-    status_code = 206 if range_header else 200
-    return StreamingResponse(generator, status_code=status_code, headers=headers)
+    # Record token usage asynchronously if streaming via access token
+    token_obj = getattr(request.state, "token", None)
+    if token_obj and req_len:
+        import asyncio
+        asyncio.create_task(MusicDB.record_token_usage(token_obj["token"], req_len))
+
+    status_code = 206 if has_range else 200
+    return StreamingResponse(generator, status_code=status_code, headers=headers, media_type=mime)
+
+
+@stream_api_router.options("/api/stream/{track_id}")
+async def options_stream_audio(track_id: str):
+    return Response(
+        status_code=200,
+        headers={
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+            "Access-Control-Allow-Headers": "Range, Content-Type, Accept, Authorization, X-API-Token",
+            "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges",
+        },
+    )
 
 
 # --- Live Stream Monitor & Telemetry Endpoints ---
 
-@web_router.get("/api/streams/active")
+@api_router.get("/api/streams/active")
 async def api_get_active_streams():
     """Return list of real-time active audio streams."""
     return StreamMonitor.get_active_streams()
 
 
-@web_router.get("/api/streams/recent")
+@api_router.get("/api/streams/recent")
 async def api_get_recent_streams(limit: int = 15):
     """Return recently finished or disconnected playback sessions."""
     return StreamMonitor.get_recent_streams(limit=limit)
 
 
-@web_router.get("/api/analytics/summary")
+@api_router.get("/api/analytics/summary")
 async def api_get_analytics_summary():
     """Return aggregated audio playback analytics and bandwidth stats."""
     summary = await MusicDB.get_analytics_summary()
@@ -353,7 +485,7 @@ async def api_get_analytics_summary():
 
 # --- Metadata & Lyrics Endpoints ---
 
-@web_router.get("/api/tracks/{track_id}/lyrics")
+@api_router.get("/api/tracks/{track_id}/lyrics")
 async def api_get_lyrics(track_id: str):
     """Fetch synchronized LRC or plain lyrics for a track."""
     track = await MusicDB.get_track(track_id)
@@ -367,7 +499,7 @@ async def api_get_lyrics(track_id: str):
     )
 
 
-@web_router.get("/api/artists/{artist_id}/info")
+@api_router.get("/api/artists/{artist_id}/info")
 async def api_get_artist_info(artist_id: str):
     """Fetch enriched artist biography, MusicBrainz ID, and photo."""
     artist = await MusicDB.get_artist(artist_id)
@@ -378,7 +510,7 @@ async def api_get_artist_info(artist_id: str):
     return details
 
 
-@web_router.get("/api/albums/{album_id}/info")
+@api_router.get("/api/albums/{album_id}/info")
 async def api_get_album_info(album_id: str):
     """Fetch enriched album notes, release date, and high-res cover art."""
     album = await MusicDB.get_album(album_id)
@@ -387,3 +519,254 @@ async def api_get_album_info(album_id: str):
     details = await MetadataEngine.get_album_details(album["title"], album.get("artist_name", ""))
     details["album"] = album
     return details
+
+
+# --- Home Feed ---
+
+@api_router.get("/api/home")
+async def api_get_home():
+    """Return aggregated home feed: Recently Added, Top Albums, Popular Artists, FLAC Showcase."""
+    return await MusicDB.get_home_feed()
+
+
+# --- Playlists Endpoints (Ported for Web Player) ---
+
+@api_router.get("/api/playlists")
+async def api_get_playlists(request: Request):
+    user = request.session.get("username", "admin")
+    return await MusicDB.get_playlists(owner=user)
+
+
+@api_router.post("/api/playlists")
+async def api_create_playlist(request: Request):
+    try:
+        data = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON")
+    name = (data.get("name") or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Playlist name is required")
+    user = request.session.get("username", "admin")
+    pl_id = await MusicDB.create_playlist(
+        name=name,
+        song_ids=data.get("song_ids", []),
+        comment=data.get("comment", ""),
+        owner=user,
+        public=bool(data.get("public", True)),
+    )
+    doc = await MusicDB.get_playlist(pl_id)
+    return {"status": "ok", "playlist": doc}
+
+
+@api_router.get("/api/playlists/smart/{smart_id}")
+async def api_get_smart_playlist(smart_id: str):
+    pl = await MusicDB.get_smart_playlist(smart_id)
+    if not pl:
+        raise HTTPException(status_code=404, detail="Smart playlist not found")
+    return pl
+
+
+@api_router.get("/api/playlists/{playlist_id}")
+async def api_get_playlist_detail(playlist_id: str):
+    pl = await MusicDB.get_playlist(playlist_id)
+    if not pl:
+        raise HTTPException(status_code=404, detail="Playlist not found")
+    track_ids = pl.get("tracks", [])
+    tracks = await MusicDB.get_tracks_by_ids(track_ids)
+    pl["track_list"] = tracks
+    return pl
+
+
+@api_router.put("/api/playlists/{playlist_id}")
+async def api_update_playlist(playlist_id: str, request: Request):
+    try:
+        data = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON")
+    ok = await MusicDB.update_playlist(
+        playlist_id=playlist_id,
+        name=data.get("name"),
+        comment=data.get("comment"),
+        public=data.get("public"),
+    )
+    if not ok:
+        raise HTTPException(status_code=404, detail="Playlist not found")
+    return {"status": "ok"}
+
+
+@api_router.post("/api/playlists/{playlist_id}/tracks")
+async def api_add_playlist_tracks(playlist_id: str, request: Request):
+    try:
+        data = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON")
+    song_ids = data.get("song_ids", [])
+    if isinstance(song_ids, str):
+        song_ids = [song_ids]
+    ok = await MusicDB.update_playlist(playlist_id=playlist_id, song_ids_to_add=song_ids)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Playlist not found")
+    return {"status": "ok", "added_count": len(song_ids)}
+
+
+@api_router.delete("/api/playlists/{playlist_id}/tracks/{track_index}")
+async def api_remove_playlist_track(playlist_id: str, track_index: int):
+    ok = await MusicDB.update_playlist(playlist_id=playlist_id, song_indices_to_remove=[track_index])
+    if not ok:
+        raise HTTPException(status_code=404, detail="Playlist not found")
+    return {"status": "ok"}
+
+
+@api_router.delete("/api/playlists/{playlist_id}")
+async def api_delete_playlist(playlist_id: str):
+    ok = await MusicDB.delete_playlist(playlist_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Playlist not found")
+    return {"status": "ok"}
+
+
+# --- Starred / Favorites ---
+
+@api_router.get("/api/starred")
+async def api_get_starred(request: Request):
+    user = request.session.get("username", "admin")
+    return await MusicDB.get_starred(user)
+
+
+@api_router.post("/api/starred")
+async def api_star_item(request: Request):
+    try:
+        data = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON")
+    user = request.session.get("username", "admin")
+    sid = data.get("song_id")
+    aid = data.get("album_id")
+    arid = data.get("artist_id")
+    await MusicDB.star_items(
+        username=user,
+        song_ids=[sid] if sid else None,
+        album_ids=[aid] if aid else None,
+        artist_ids=[arid] if arid else None,
+    )
+    return {"status": "ok", "starred": True}
+
+
+@api_router.delete("/api/starred")
+async def api_unstar_item(request: Request):
+    try:
+        data = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON")
+    user = request.session.get("username", "admin")
+    sid = data.get("song_id")
+    aid = data.get("album_id")
+    arid = data.get("artist_id")
+    await MusicDB.unstar_items(
+        username=user,
+        song_ids=[sid] if sid else None,
+        album_ids=[aid] if aid else None,
+        artist_ids=[arid] if arid else None,
+    )
+    return {"status": "ok", "starred": False}
+
+
+# --- API Tokens & Quota Management ---
+
+@api_router.get("/api/tokens")
+async def api_list_tokens():
+    return await MusicDB.get_api_tokens()
+
+
+@api_router.post("/api/tokens")
+async def api_create_token(request: Request):
+    try:
+        data = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON")
+
+    name = (data.get("name") or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Token name is required")
+
+    expires_days = data.get("expires_days")
+    expires_at = None
+    if expires_days and float(expires_days) > 0:
+        import time
+        expires_at = time.time() + (float(expires_days) * 86400)
+
+    token_doc = await MusicDB.create_api_token(
+        name=name,
+        username=data.get("username", "admin"),
+        daily_limit_gb=float(data.get("daily_limit_gb", 0)),
+        monthly_limit_gb=float(data.get("monthly_limit_gb", 0)),
+        expires_at=expires_at,
+        is_admin=bool(data.get("is_admin", False)),
+    )
+    return {"status": "ok", "token": token_doc}
+
+
+@api_router.delete("/api/tokens/{token_str}")
+async def api_delete_token(token_str: str):
+    ok = await MusicDB.delete_api_token(token_str)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Token not found")
+    return {"status": "ok"}
+
+
+# --- Multi-User Management (Subsonic Accounts) ---
+
+@api_router.get("/api/users")
+async def api_list_users():
+    return await MusicDB.get_users()
+
+
+@api_router.post("/api/users")
+async def api_create_user(request: Request):
+    try:
+        data = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON")
+
+    username = (data.get("username") or "").strip()
+    password = (data.get("password") or "").strip()
+    if not username or not password:
+        raise HTTPException(status_code=400, detail="Username and password are required")
+
+    created = await MusicDB.create_user(data)
+    from Backend.subsonic.auth import cache_user
+    user_doc = await MusicDB.get_user(created)
+    if user_doc:
+        cache_user(user_doc)
+    return {"status": "ok", "username": created}
+
+
+@api_router.put("/api/users/{username}")
+async def api_update_user(username: str, request: Request):
+    try:
+        data = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON")
+
+    ok = await MusicDB.update_user(username, data)
+    if not ok:
+        raise HTTPException(status_code=404, detail="User not found")
+    from Backend.subsonic.auth import cache_user
+    user_doc = await MusicDB.get_user(username)
+    if user_doc:
+        cache_user(user_doc)
+    return {"status": "ok"}
+
+
+@api_router.delete("/api/users/{username}")
+async def api_delete_user(username: str):
+    ok = await MusicDB.delete_user(username)
+    if not ok:
+        raise HTTPException(status_code=404, detail="User not found")
+    from Backend.subsonic.auth import uncache_user
+    uncache_user(username)
+    return {"status": "ok"}
+
+
+web_router.include_router(api_router)
+web_router.include_router(stream_api_router)

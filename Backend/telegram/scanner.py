@@ -1,6 +1,6 @@
 import asyncio
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional, Set
 from pyrogram import Client, filters
 from pyrogram.errors import FloodWait
 from pyrogram.types import Message
@@ -12,23 +12,62 @@ from Backend.metadata.tags import extract_metadata_from_message
 from Backend.telegram.bot import StreamBot
 
 SCAN_BATCH_SIZE = 100
-MAX_EMPTY_BATCHES = 15
+MAX_EMPTY_BATCHES = 40
+
+_channel_cache: Dict[str, Any] = {"timestamp": 0.0, "channel_ids": set()}
 
 
-async def process_audio_message(message: Message) -> bool:
+async def get_active_channel_ids() -> Set[int]:
+    """Cache active channel IDs with 60-second TTL to avoid hitting MongoDB on every message."""
+    now = time.time()
+    if now - _channel_cache["timestamp"] < 60.0 and _channel_cache["channel_ids"]:
+        return _channel_cache["channel_ids"]
+
     try:
-        data = extract_metadata_from_message(message)
+        channels = await MusicDB.get_channels()
+        cids = {ch["channel_id"] for ch in channels if ch.get("is_active", True)}
+        cids.update(Config.MUSIC_CHANNELS)
+        _channel_cache["channel_ids"] = cids
+        _channel_cache["timestamp"] = now
+        return cids
+    except Exception as e:
+        LOGGER.warning(f"Error fetching active channels from DB: {e}")
+        return _channel_cache["channel_ids"]
+
+
+async def process_audio_message(message: Message, fetch_chunk: bool = False) -> Optional[str]:
+    try:
+        raw_chunk: Optional[bytes] = None
+        # Only fetch raw chunk if explicitly asked (e.g. for non-audio document files without extension)
+        if fetch_chunk and hasattr(StreamBot, "streamer") and StreamBot.streamer:
+            try:
+                raw_chunk = await StreamBot.streamer.get_initial_chunk(
+                    message.chat.id, message.id, size=65536
+                )
+            except Exception as e:
+                LOGGER.debug(f"Could not fetch initial chunk for {message.chat.id}/{message.id}: {e}")
+
+        # Extract native Telegram audio metadata (fast, zero network overhead)
+        data = extract_metadata_from_message(message, raw_chunk=raw_chunk)
         if not data:
-            return False
+            return None
         track_id = await MusicDB.upsert_track(data)
-        LOGGER.info(f"Indexed track: '{data['title']}' by '{data['artist_name']}' [ID: {track_id}]")
-        return True
+        return track_id
     except Exception as e:
         LOGGER.error(f"Error processing message {message.id} in chat {message.chat.id}: {e}")
-        return False
+        return None
 
 
 async def probe_last_message_id(client: Client, chat_id: int) -> Optional[int]:
+    """Determine highest message ID in channel without requiring write permissions."""
+    try:
+        async for msg in client.get_chat_history(chat_id, limit=1):
+            if msg and msg.id:
+                return msg.id
+    except Exception as e:
+        LOGGER.debug(f"get_chat_history probe failed for {chat_id}: {e}")
+
+    # Fallback to probe message send & delete if permissions allow
     try:
         msg = await client.send_message(chat_id, "🔍 Indexing library...")
         last_id = msg.id
@@ -120,39 +159,85 @@ class ChannelScanManager:
 
         channel_doc = await MusicDB.get_channel(cid)
         last_scanned_id = (channel_doc or {}).get("last_scanned_id", 0) if resume else 0
+        prev_latest_id = (channel_doc or {}).get("latest_msg_id", 0)
 
         # Determine upper message bound
         latest_id = await probe_last_message_id(StreamBot, cid)
         if not latest_id:
-            latest_id = (channel_doc or {}).get("latest_msg_id", 5000)
+            latest_id = prev_latest_id or 5000
 
         await MusicDB.update_channel(cid, {"latest_msg_id": latest_id})
 
-        # If resuming and last_scanned_id is valid, start from last_scanned_id
-        start_id = last_scanned_id if (last_scanned_id and last_scanned_id > 0) else latest_id
-        current = start_id
-        empty_streak = 0
         total_indexed = 0
         total_scanned = 0
 
+        # 1. Upward catch-up pass: if new messages arrived since previous latest_msg_id
+        if resume and prev_latest_id > 0 and latest_id > prev_latest_id:
+            LOGGER.info(f"Catch-up scan for channel {cid}: scanning new messages {prev_latest_id + 1} to {latest_id}")
+            up_current = prev_latest_id + 1
+            while up_current <= latest_id and not self._stop_flags.get(cid, False):
+                if cid in self._pause_flags:
+                    await self._pause_flags[cid].wait()
+
+                up_end = min(latest_id, up_current + SCAN_BATCH_SIZE - 1)
+                batch_ids = list(range(up_current, up_end + 1))
+                try:
+                    msgs = await StreamBot.get_messages(cid, batch_ids)
+                except FloodWait as e:
+                    LOGGER.info(f"FloodWait during catch-up scan on {cid}: sleeping {e.value}s")
+                    await asyncio.sleep(e.value)
+                    try:
+                        msgs = await StreamBot.get_messages(cid, batch_ids)
+                    except Exception as ex:
+                        LOGGER.error(f"Catch-up retry failed for {up_current}-{up_end} on {cid}: {ex}")
+                        msgs = []
+                except Exception as e:
+                    LOGGER.error(f"Catch-up batch failed for {up_current}-{up_end} on {cid}: {e}")
+                    msgs = []
+
+                if not isinstance(msgs, list):
+                    msgs = [msgs]
+                audio_msgs = [
+                    m for m in msgs
+                    if m and not m.empty and (getattr(m, "audio", None) or getattr(m, "document", None))
+                ]
+                if audio_msgs:
+                    sem = asyncio.Semaphore(8)
+                    async def _proc(m):
+                        async with sem:
+                            return await process_audio_message(m)
+                    results = await asyncio.gather(*[_proc(m) for m in audio_msgs], return_exceptions=True)
+                    for r in results:
+                        if isinstance(r, str):
+                            total_indexed += 1
+
+                total_scanned += len(batch_ids)
+                up_current = up_end + 1
+                await asyncio.sleep(0.02)
+
+        # 2. Downward main scan pass
+        start_id = last_scanned_id if (last_scanned_id and last_scanned_id > 0) else latest_id
+        current = start_id
+        empty_streak = 0
+
+        init_pct = round(((latest_id - current) / max(1, latest_id)) * 100, 1)
         self._progress[cid] = {
             "channel_id": cid,
             "status": "scanning",
             "current_id": current,
             "latest_id": latest_id,
-            "percent": round(((latest_id - current) / max(1, latest_id)) * 100, 1),
+            "percent": min(100.0, max(0.0, init_pct)),
             "tracks_indexed": total_indexed,
             "scanned_count": total_scanned,
         }
 
         try:
             while current > 0 and not self._stop_flags.get(cid, False):
-                # Check pause state
                 if cid in self._pause_flags:
                     await self._pause_flags[cid].wait()
 
-                if empty_streak >= MAX_EMPTY_BATCHES:
-                    LOGGER.info(f"Channel {cid} scan stopping: reached {MAX_EMPTY_BATCHES} consecutive empty batches.")
+                if empty_streak >= MAX_EMPTY_BATCHES or (current <= 100 and empty_streak >= 5):
+                    LOGGER.info(f"Channel {cid} scan stopping: reached empty batch limit at message {current}.")
                     break
 
                 lower = max(1, current - SCAN_BATCH_SIZE + 1)
@@ -188,18 +273,28 @@ class ChannelScanManager:
                     empty_streak += 1
                 else:
                     empty_streak = 0
-                    for msg in valid_messages:
-                        if getattr(msg, "audio", None) or getattr(msg, "document", None):
-                            if await process_audio_message(msg):
+                    audio_msgs = [
+                        m for m in valid_messages
+                        if getattr(m, "audio", None) or getattr(m, "document", None)
+                    ]
+                    if audio_msgs:
+                        sem = asyncio.Semaphore(8)
+                        async def _proc_down(m):
+                            async with sem:
+                                return await process_audio_message(m)
+                        results = await asyncio.gather(*[_proc_down(m) for m in audio_msgs], return_exceptions=True)
+                        for r in results:
+                            if isinstance(r, str):
                                 total_indexed += 1
 
                 current = lower - 1
 
                 # Update memory progress
                 pct = round(((latest_id - current) / max(1, latest_id)) * 100, 1)
+                clamped_pct = min(100.0, max(0.0, pct))
                 self._progress[cid].update({
                     "current_id": current,
-                    "percent": min(100.0, pct),
+                    "percent": clamped_pct,
                     "tracks_indexed": total_indexed,
                     "scanned_count": total_scanned,
                 })
@@ -208,7 +303,7 @@ class ChannelScanManager:
                 if total_scanned % 500 == 0 or current <= 0:
                     await MusicDB.update_channel(cid, {
                         "last_scanned_id": current,
-                        "scan_percent": pct,
+                        "scan_percent": clamped_pct,
                     })
 
                 # Cooperative pause so audio streaming and bot queries remain instant
@@ -217,10 +312,11 @@ class ChannelScanManager:
             # Finished
             status = "completed" if current <= 0 else "stopped"
             self._progress[cid]["status"] = status
+            final_pct = 100.0 if current <= 0 else self._progress[cid]["percent"]
             await MusicDB.update_channel(cid, {
                 "scan_status": status,
                 "last_scanned_id": current,
-                "scan_percent": 100.0 if current <= 0 else self._progress[cid]["percent"],
+                "scan_percent": final_pct,
             })
             LOGGER.info(f"Scan finished for channel {cid}! Status: {status}. Total newly indexed: {total_indexed}")
 
@@ -251,11 +347,7 @@ def register_channel_listeners():
     @StreamBot.on_message((filters.channel | filters.group | filters.private) & (filters.audio | filters.document), group=-1)
     async def _on_new_track(_, message: Message):
         chat_id = message.chat.id
-        # Check against monitored channels in DB or config
-        channels = await MusicDB.get_channels()
-        active_ids = {ch["channel_id"] for ch in channels if ch.get("is_active", True)}
-        active_ids.update(Config.MUSIC_CHANNELS)
-
+        active_ids = await get_active_channel_ids()
         if chat_id in active_ids:
             await process_audio_message(message)
 

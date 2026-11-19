@@ -185,8 +185,8 @@
       <div class="bg-zinc-950/80 p-3 rounded-xl border border-zinc-800">
         <span class="label-caps block mb-1">Server URL</span>
         <div class="flex items-center justify-between">
-          <code class="text-xs font-mono text-purple-300 truncate" id="subsonic-url-display">https://music.example.com</code>
-          <button onclick="copyToClipboard('https://music.example.com')" class="text-zinc-400 hover:text-white p-1" title="Copy">
+          <code class="text-xs font-mono text-purple-300 truncate" id="subsonic-url-display"></code>
+          <button onclick="copyToClipboard(document.getElementById('subsonic-url-display').textContent)" class="text-zinc-400 hover:text-white p-1" title="Copy">
             <i class="fa-solid fa-copy text-xs"></i>
           </button>
         </div>
@@ -283,6 +283,16 @@
 <audio id="global-audio" preload="auto"></audio>
 
 <script>
+function escapeHtml(str) {
+  if (str === null || str === undefined) return "";
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#039;");
+}
+
 function copyToClipboard(text) {
   navigator.clipboard.writeText(text);
   alert("Copied to clipboard: " + text);
@@ -379,7 +389,7 @@ function updateActiveStreamsUI(streams) {
           <!-- Track Info & Artwork -->
           <div class="flex items-center space-x-4 min-w-0">
             <div class="relative shrink-0">
-              <img src="/rest/getCoverArt?id=${s.track_id}" class="w-16 h-16 rounded-xl bg-zinc-800 object-cover shadow-lg border border-purple-500/20" onerror="this.src='/rest/getCoverArt?id=default'">
+              <img src="/rest/getCoverArt?id=${encodeURIComponent(s.track_id)}" class="w-16 h-16 rounded-xl bg-zinc-800 object-cover shadow-lg border border-purple-500/20" onerror="this.src='/rest/getCoverArt?id=default'">
               <span class="absolute -bottom-1 -right-1 w-5 h-5 rounded-full bg-purple-600 text-white text-[10px] flex items-center justify-center shadow">
                 <i class="fa-solid fa-play ml-0.5"></i>
               </span>
@@ -387,23 +397,23 @@ function updateActiveStreamsUI(streams) {
 
             <div class="truncate">
               <div class="flex items-center space-x-2">
-                <h4 class="text-sm font-bold text-white truncate">${s.title}</h4>
+                <h4 class="text-sm font-bold text-white truncate">${escapeHtml(s.title)}</h4>
                 <span class="px-2 py-0.5 rounded text-[10px] font-mono uppercase font-bold tracking-wider ${isFlac ? 'bg-purple-500/20 text-purple-300 border border-purple-500/30' : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'}">
-                  ${s.suffix}
+                  ${escapeHtml(s.suffix)}
                 </span>
               </div>
-              <div class="text-xs text-zinc-300 truncate mt-0.5">${s.artist_name} • <span class="text-zinc-500">${s.album_name}</span></div>
+              <div class="text-xs text-zinc-300 truncate mt-0.5">${escapeHtml(s.artist_name)} • <span class="text-zinc-500">${escapeHtml(s.album_name)}</span></div>
 
               <!-- Metadata Chips -->
               <div class="flex flex-wrap items-center gap-1.5 mt-2 text-[10px] font-mono">
                 <span class="px-2 py-0.5 rounded bg-zinc-800/90 text-zinc-300 border border-zinc-700/60 flex items-center">
-                  <i class="fa-solid fa-mobile-screen mr-1 text-purple-400"></i> ${s.client_name}
+                  <i class="fa-solid fa-mobile-screen mr-1 text-purple-400"></i> ${escapeHtml(s.client_name)}
                 </span>
                 <span class="px-2 py-0.5 rounded bg-zinc-800/90 text-zinc-400 border border-zinc-700/60 flex items-center">
-                  <i class="fa-solid fa-robot mr-1 text-blue-400"></i> Bot #${s.bot_index} (DC ${s.dc_id})
+                  <i class="fa-solid fa-robot mr-1 text-blue-400"></i> Bot #${Number(s.bot_index) || 0} (DC ${Number(s.dc_id) || 1})
                 </span>
                 <span class="px-2 py-0.5 rounded bg-zinc-800/90 text-zinc-400 border border-zinc-700/60 flex items-center">
-                  <i class="fa-solid fa-location-dot mr-1 text-pink-400"></i> ${s.client_ip}
+                  <i class="fa-solid fa-location-dot mr-1 text-pink-400"></i> ${escapeHtml(s.client_ip)}
                 </span>
               </div>
             </div>
@@ -465,14 +475,14 @@ function updateAnalyticsUI(analytics) {
         <div class="flex items-center justify-between p-2 rounded-lg hover:bg-zinc-800/40 transition">
           <div class="flex items-center space-x-2.5 truncate">
             <span class="font-mono text-zinc-500 w-4 text-center">${i + 1}</span>
-            <img src="/rest/getCoverArt?id=${t.id}" class="w-7 h-7 rounded bg-zinc-800 object-cover shrink-0" onerror="this.src='/rest/getCoverArt?id=default'">
+            <img src="/rest/getCoverArt?id=${encodeURIComponent(t.id)}" class="w-7 h-7 rounded bg-zinc-800 object-cover shrink-0" onerror="this.src='/rest/getCoverArt?id=default'">
             <div class="truncate">
-              <div class="text-zinc-200 font-medium truncate">${t.title}</div>
-              <div class="text-[10px] text-zinc-500 truncate">${t.artist_name}</div>
+              <div class="text-zinc-200 font-medium truncate">${escapeHtml(t.title)}</div>
+              <div class="text-[10px] text-zinc-500 truncate">${escapeHtml(t.artist_name)}</div>
             </div>
           </div>
           <span class="font-mono text-[11px] text-purple-400 px-2 py-0.5 rounded bg-purple-500/10 shrink-0">
-            ${t.play_count} plays
+            ${Number(t.play_count) || 0} plays
           </span>
         </div>
       `;
@@ -491,9 +501,9 @@ function updateAnalyticsUI(analytics) {
         <div class="flex items-center justify-between p-2 rounded-lg bg-zinc-950/40 border border-zinc-800/50">
           <div class="flex items-center space-x-2">
             <i class="fa-solid fa-compact-disc text-purple-400 text-xs"></i>
-            <span class="font-medium text-zinc-200">${c.client}</span>
+            <span class="font-medium text-zinc-200">${escapeHtml(c.client)}</span>
           </div>
-          <span class="font-mono text-[11px] text-zinc-400">${c.count} sessions</span>
+          <span class="font-mono text-[11px] text-zinc-400">${Number(c.count) || 0} sessions</span>
         </div>
       `;
     });
@@ -519,11 +529,11 @@ function updateRecentStreamsUI(recentStreams) {
     html += `
       <div class="p-2 rounded-lg bg-zinc-950/40 border border-zinc-800/40 space-y-1">
         <div class="flex items-center justify-between">
-          <span class="font-medium text-zinc-200 truncate pr-2">${s.title}</span>
-          <span class="text-[10px] font-mono ${statusColor}">${s.status}</span>
+          <span class="font-medium text-zinc-200 truncate pr-2">${escapeHtml(s.title)}</span>
+          <span class="text-[10px] font-mono ${statusColor}">${escapeHtml(s.status)}</span>
         </div>
         <div class="flex items-center justify-between text-[10px] text-zinc-500 font-mono">
-          <span>${s.client_name}</span>
+          <span>${escapeHtml(s.client_name)}</span>
           <span>${mb} MB @ ${speed}</span>
         </div>
       </div>
@@ -550,20 +560,24 @@ async function loadRecent() {
     tr.innerHTML = `
       <td class="py-3 px-4 text-center font-mono text-zinc-500">${i + 1}</td>
       <td class="py-3 px-4 font-medium text-white flex items-center space-x-2.5">
-        <img src="/rest/getCoverArt?id=${t.id}" class="w-7 h-7 rounded bg-zinc-800 object-cover" onerror="this.src='/rest/getCoverArt?id=default'">
-        <span class="truncate">${t.title}</span>
+        <img src="/rest/getCoverArt?id=${encodeURIComponent(t.id)}" class="w-7 h-7 rounded bg-zinc-800 object-cover" onerror="this.src='/rest/getCoverArt?id=default'">
+        <span class="truncate">${escapeHtml(t.title)}</span>
       </td>
-      <td class="py-3 px-4 text-zinc-300 truncate">${t.artist_name || 'Unknown'}</td>
+      <td class="py-3 px-4 text-zinc-300 truncate">${escapeHtml(t.artist_name || 'Unknown')}</td>
       <td class="py-3 px-4">
-        <span class="px-2 py-0.5 rounded text-[10px] font-mono ${isFlac ? 'bg-purple-500/20 text-purple-300 border border-purple-500/30' : 'bg-zinc-800 text-zinc-400'}">${fmt}</span>
+        <span class="px-2 py-0.5 rounded text-[10px] font-mono ${isFlac ? 'bg-purple-500/20 text-purple-300 border border-purple-500/30' : 'bg-zinc-800 text-zinc-400'}">${escapeHtml(fmt)}</span>
       </td>
       <td class="py-3 px-4 text-right font-mono text-zinc-400">${sizeMb} MB</td>
       <td class="py-3 px-4 text-center">
-        <button onclick="playMini('${t.id}', '${t.title.replace(/'/g, "\\'")}', '${(t.artist_name || '').replace(/'/g, "\\'")}')" class="w-7 h-7 rounded-full bg-purple-600 hover:bg-purple-500 text-white flex items-center justify-center transition">
+        <button class="btn-play-recent w-7 h-7 rounded-full bg-purple-600 hover:bg-purple-500 text-white flex items-center justify-center transition">
           <i class="fa-solid fa-play text-[10px] ml-0.5"></i>
         </button>
       </td>
     `;
+    const btn = tr.querySelector(".btn-play-recent");
+    if (btn) {
+      btn.addEventListener("click", () => playMini(t.id, t.title, t.artist_name || ""));
+    }
     tbody.appendChild(tr);
   });
 }
@@ -622,6 +636,8 @@ pBarBg.addEventListener("click", (e) => {
 });
 
 // Initial boot
+const urlDisplay = document.getElementById("subsonic-url-display");
+if (urlDisplay) urlDisplay.textContent = window.location.origin;
 loadRecent();
 pollStreamMonitor();
 setInterval(pollStreamMonitor, 2500);

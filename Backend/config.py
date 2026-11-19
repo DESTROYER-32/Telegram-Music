@@ -1,4 +1,5 @@
 import os
+import secrets
 from dotenv import load_dotenv
 
 # Load from config.env in root directory
@@ -37,4 +38,5 @@ class Config:
 
     SUBSONIC_USER = os.getenv("SUBSONIC_USER", "admin").strip()
     SUBSONIC_PASS = os.getenv("SUBSONIC_PASS", "admin").strip()
+    SESSION_SECRET = os.getenv("SESSION_SECRET", "").strip() or secrets.token_hex(32)
     SERVER_NAME = "Telegram-Music"

@@ -1,0 +1,14 @@
+config.env
+.git
+.gitignore
+__pycache__
+*/__pycache__
+*/*/__pycache__
+*.pyc
+*.pyo
+.venv
+venv
+plan.md
+.qwen
+tests
+.pytest_cache

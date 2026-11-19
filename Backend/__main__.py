@@ -3,6 +3,7 @@ import os
 import uvicorn
 from pyrogram import idle
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.sessions import SessionMiddleware
 
@@ -15,18 +16,26 @@ from Backend.telegram.scanner import register_channel_listeners
 from Backend.subsonic.router import router as subsonic_router
 from Backend.web.router import web_router
 
-loop = asyncio.get_event_loop()
-
 app = FastAPI(
     title="Telegram Music Server",
     description="High-Res FLAC & MP3 streaming server powered by Telegram & OpenSubsonic",
     version="1.0.0",
 )
 
+# CORS middleware for Web Player & external clients
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+    expose_headers=["Content-Length", "Content-Range", "Accept-Ranges"],
+)
+
 # Session middleware for Admin Console authentication
 app.add_middleware(
     SessionMiddleware,
-    secret_key="telegram_music_secret_session_key_random_seed",
+    secret_key=Config.SESSION_SECRET,
     max_age=86400 * 30,  # 30 days
 )
 
@@ -62,9 +71,16 @@ async def start_services():
         timeout_keep_alive=60,
     )
     server = uvicorn.Server(config)
-    loop.create_task(server.serve())
+    server_task = asyncio.create_task(server.serve())
+    idle_task = asyncio.create_task(idle())
     LOGGER.info(f"Telegram Music Server running on http://{Config.HOST}:{Config.PORT}")
-    await idle()
+
+    done, pending = await asyncio.wait(
+        [server_task, idle_task],
+        return_when=asyncio.FIRST_COMPLETED,
+    )
+    for task in pending:
+        task.cancel()
 
 
 async def stop_services():
@@ -75,14 +91,30 @@ async def stop_services():
         if getattr(client, "is_connected", False):
             try:
                 await client.stop()
-            except Exception:
-                pass
+            except Exception as e:
+                LOGGER.debug("Error stopping auxiliary client #%s: %s", cid, e)
+    if getattr(StreamBot, "is_connected", False):
+        try:
+            await StreamBot.stop()
+        except Exception as e:
+            LOGGER.debug("Error stopping primary bot: %s", e)
+    from Backend.database import db
+    if db._client:
+        try:
+            db._client.close()
+        except Exception:
+            pass
+
+
+async def main():
+    try:
+        await start_services()
+    finally:
+        await stop_services()
 
 
 if __name__ == "__main__":
     try:
-        loop.run_until_complete(start_services())
+        asyncio.run(main())
     except KeyboardInterrupt:
         LOGGER.info("Service stopping...")
-    finally:
-        loop.run_until_complete(stop_services())

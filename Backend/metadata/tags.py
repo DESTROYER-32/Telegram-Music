@@ -1,14 +1,24 @@
+import io
+import logging
 import os
 import re
 from typing import Any, Dict, Optional
+import mutagen
+from mutagen.flac import FLAC
+from mutagen.id3 import ID3
+from mutagen.mp4 import MP4
+from mutagen.oggopus import OggOpus
+from mutagen.oggvorbis import OggVorbis
 from pyrogram.types import Message
+
+LOGGER = logging.getLogger("Telegram-Music.Tags")
 
 
 def clean_str(s: Optional[str]) -> str:
     if not s:
         return ""
     # Strip typical promo tags, channel usernames (@channel), brackets
-    s = re.sub(r"@[a-zA-Z0-9_]+", "", s)
+    s = re.sub(r"@[a-zA-Z0-9_]+", "", str(s))
     s = re.sub(r"\[(?:FLAC|MP3|320kbps|24bit|Hi-Res|Lossless)\]", "", s, flags=re.I)
     s = re.sub(r"\s+", " ", s).strip()
     return s
@@ -45,7 +55,238 @@ def parse_filename_fallback(filename: str) -> Dict[str, Any]:
     }
 
 
-def extract_metadata_from_message(message: Message) -> Optional[Dict[str, Any]]:
+def parse_gain_db(val: Any) -> Optional[float]:
+    if not val:
+        return None
+    s = str(val[0] if isinstance(val, (list, tuple)) else val).strip()
+    m = re.search(r"([+-]?\d+(?:\.\d+)?)", s)
+    if m:
+        try:
+            return float(m.group(1))
+        except ValueError:
+            pass
+    return None
+
+
+def parse_peak(val: Any) -> Optional[float]:
+    if not val:
+        return None
+    s = str(val[0] if isinstance(val, (list, tuple)) else val).strip()
+    try:
+        return float(s)
+    except ValueError:
+        pass
+    return None
+
+
+def parse_tags_from_buffer(data: bytes, filename: str = "") -> Dict[str, Any]:
+    """
+    Parse audio metadata (ID3, Vorbis, FLAC, MP4) from an initial raw byte chunk.
+    """
+    if not data or len(data) < 32:
+        return {}
+
+    bio = io.BytesIO(data)
+    audio = None
+
+    try:
+        if data.startswith(b"ID3"):
+            try:
+                audio = ID3(bio)
+            except Exception:
+                pass
+        elif data.startswith(b"fLaC"):
+            try:
+                audio = FLAC(bio)
+            except Exception:
+                pass
+        elif data.startswith(b"OggS"):
+            for cls in (OggVorbis, OggOpus):
+                try:
+                    bio.seek(0)
+                    audio = cls(bio)
+                    if audio:
+                        break
+                except Exception:
+                    pass
+        elif b"ftyp" in data[:32] or filename.lower().endswith((".m4a", ".mp4", ".alac")):
+            try:
+                audio = MP4(bio)
+            except Exception:
+                pass
+
+        if audio is None:
+            try:
+                bio.seek(0)
+                audio = mutagen.File(bio, filename=filename)
+            except Exception:
+                pass
+    except Exception as e:
+        LOGGER.debug(f"Mutagen failed to parse buffer for {filename}: {e}")
+        return {}
+
+    if audio is None:
+        return {}
+
+    title = None
+    artist = None
+    album = None
+    year = None
+    genre = None
+    track_number = None
+    disc_number = None
+    rg_gain = None
+    rg_peak = None
+
+    try:
+        # 1. ID3 Tags
+        if isinstance(audio, ID3) or (hasattr(audio, "tags") and isinstance(audio.tags, ID3)):
+            id3 = audio if isinstance(audio, ID3) else audio.tags
+            if "TIT2" in id3:
+                title = str(id3["TIT2"])
+            if "TPE1" in id3:
+                artist = str(id3["TPE1"])
+            elif "TPE2" in id3:
+                artist = str(id3["TPE2"])
+            if "TALB" in id3:
+                album = str(id3["TALB"])
+            for ykey in ("TDRC", "TYER", "TDRL", "TDAT"):
+                if ykey in id3:
+                    m = re.search(r"\b(19\d{2}|20\d{2})\b", str(id3[ykey]))
+                    if m:
+                        year = int(m.group(1))
+                        break
+            if "TCON" in id3:
+                genre = str(id3["TCON"])
+            if "TRCK" in id3:
+                m_t = re.match(r"^(\d+)(?:/\d+)?$", str(id3["TRCK"]))
+                if m_t:
+                    try:
+                        track_number = int(m_t.group(1))
+                    except ValueError:
+                        pass
+            if "TPOS" in id3:
+                m_d = re.match(r"^(\d+)(?:/\d+)?$", str(id3["TPOS"]))
+                if m_d:
+                    try:
+                        disc_number = int(m_d.group(1))
+                    except ValueError:
+                        pass
+            txxx_gain = id3.get("TXXX:replaygain_track_gain") or id3.get("TXXX:REPLAYGAIN_TRACK_GAIN")
+            if txxx_gain:
+                rg_gain = parse_gain_db(txxx_gain)
+            txxx_peak = id3.get("TXXX:replaygain_track_peak") or id3.get("TXXX:REPLAYGAIN_TRACK_PEAK")
+            if txxx_peak:
+                rg_peak = parse_peak(txxx_peak)
+
+        # 2. MP4 Tags
+        elif isinstance(audio, MP4) or (hasattr(audio, "tags") and isinstance(audio.tags, MP4)):
+            tags = audio.tags or audio
+            if "\xa9nam" in tags:
+                v = tags["\xa9nam"]
+                title = v[0] if isinstance(v, list) and v else str(v)
+            if "\xa9ART" in tags:
+                v = tags["\xa9ART"]
+                artist = v[0] if isinstance(v, list) and v else str(v)
+            elif "aART" in tags:
+                v = tags["aART"]
+                artist = v[0] if isinstance(v, list) and v else str(v)
+            if "\xa9alb" in tags:
+                v = tags["\xa9alb"]
+                album = v[0] if isinstance(v, list) and v else str(v)
+            if "\xa9day" in tags:
+                v = tags["\xa9day"]
+                m = re.search(r"\b(19\d{2}|20\d{2})\b", str(v[0] if isinstance(v, list) and v else v))
+                if m:
+                    year = int(m.group(1))
+            if "\xa9gen" in tags:
+                v = tags["\xa9gen"]
+                genre = v[0] if isinstance(v, list) and v else str(v)
+            if "trkn" in tags:
+                trkn = tags["trkn"]
+                if isinstance(trkn, list) and trkn and isinstance(trkn[0], tuple):
+                    track_number = trkn[0][0]
+            if "disk" in tags:
+                disk = tags["disk"]
+                if isinstance(disk, list) and disk and isinstance(disk[0], tuple):
+                    disc_number = disk[0][0]
+            mp4_gain = tags.get("----:com.apple.iTunes:replaygain_track_gain")
+            if mp4_gain:
+                rg_gain = parse_gain_db(mp4_gain)
+            mp4_peak = tags.get("----:com.apple.iTunes:replaygain_track_peak")
+            if mp4_peak:
+                rg_peak = parse_peak(mp4_peak)
+
+        # 3. Vorbis / FLAC / generic mapping
+        else:
+            tags = getattr(audio, "tags", audio)
+            if hasattr(tags, "get"):
+                def _first(key: str) -> Optional[str]:
+                    val = tags.get(key)
+                    if val:
+                        return str(val[0] if isinstance(val, (list, tuple)) else val)
+                    return None
+
+                title = _first("title")
+                artist = _first("artist") or _first("albumartist") or _first("performer")
+                album = _first("album")
+                date_str = _first("date") or _first("year")
+                if date_str:
+                    m = re.search(r"\b(19\d{2}|20\d{2})\b", date_str)
+                    if m:
+                        year = int(m.group(1))
+                genre = _first("genre")
+                trck_str = _first("tracknumber")
+                if trck_str:
+                    m_t = re.match(r"^(\d+)(?:/\d+)?$", trck_str)
+                    if m_t:
+                        try:
+                            track_number = int(m_t.group(1))
+                        except ValueError:
+                            pass
+                disc_str = _first("discnumber")
+                if disc_str:
+                    m_d = re.match(r"^(\d+)(?:/\d+)?$", disc_str)
+                    if m_d:
+                        try:
+                            disc_number = int(m_d.group(1))
+                        except ValueError:
+                            pass
+                vorbis_gain = _first("replaygain_track_gain") or _first("REPLAYGAIN_TRACK_GAIN")
+                if vorbis_gain:
+                    rg_gain = parse_gain_db(vorbis_gain)
+                vorbis_peak = _first("replaygain_track_peak") or _first("REPLAYGAIN_TRACK_PEAK")
+                if vorbis_peak:
+                    rg_peak = parse_peak(vorbis_peak)
+    except Exception as e:
+        LOGGER.debug(f"Error parsing mutagen tags: {e}")
+
+    out: Dict[str, Any] = {}
+    if title:
+        out["title"] = clean_str(str(title))
+    if artist:
+        out["artist_name"] = clean_str(str(artist))
+    if album:
+        out["album_name"] = clean_str(str(album))
+    if year:
+        out["year"] = int(year)
+    if genre:
+        out["genre"] = clean_str(str(genre))
+    if track_number is not None:
+        out["track_number"] = int(track_number)
+    if disc_number is not None:
+        out["disc_number"] = int(disc_number)
+    if rg_gain is not None:
+        out["replaygain_track_gain"] = rg_gain
+    if rg_peak is not None:
+        out["replaygain_track_peak"] = rg_peak
+    return out
+
+
+def extract_metadata_from_message(
+    message: Message,
+    raw_chunk: Optional[bytes] = None,
+) -> Optional[Dict[str, Any]]:
     media = getattr(message, "audio", None) or getattr(message, "document", None)
     if not media:
         return None
@@ -61,18 +302,46 @@ def extract_metadata_from_message(message: Message) -> Optional[Dict[str, Any]]:
     file_size = getattr(media, "file_size", 0)
     duration = getattr(media, "duration", 0)
 
-    # Check for audio attributes
+    # Base attributes from Telegram message
     title = clean_str(getattr(media, "title", None))
     performer = clean_str(getattr(media, "performer", None))
     album_name = "Singles"
+    track_number = 1
+    disc_number = 1
+    year = 0
+    genre = ""
+    rg_gain = None
+    rg_peak = None
 
+    # Parse raw bytes via Mutagen if initial chunk provided
+    if raw_chunk:
+        tag_data = parse_tags_from_buffer(raw_chunk, filename=filename)
+        if tag_data.get("title"):
+            title = tag_data["title"]
+        if tag_data.get("artist_name"):
+            performer = tag_data["artist_name"]
+        if tag_data.get("album_name"):
+            album_name = tag_data["album_name"]
+        if tag_data.get("year"):
+            year = tag_data["year"]
+        if tag_data.get("genre"):
+            genre = tag_data["genre"]
+        if tag_data.get("track_number"):
+            track_number = tag_data["track_number"]
+        if tag_data.get("disc_number"):
+            disc_number = tag_data["disc_number"]
+        if "replaygain_track_gain" in tag_data:
+            rg_gain = tag_data["replaygain_track_gain"]
+        if "replaygain_track_peak" in tag_data:
+            rg_peak = tag_data["replaygain_track_peak"]
+
+    # Fallback to filename parser if still missing title or performer
     if not title or not performer:
         inferred = parse_filename_fallback(filename)
         title = title or inferred["title"]
         performer = performer or inferred["artist_name"]
-        track_number = inferred["track_number"]
-    else:
-        track_number = 1
+        if track_number == 1 and inferred.get("track_number"):
+            track_number = inferred["track_number"]
 
     # Thumbnail file id if present
     thumb_id = None
@@ -80,14 +349,16 @@ def extract_metadata_from_message(message: Message) -> Optional[Dict[str, Any]]:
     if thumbs and len(thumbs) > 0:
         thumb_id = thumbs[0].file_id
 
-    return {
+    out_meta = {
         "channel_id": message.chat.id,
         "message_id": message.id,
         "title": title,
         "artist_name": performer,
         "album_name": album_name,
+        "year": year,
+        "genre": genre,
         "track_number": track_number,
-        "disc_number": 1,
+        "disc_number": disc_number,
         "duration": duration,
         "size": file_size,
         "file_name": filename,
@@ -95,3 +366,8 @@ def extract_metadata_from_message(message: Message) -> Optional[Dict[str, Any]]:
         "mime_type": getattr(media, "mime_type", f"audio/{ext}"),
         "cover_file_id": thumb_id,
     }
+    if rg_gain is not None:
+        out_meta["replaygain_track_gain"] = rg_gain
+    if rg_peak is not None:
+        out_meta["replaygain_track_peak"] = rg_peak
+    return out_meta

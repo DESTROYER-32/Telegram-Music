@@ -69,8 +69,6 @@ async def stop_client(client_id: int) -> None:
 
 async def initialize_clients(extra_tokens: Optional[List[str]] = None) -> None:
     """Initialize primary StreamBot as client 0, then start any secondary bots."""
-    global multi_clients
-
     # Register primary bot as client 0
     multi_clients[0] = StreamBot
     work_loads[0] = 0
@@ -136,10 +134,16 @@ def select_best_client(target_dc: int = 0) -> Tuple[int, Client]:
     def _score(idx: int) -> int:
         return work_loads.get(idx, 0) + 3 * client_failures.get(idx, 0)
 
-    # 1. Matching DC
-    matching = [idx for idx, dc in client_dc_map.items() if dc == target_dc and idx in multi_clients]
+    # 1. Connected clients matching target DC
+    matching = [
+        idx for idx, dc in client_dc_map.items()
+        if dc == target_dc and idx in multi_clients and getattr(multi_clients[idx], "is_connected", False)
+    ]
     if not matching:
-        matching = list(multi_clients.keys())
+        matching = [
+            idx for idx, c in multi_clients.items()
+            if getattr(c, "is_connected", False)
+        ]
 
     if not matching:
         return 0, StreamBot

@@ -152,6 +152,16 @@
 </div>
 
 <script>
+function escapeHtml(str) {
+  if (str === null || str === undefined) return "";
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#039;");
+}
+
 let scanStatusTimer = null;
 
 async function loadChannels() {
@@ -184,8 +194,8 @@ async function loadChannels() {
                 <i class="fa-solid fa-bullhorn text-xs"></i>
               </span>
               <div class="truncate">
-                <div class="text-xs font-semibold text-white truncate">${ch.title || 'Channel ' + ch.channel_id}</div>
-                <div class="text-[10px] text-zinc-500 font-mono">${ch.channel_id} ${ch.username ? '(@' + ch.username + ')' : ''}</div>
+                <div class="text-xs font-semibold text-white truncate">${escapeHtml(ch.title || 'Channel ' + ch.channel_id)}</div>
+                <div class="text-[10px] text-zinc-500 font-mono">${ch.channel_id} ${ch.username ? '(@' + escapeHtml(ch.username) + ')' : ''}</div>
               </div>
             </div>
 
@@ -258,7 +268,7 @@ async function loadClients() {
             <span>${c.is_connected ? 'Online' : 'Offline'}</span>
           </span>
         </div>
-        <div class="text-xs font-semibold text-white truncate">${c.username}</div>
+        <div class="text-xs font-semibold text-white truncate">${escapeHtml(c.username)}</div>
         <div class="flex items-center justify-between text-[11px] text-zinc-400 font-mono">
           <span>DC: <b class="text-zinc-200">${c.dc_id || 'Unknown'}</b></span>
           <span>Load: <b class="text-purple-300">${c.workload} reqs</b></span>

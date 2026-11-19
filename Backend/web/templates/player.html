@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 
-{% block title %}Audiophile Player - Telegram Music Server{% endblock %}
+{% block title %}Telegram Music - Web Player{% endblock %}
 
 {% block content %}
 <style>
@@ -13,204 +13,418 @@
   }
   .playing .vinyl-disc {
     animation: spin-vinyl 16s linear infinite;
-    transform: translateX(45px);
+    transform: translateX(36px);
   }
   .paused .vinyl-disc {
     animation: spin-vinyl 16s linear infinite;
     animation-play-state: paused;
-    transform: translateX(20px);
+    transform: translateX(18px);
   }
   .stopped .vinyl-disc {
     transform: translateX(0);
     animation: none;
   }
-  .waveform-bar {
-    transition: height 0.15s ease, background-color 0.15s ease;
+  .glass-card {
+    background: rgba(24, 24, 27, 0.65);
+    backdrop-filter: blur(12px);
+    border: 1px solid rgba(39, 39, 42, 0.7);
+    transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  .glass-card:hover {
+    background: rgba(39, 39, 42, 0.85);
+    border-color: rgba(168, 85, 247, 0.4);
+    transform: translateY(-2px);
+  }
+  .play-overlay-btn {
+    opacity: 0;
+    transform: translateY(8px);
+    transition: all 0.25s ease;
+  }
+  .group:hover .play-overlay-btn {
+    opacity: 1;
+    transform: translateY(0);
   }
 </style>
 
-<div class="h-[calc(100vh-65px)] flex overflow-hidden select-none">
+<div class="h-[calc(100vh-65px)] flex overflow-hidden select-none bg-zinc-950 text-white">
 
-  <!-- Sidebar: Queue & Discography -->
-  <aside class="w-80 bg-zinc-950 border-r border-zinc-800/80 flex flex-col p-4 space-y-3 shrink-0">
-    <!-- Queue Header & Filter Tabs -->
-    <div class="flex items-center justify-between pb-2 border-b border-zinc-800">
-      <div class="flex items-center space-x-1 bg-zinc-900/90 p-1 rounded-lg border border-zinc-800 text-[11px]">
-        <button id="q-tab-all" class="px-2.5 py-1 rounded font-medium text-white bg-zinc-800">Queue</button>
-        <button id="q-tab-flac" class="px-2.5 py-1 rounded font-medium text-zinc-400 hover:text-white transition">FLAC Only</button>
+  <!-- 1. Left Sidebar Navigation -->
+  <aside class="w-64 bg-zinc-950 border-r border-zinc-800/80 flex flex-col p-4 space-y-6 shrink-0 hidden md:flex">
+    
+    <!-- Primary App Navigation -->
+    <nav class="space-y-1">
+      <button onclick="switchStageView('home')" id="nav-btn-home" class="w-full flex items-center space-x-3.5 px-3.5 py-2.5 rounded-xl text-xs font-semibold text-white bg-zinc-900 border border-zinc-800 transition">
+        <i class="fa-solid fa-house text-purple-400 w-4 text-center"></i>
+        <span>Home</span>
+      </button>
+      <button onclick="switchStageView('search')" id="nav-btn-search" class="w-full flex items-center space-x-3.5 px-3.5 py-2.5 rounded-xl text-xs font-semibold text-zinc-400 hover:text-white hover:bg-zinc-900/60 transition">
+        <i class="fa-solid fa-magnifying-glass text-zinc-400 w-4 text-center"></i>
+        <span>Search</span>
+      </button>
+      <button onclick="switchStageView('library')" id="nav-btn-library" class="w-full flex items-center space-x-3.5 px-3.5 py-2.5 rounded-xl text-xs font-semibold text-zinc-400 hover:text-white hover:bg-zinc-900/60 transition">
+        <i class="fa-solid fa-music text-zinc-400 w-4 text-center"></i>
+        <span>All Tracks</span>
+      </button>
+      <button onclick="switchStageView('albums')" id="nav-btn-albums" class="w-full flex items-center space-x-3.5 px-3.5 py-2.5 rounded-xl text-xs font-semibold text-zinc-400 hover:text-white hover:bg-zinc-900/60 transition">
+        <i class="fa-solid fa-record-vinyl text-zinc-400 w-4 text-center"></i>
+        <span>Albums</span>
+      </button>
+      <button onclick="switchStageView('artists')" id="nav-btn-artists" class="w-full flex items-center space-x-3.5 px-3.5 py-2.5 rounded-xl text-xs font-semibold text-zinc-400 hover:text-white hover:bg-zinc-900/60 transition">
+        <i class="fa-solid fa-user-group text-zinc-400 w-4 text-center"></i>
+        <span>Artists</span>
+      </button>
+    </nav>
+
+    <!-- Playlists Navigation Section -->
+    <div class="flex-1 flex flex-col space-y-3 min-h-0 border-t border-zinc-800/80 pt-4">
+      <div class="flex items-center justify-between px-2">
+        <span class="text-[11px] font-bold uppercase tracking-wider text-zinc-400">Playlists</span>
+        <button onclick="openNewPlaylistModal()" class="text-zinc-400 hover:text-purple-400 transition text-xs p-1" title="New Playlist">
+          <i class="fa-solid fa-plus"></i>
+        </button>
       </div>
-      <span id="queue-count" class="text-[11px] font-mono text-purple-400">0 tracks</span>
+
+      <!-- Playlists Scroll List -->
+      <div id="sidebar-playlists" class="flex-1 overflow-y-auto space-y-1 pr-1 text-xs">
+        <!-- Smart Playlists -->
+        <button onclick="loadSmartPlaylist('smart-top-played')" class="w-full flex items-center space-x-2.5 px-3 py-2 rounded-lg text-zinc-300 hover:text-white hover:bg-zinc-900 transition text-left">
+          <i class="fa-solid fa-fire text-amber-400 text-xs w-4 text-center"></i>
+          <span class="truncate">Top 50 Most Played</span>
+        </button>
+        <button onclick="loadSmartPlaylist('smart-recently-added')" class="w-full flex items-center space-x-2.5 px-3 py-2 rounded-lg text-zinc-300 hover:text-white hover:bg-zinc-900 transition text-left">
+          <i class="fa-solid fa-clock-rotate-left text-blue-400 text-xs w-4 text-center"></i>
+          <span class="truncate">Recently Added</span>
+        </button>
+        <button onclick="loadStarredPlaylist()" class="w-full flex items-center space-x-2.5 px-3 py-2 rounded-lg text-zinc-300 hover:text-white hover:bg-zinc-900 transition text-left">
+          <i class="fa-solid fa-heart text-pink-500 text-xs w-4 text-center"></i>
+          <span class="truncate">Liked Songs</span>
+        </button>
+        <div class="border-t border-zinc-800/60 my-2"></div>
+        <!-- User Playlists rendered dynamically -->
+        <div id="user-playlists-container" class="space-y-1">
+          <div class="px-3 py-2 text-[11px] text-zinc-500">Loading playlists...</div>
+        </div>
+      </div>
     </div>
 
-    <!-- Search / Filter Field -->
-    <div class="relative">
-      <i class="fa-solid fa-magnifying-glass absolute left-3 top-2.5 text-zinc-500 text-xs"></i>
-      <input id="search-input" type="text" placeholder="Search track or artist..."
-             class="field pl-8 pr-3 py-1.5 text-xs">
-    </div>
-
-    <!-- Queue Tracks Scroll List -->
-    <div id="queue-container" class="flex-1 overflow-y-auto space-y-1.5 pr-1">
-      <!-- Tracks rendered dynamically by app.js -->
-    </div>
   </aside>
 
-  <!-- Main Audiophile Stage -->
-  <div class="flex-1 flex flex-col bg-zinc-950 relative overflow-hidden">
-    
-    <!-- Ambient Reactive Background Aura -->
-    <div id="ambient-glow" class="absolute inset-0 pointer-events-none transition-all duration-1000 opacity-20 bg-gradient-to-tr from-purple-900 via-transparent to-pink-900 blur-3xl"></div>
+  <!-- 2. Main Center Stage -->
+  <main class="flex-1 flex flex-col bg-zinc-950 overflow-hidden relative">
 
-    <!-- Top View Switcher Toolbar -->
-    <div class="flex items-center justify-between px-8 pt-4 pb-2 z-10">
-      <div class="flex items-center space-x-2 bg-zinc-900/90 backdrop-blur-md p-1 rounded-xl border border-zinc-800">
-        <button id="tab-art-btn" class="px-3.5 py-1.5 rounded-lg text-xs font-medium text-white bg-zinc-800 shadow flex items-center space-x-1.5">
-          <i class="fa-solid fa-record-vinyl text-purple-400"></i>
-          <span>Hi-Fi Turntable</span>
+    <!-- Top Action Bar -->
+    <div class="h-14 border-b border-zinc-800/80 bg-zinc-950/80 backdrop-blur-md px-6 flex items-center justify-between shrink-0 z-10">
+      
+      <!-- Search Input on Center Stage -->
+      <div class="flex items-center space-x-3 w-80">
+        <div class="relative w-full">
+          <i class="fa-solid fa-magnifying-glass absolute left-3 top-2.5 text-zinc-500 text-xs"></i>
+          <input id="stage-search-input" type="text" placeholder="Search songs, albums, artists..."
+                 class="field pl-8 pr-3 py-1.5 text-xs bg-zinc-900/90 border-zinc-800">
+        </div>
+      </div>
+
+      <!-- Right Action Badges & Drawer Toggles -->
+      <div class="flex items-center space-x-3">
+        <button onclick="toggleQueueDrawer()" id="btn-toggle-queue" class="px-3 py-1.5 rounded-lg text-xs font-medium text-zinc-300 hover:text-white bg-zinc-900 border border-zinc-800 transition flex items-center space-x-1.5">
+          <i class="fa-solid fa-list-ul text-purple-400"></i>
+          <span id="queue-badge-count">Queue (0)</span>
         </button>
-        <button id="tab-lyrics-btn" class="px-3.5 py-1.5 rounded-lg text-xs font-medium text-zinc-400 hover:text-white transition flex items-center space-x-1.5">
+        <button onclick="toggleVisualizerDrawer()" id="btn-toggle-viz" class="px-3 py-1.5 rounded-lg text-xs font-medium text-zinc-300 hover:text-white bg-zinc-900 border border-zinc-800 transition flex items-center space-x-1.5">
           <i class="fa-solid fa-microphone-lines text-pink-400"></i>
-          <span>Synced Lyrics</span>
+          <span>Lyrics & Vinyl</span>
         </button>
       </div>
 
-      <div class="flex items-center space-x-2">
-        <div id="lyrics-badge" class="hidden items-center px-2.5 py-1 rounded-full text-[10px] font-mono bg-pink-500/10 text-pink-300 border border-pink-500/20">
-          <i class="fa-solid fa-bolt mr-1 text-pink-400"></i> Synced Karaoke
-        </div>
-        <div id="hi-res-badge" class="inline-flex items-center px-2.5 py-1 rounded-full text-[10px] font-mono bg-amber-500/10 text-amber-300 border border-amber-500/30">
-          <i class="fa-solid fa-award mr-1 text-amber-400"></i> Hi-Res Audio
-        </div>
-      </div>
     </div>
 
-    <!-- Center Stage Views -->
-    <div class="flex-1 relative overflow-hidden flex flex-col items-center justify-center p-6 z-10">
-      
-      <!-- 1. Vinyl Turntable & Artwork View -->
-      <div id="view-artwork" class="flex flex-col items-center justify-center space-y-7 w-full max-w-xl transition-all duration-300">
+    <!-- Scrollable Content Area -->
+    <div id="stage-content" class="flex-1 overflow-y-auto p-6 md:p-8 space-y-8 pb-36">
+
+      <!-- VIEW A: HOME FEED -->
+      <div id="view-home" class="space-y-8">
         
-        <!-- Vinyl Record + Album Sleeve Assembly -->
-        <div id="vinyl-assembly" class="relative stopped flex items-center justify-center">
+        <!-- Hero Greeting & Quick-Play 6 Tiles -->
+        <div class="space-y-4">
+          <h1 id="greeting-text" class="text-2xl md:text-3xl font-bold tracking-tight text-white">Good evening</h1>
           
-          <!-- Grooved Vinyl Disc (peeks out & spins during playback) -->
-          <div class="vinyl-disc w-56 h-56 sm:w-64 sm:h-64 rounded-full bg-zinc-950 border-4 border-zinc-900 shadow-2xl relative flex items-center justify-center z-0">
-            <!-- Vinyl Grooves -->
-            <div class="w-48 h-48 sm:w-56 sm:h-56 rounded-full border border-zinc-800/80 flex items-center justify-center">
-              <div class="w-40 h-40 sm:w-48 sm:h-48 rounded-full border border-zinc-800/60 flex items-center justify-center">
-                <div class="w-32 h-32 sm:w-36 sm:h-36 rounded-full border border-zinc-800/40 flex items-center justify-center">
-                  <!-- Vinyl Center Label -->
-                  <div class="w-20 h-20 sm:w-24 sm:h-24 rounded-full overflow-hidden border-2 border-purple-500/50 shadow-inner relative flex items-center justify-center">
-                    <img id="vinyl-label-img" src="/rest/getCoverArt?id=default" class="w-full h-full object-cover">
-                    <div class="w-3.5 h-3.5 rounded-full bg-zinc-950 border border-zinc-700 absolute"></div>
-                  </div>
+          <div id="quick-play-grid" class="grid grid-cols-2 md:grid-cols-3 gap-3">
+            <!-- Rendered by JS -->
+          </div>
+        </div>
+
+        <!-- Section 1: Recently Added -->
+        <div class="space-y-4">
+          <div class="flex items-center justify-between">
+            <h2 class="text-xl font-bold text-white flex items-center space-x-2">
+              <i class="fa-solid fa-bolt text-purple-400 text-sm"></i>
+              <span>Recently Added to Telegram</span>
+            </h2>
+            <button onclick="switchStageView('library')" class="text-xs text-zinc-400 hover:text-white">Show all</button>
+          </div>
+
+          <div id="home-recent-carousel" class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
+            <!-- Populated dynamically -->
+          </div>
+        </div>
+
+        <!-- Section 2: Featured Albums -->
+        <div class="space-y-4">
+          <div class="flex items-center justify-between">
+            <h2 class="text-xl font-bold text-white flex items-center space-x-2">
+              <i class="fa-solid fa-record-vinyl text-pink-400 text-sm"></i>
+              <span>Featured Albums</span>
+            </h2>
+            <button onclick="switchStageView('albums')" class="text-xs text-zinc-400 hover:text-white">Show all</button>
+          </div>
+
+          <div id="home-albums-grid" class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4">
+            <!-- Populated dynamically -->
+          </div>
+        </div>
+
+        <!-- Section 3: Popular Artists -->
+        <div class="space-y-4">
+          <div class="flex items-center justify-between">
+            <h2 class="text-xl font-bold text-white flex items-center space-x-2">
+              <i class="fa-solid fa-user-group text-blue-400 text-sm"></i>
+              <span>Popular Artists</span>
+            </h2>
+            <button onclick="switchStageView('artists')" class="text-xs text-zinc-400 hover:text-white">Show all</button>
+          </div>
+
+          <div id="home-artists-grid" class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
+            <!-- Populated dynamically -->
+          </div>
+        </div>
+
+        <!-- Section 4: Lossless 24-bit FLAC Showcase -->
+        <div class="space-y-4">
+          <div class="flex items-center justify-between">
+            <h2 class="text-xl font-bold text-white flex items-center space-x-2">
+              <i class="fa-solid fa-award text-amber-400 text-sm"></i>
+              <span>Audiophile Hi-Res Lossless Showcase</span>
+            </h2>
+            <span class="text-xs font-mono text-purple-400">Pure Telegram FLAC Stream</span>
+          </div>
+
+          <div id="home-flac-container" class="glass-panel overflow-hidden bg-zinc-900/40">
+            <!-- Populated dynamically -->
+          </div>
+        </div>
+
+      </div>
+
+      <!-- VIEW B: ALBUMS BROWSER -->
+      <div id="view-albums" class="hidden space-y-6">
+        <h1 class="text-2xl font-bold text-white">Discography & Albums</h1>
+        <div id="all-albums-grid" class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4"></div>
+      </div>
+
+      <!-- VIEW C: ARTISTS BROWSER -->
+      <div id="view-artists" class="hidden space-y-6">
+        <h1 class="text-2xl font-bold text-white">Artists</h1>
+        <div id="all-artists-grid" class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4"></div>
+      </div>
+
+      <!-- VIEW D: ALL TRACKS / SEARCH VIEW -->
+      <div id="view-library" class="hidden space-y-6">
+        <div class="flex items-center justify-between">
+          <h1 class="text-2xl font-bold text-white" id="library-title">Library Tracks</h1>
+          <div class="flex items-center space-x-2 text-xs font-mono">
+            <button onclick="filterLibraryFormat('all')" id="btn-flt-all" class="px-2.5 py-1 rounded-lg bg-zinc-800 text-white font-medium">All</button>
+            <button onclick="filterLibraryFormat('flac')" id="btn-flt-flac" class="px-2.5 py-1 rounded-lg bg-zinc-900 text-zinc-400 hover:text-white font-medium">FLAC Only</button>
+          </div>
+        </div>
+
+        <div class="glass-panel overflow-hidden bg-zinc-900/40">
+          <table class="w-full text-left text-xs text-zinc-400">
+            <thead class="bg-zinc-900/90 uppercase text-[10px] text-zinc-500 border-b border-zinc-800">
+              <tr>
+                <th class="py-3 px-4 w-12 text-center">#</th>
+                <th class="py-3 px-4">Title</th>
+                <th class="py-3 px-4">Artist</th>
+                <th class="py-3 px-4">Album</th>
+                <th class="py-3 px-4 text-center">Format</th>
+                <th class="py-3 px-4 text-right">Duration</th>
+                <th class="py-3 px-4 text-center w-24">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="library-table-body" class="divide-y divide-zinc-800/40"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- VIEW E: DETAIL PAGE (Album / Artist / Playlist) -->
+      <div id="view-detail" class="hidden space-y-6">
+        <!-- Banner Header -->
+        <div id="detail-header" class="flex flex-col sm:flex-row items-center sm:items-end space-y-4 sm:space-y-0 sm:space-x-6 p-6 rounded-3xl bg-gradient-to-b from-purple-900/40 via-zinc-900/60 to-zinc-950 border border-zinc-800">
+          <img id="detail-cover" src="/rest/getCoverArt?id=default" class="w-48 h-48 rounded-2xl bg-zinc-800 object-cover shadow-2xl border border-zinc-700/60 shrink-0">
+          <div class="space-y-2 text-center sm:text-left flex-1 min-w-0">
+            <span id="detail-type-tag" class="px-2.5 py-1 rounded-full text-[10px] font-mono uppercase bg-purple-500/20 text-purple-300 border border-purple-500/30 font-bold">ALBUM</span>
+            <h1 id="detail-title" class="text-3xl md:text-4xl font-extrabold text-white truncate">Album Name</h1>
+            <p id="detail-meta" class="text-xs text-zinc-400">Artist • 2024 • 12 songs, 48 min</p>
+            <div class="pt-3 flex items-center space-x-3 justify-center sm:justify-start">
+              <button id="detail-play-all-btn" class="w-12 h-12 rounded-full bg-purple-500 text-white flex items-center justify-center hover:scale-105 active:scale-95 transition shadow-lg shadow-purple-500/30">
+                <i class="fa-solid fa-play ml-0.5 text-base"></i>
+              </button>
+              <button id="detail-star-btn" class="w-10 h-10 rounded-full bg-zinc-800 border border-zinc-700 text-zinc-400 hover:text-pink-400 flex items-center justify-center transition">
+                <i class="fa-regular fa-heart text-sm"></i>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Detail Tracklist Table -->
+        <div class="glass-panel overflow-hidden bg-zinc-900/40">
+          <table class="w-full text-left text-xs text-zinc-400">
+            <thead class="bg-zinc-900/90 uppercase text-[10px] text-zinc-500 border-b border-zinc-800">
+              <tr>
+                <th class="py-3 px-4 w-12 text-center">#</th>
+                <th class="py-3 px-4">Title</th>
+                <th class="py-3 px-4">Artist</th>
+                <th class="py-3 px-4 text-center">Format</th>
+                <th class="py-3 px-4 text-right">Duration</th>
+                <th class="py-3 px-4 text-center w-20">Play</th>
+              </tr>
+            </thead>
+            <tbody id="detail-tracks-body" class="divide-y divide-zinc-800/40"></tbody>
+          </table>
+        </div>
+      </div>
+
+    </div>
+
+    <!-- 3. Drawer: Queue Sidebar (Sliding panel) -->
+    <div id="drawer-queue" class="absolute top-14 right-0 bottom-32 w-80 bg-zinc-950/95 backdrop-blur-xl border-l border-zinc-800/80 p-4 hidden flex-col z-20 space-y-3">
+      <div class="flex items-center justify-between pb-2 border-b border-zinc-800">
+        <h3 class="text-xs font-bold text-white uppercase tracking-wider">Play Queue</h3>
+        <button onclick="toggleQueueDrawer()" class="text-zinc-400 hover:text-white text-xs"><i class="fa-solid fa-xmark"></i></button>
+      </div>
+      <div id="queue-container" class="flex-1 overflow-y-auto space-y-1 pr-1"></div>
+    </div>
+
+    <!-- 4. Drawer: Synced Lyrics & Vinyl Visualizer -->
+    <div id="drawer-visualizer" class="absolute inset-x-0 top-14 bottom-32 bg-zinc-950/95 backdrop-blur-2xl z-20 hidden flex-col items-center justify-center p-6 space-y-6">
+      <div class="absolute top-4 right-6">
+        <button onclick="toggleVisualizerDrawer()" class="text-zinc-400 hover:text-white text-lg"><i class="fa-solid fa-xmark"></i></button>
+      </div>
+
+      <!-- Vinyl & Lyrics Tab Switcher -->
+      <div class="flex items-center space-x-2 bg-zinc-900 p-1 rounded-xl border border-zinc-800">
+        <button id="viz-tab-vinyl" onclick="setVizTab('vinyl')" class="px-4 py-1.5 rounded-lg text-xs font-medium text-white bg-zinc-800 shadow">Turntable</button>
+        <button id="viz-tab-lyrics" onclick="setVizTab('lyrics')" class="px-4 py-1.5 rounded-lg text-xs font-medium text-zinc-400 hover:text-white transition">Synced Lyrics</button>
+      </div>
+
+      <!-- Vinyl Assembly -->
+      <div id="viz-view-vinyl" class="flex flex-col items-center justify-center space-y-6">
+        <div id="vinyl-assembly" class="relative stopped flex items-center justify-center">
+          <div class="vinyl-disc w-56 h-56 rounded-full bg-zinc-950 border-4 border-zinc-900 shadow-2xl relative flex items-center justify-center z-0">
+            <div class="w-48 h-48 rounded-full border border-zinc-800/80 flex items-center justify-center">
+              <div class="w-36 h-36 rounded-full border border-zinc-800/60 flex items-center justify-center">
+                <div class="w-20 h-20 rounded-full overflow-hidden border-2 border-purple-500/50 relative flex items-center justify-center">
+                  <img id="vinyl-label-img" src="/rest/getCoverArt?id=default" class="w-full h-full object-cover">
+                  <div class="w-3.5 h-3.5 rounded-full bg-zinc-950 border border-zinc-700 absolute"></div>
                 </div>
               </div>
             </div>
           </div>
-
-          <!-- Vinyl Sleeve (Front Cover) -->
           <div class="relative z-10 shadow-2xl rounded-2xl overflow-hidden border border-zinc-700/60 bg-zinc-900">
-            <img id="now-cover" src="/rest/getCoverArt?id=default" class="w-56 h-56 sm:w-64 sm:h-64 object-cover">
-            <div id="format-badge" class="absolute top-3 right-3 bg-zinc-950/85 backdrop-blur-md px-2.5 py-0.5 rounded-full text-[11px] font-mono border border-zinc-700 text-purple-300 font-bold shadow">
-              FLAC
-            </div>
+            <img id="now-cover" src="/rest/getCoverArt?id=default" class="w-56 h-56 object-cover">
           </div>
         </div>
-
-        <!-- Track Info & Audiophile Telemetry Pills -->
-        <div class="text-center w-full space-y-2">
-          <h2 id="now-title" class="text-2xl sm:text-3xl font-bold text-white tracking-tight truncate">Select a track to play</h2>
-          <p id="now-artist" class="text-sm sm:text-base text-zinc-300 font-medium truncate">Unknown Artist</p>
-          <p id="now-album" class="text-xs text-zinc-500 truncate">Singles</p>
-
-          <div class="flex items-center justify-center gap-2 pt-2 text-[10px] font-mono">
-            <span class="px-2.5 py-1 rounded-md bg-zinc-900 text-zinc-300 border border-zinc-800 flex items-center">
-              <i class="fa-solid fa-wave-square mr-1.5 text-purple-400"></i> Bit-Perfect FLAC
-            </span>
-            <span class="px-2.5 py-1 rounded-md bg-zinc-900 text-zinc-300 border border-zinc-800 flex items-center">
-              <i class="fa-solid fa-network-wired mr-1.5 text-blue-400"></i> Telegram MTProto
-            </span>
-            <span class="px-2.5 py-1 rounded-md bg-zinc-900 text-zinc-300 border border-zinc-800 flex items-center">
-              <i class="fa-solid fa-shield-halved mr-1.5 text-emerald-400"></i> Direct Stream
-            </span>
-          </div>
+        <div class="text-center">
+          <h2 id="now-title" class="text-2xl font-bold text-white">Select a track</h2>
+          <p id="now-artist" class="text-sm text-zinc-400">Telegram Music Server</p>
         </div>
       </div>
 
-      <!-- 2. Synced Karaoke Lyrics View -->
-      <div id="view-lyrics" class="hidden flex-col items-center w-full max-w-2xl h-full py-2 overflow-hidden relative">
-        <div id="lyrics-scroll-container" class="w-full flex-1 overflow-y-auto px-6 py-12 space-y-4 text-center scroll-smooth">
-          <div class="text-center py-20 text-zinc-500 text-sm">
-            <i class="fa-solid fa-compact-disc fa-spin text-2xl mb-3 text-pink-400" style="animation-duration: 3s;"></i>
-            <div>Loading synchronized lyrics...</div>
-          </div>
+      <!-- Synced Lyrics View -->
+      <div id="viz-view-lyrics" class="hidden flex-col items-center w-full max-w-xl h-full py-2 overflow-hidden">
+        <div id="lyrics-scroll-container" class="w-full flex-1 overflow-y-auto px-6 py-12 space-y-4 text-center scroll-smooth text-zinc-400">
+          <div class="py-12 text-sm text-zinc-500">Lyrics load automatically when playing a song...</div>
         </div>
       </div>
-
     </div>
 
-    <!-- Bottom Audio Controls Dock -->
-    <div class="h-32 bg-zinc-950/95 backdrop-blur-2xl border-t border-zinc-800/80 px-6 lg:px-10 flex items-center justify-between z-20">
-      
-      <!-- Dock Left: Track Info Thumbnail -->
-      <div class="w-1/4 hidden md:flex items-center space-x-3.5 min-w-0">
-        <img id="dock-thumb" src="/rest/getCoverArt?id=default" class="w-12 h-12 rounded-xl bg-zinc-800 object-cover border border-zinc-700/60 shadow shrink-0">
-        <div class="truncate">
-          <div id="dock-title" class="text-sm font-semibold text-white truncate">No Track Selected</div>
-          <div id="dock-artist" class="text-xs text-zinc-400 truncate">Telegram Music Engine</div>
-        </div>
+  </main>
+
+</div>
+
+<!-- 5. Persistent Bottom Player Dock -->
+<footer class="fixed bottom-0 left-0 right-0 h-24 bg-zinc-950/95 backdrop-blur-2xl border-t border-zinc-800/80 px-4 md:px-8 flex items-center justify-between z-50">
+  
+  <!-- Left: Currently Playing Track Metadata -->
+  <div class="w-1/4 flex items-center space-x-3.5 min-w-0">
+    <img id="dock-thumb" src="/rest/getCoverArt?id=default" class="w-14 h-14 rounded-xl bg-zinc-800 object-cover border border-zinc-700/60 shadow shrink-0">
+    <div class="truncate">
+      <div id="dock-title" class="text-sm font-bold text-white truncate">No track playing</div>
+      <div id="dock-artist" class="text-xs text-zinc-400 truncate">Select a song to stream</div>
+    </div>
+    <button id="dock-btn-like" onclick="toggleCurrentStar()" class="text-zinc-500 hover:text-pink-500 transition text-sm ml-2 shrink-0">
+      <i class="fa-regular fa-heart"></i>
+    </button>
+  </div>
+
+  <!-- Center: Playback Controls & Waveform Scrubber -->
+  <div class="flex flex-col items-center w-full md:w-2/4 max-w-2xl space-y-2">
+    
+    <!-- Controls -->
+    <div class="flex items-center space-x-6">
+      <button id="btn-shuffle" class="text-zinc-500 hover:text-white transition text-xs" title="Shuffle"><i class="fa-solid fa-shuffle"></i></button>
+      <button id="btn-prev" class="text-zinc-400 hover:text-white transition text-base" title="Previous"><i class="fa-solid fa-backward-step"></i></button>
+      <button id="btn-play" class="w-12 h-12 rounded-full bg-white text-black flex items-center justify-center hover:scale-105 active:scale-95 transition shadow-lg shadow-white/10" title="Play / Pause">
+        <i id="play-icon" class="fa-solid fa-play ml-0.5 text-sm"></i>
+      </button>
+      <button id="btn-next" class="text-zinc-400 hover:text-white transition text-base" title="Next"><i class="fa-solid fa-forward-step"></i></button>
+      <button id="btn-repeat" class="text-zinc-500 hover:text-white transition text-xs" title="Repeat"><i class="fa-solid fa-repeat"></i></button>
+    </div>
+
+    <!-- Scrubber Bar -->
+    <div class="w-full flex items-center space-x-3 text-xs text-zinc-400 font-mono">
+      <span id="time-current" class="w-10 text-right">0:00</span>
+      <div id="waveform-container" class="relative flex-1 h-7 flex items-center cursor-pointer group">
+        <canvas id="waveform-canvas" class="w-full h-6 rounded-lg"></canvas>
+        <div id="waveform-tooltip" class="absolute -top-7 hidden px-2 py-0.5 rounded bg-zinc-800 border border-zinc-700 text-[10px] text-white font-mono pointer-events-none transform -translate-x-1/2">0:00</div>
       </div>
-
-      <!-- Dock Center: Controls & Waveform Scrub Bar -->
-      <div class="flex flex-col items-center w-full md:w-2/4 max-w-2xl space-y-2">
-        
-        <!-- Controls Buttons -->
-        <div class="flex items-center space-x-6">
-          <button id="btn-shuffle" class="text-zinc-500 hover:text-white transition text-xs" title="Shuffle"><i class="fa-solid fa-shuffle"></i></button>
-          <button id="btn-prev" class="text-zinc-400 hover:text-white transition text-base" title="Previous"><i class="fa-solid fa-backward-step"></i></button>
-          <button id="btn-play" class="w-12 h-12 rounded-full bg-white text-black flex items-center justify-center hover:scale-105 active:scale-95 transition shadow-lg shadow-white/10" title="Play / Pause">
-            <i id="play-icon" class="fa-solid fa-play ml-0.5 text-sm"></i>
-          </button>
-          <button id="btn-next" class="text-zinc-400 hover:text-white transition text-base" title="Next"><i class="fa-solid fa-forward-step"></i></button>
-          <button id="btn-repeat" class="text-zinc-500 hover:text-white transition text-xs" title="Repeat"><i class="fa-solid fa-repeat"></i></button>
-        </div>
-
-        <!-- Interactive Waveform Canvas Container -->
-        <div class="w-full flex items-center space-x-3 text-xs text-zinc-400 font-mono">
-          <span id="time-current" class="w-10 text-right">0:00</span>
-          
-          <div id="waveform-container" class="relative flex-1 h-9 flex items-center cursor-pointer group">
-            <canvas id="waveform-canvas" class="w-full h-8 rounded-lg"></canvas>
-            
-            <!-- Hover scrubber tooltip -->
-            <div id="waveform-tooltip" class="absolute -top-7 hidden px-2 py-0.5 rounded bg-zinc-800 border border-zinc-700 text-[10px] text-white font-mono pointer-events-none transform -translate-x-1/2">
-              0:00
-            </div>
-          </div>
-
-          <span id="time-total" class="w-10">0:00</span>
-        </div>
-      </div>
-
-      <!-- Dock Right: Volume & Format Badge -->
-      <div class="w-1/4 hidden md:flex items-center justify-end space-x-4">
-        <span class="text-[10px] font-mono text-purple-400 font-semibold px-2 py-0.5 rounded bg-purple-500/10 border border-purple-500/20">
-          FLAC 24b
-        </span>
-        <div class="flex items-center space-x-2">
-          <button id="btn-mute" class="text-zinc-400 hover:text-white text-xs"><i id="vol-icon" class="fa-solid fa-volume-high"></i></button>
-          <input id="volume-slider" type="range" min="0" max="1" step="0.01" value="1"
-                 class="w-20 h-1.5 bg-zinc-700 rounded-full appearance-none cursor-pointer accent-purple-500">
-        </div>
-      </div>
-
+      <span id="time-total" class="w-10">0:00</span>
     </div>
 
   </div>
 
+  <!-- Right: Badges, Volume & Visualizer buttons -->
+  <div class="w-1/4 hidden md:flex items-center justify-end space-x-4">
+    <span id="format-badge" class="text-[10px] font-mono text-purple-300 font-bold px-2 py-0.5 rounded bg-purple-500/10 border border-purple-500/20">
+      FLAC
+    </span>
+    <button onclick="toggleVisualizerDrawer()" class="text-zinc-400 hover:text-white text-xs" title="Synced Lyrics">
+      <i class="fa-solid fa-microphone-lines"></i>
+    </button>
+    <div class="flex items-center space-x-2">
+      <button id="btn-mute" class="text-zinc-400 hover:text-white text-xs"><i id="vol-icon" class="fa-solid fa-volume-high"></i></button>
+      <input id="volume-slider" type="range" min="0" max="1" step="0.01" value="1"
+             class="w-20 h-1.5 bg-zinc-700 rounded-full appearance-none cursor-pointer accent-purple-500">
+    </div>
+  </div>
+
+</footer>
+
+<!-- Modal: New Playlist -->
+<div id="modal-new-playlist" class="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 hidden flex items-center justify-center p-4">
+  <div class="bg-zinc-900 border border-zinc-800 rounded-2xl max-w-sm w-full p-6 space-y-4 shadow-2xl">
+    <div class="flex items-center justify-between">
+      <h3 class="text-sm font-bold text-white">Create New Playlist</h3>
+      <button onclick="closeNewPlaylistModal()" class="text-zinc-400 hover:text-white"><i class="fa-solid fa-xmark"></i></button>
+    </div>
+    <input type="text" id="new-playlist-name" placeholder="Playlist title" class="field px-3 py-2 text-xs">
+    <div class="flex justify-end space-x-2 pt-2">
+      <button onclick="closeNewPlaylistModal()" class="btn-ghost px-4 py-2 text-xs">Cancel</button>
+      <button onclick="submitNewPlaylist()" class="btn-primary px-5 py-2 text-xs">Create</button>
+    </div>
+  </div>
 </div>
 
-<audio id="audio-engine" preload="auto"></audio>
+<!-- Browser HTML5 Audio Element with CORS -->
+<audio id="audio-engine" crossorigin="anonymous" preload="auto"></audio>
 <script src="/static/js/app.js"></script>
 {% endblock %}

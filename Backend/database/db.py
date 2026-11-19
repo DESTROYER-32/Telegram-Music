@@ -1,4 +1,6 @@
+import asyncio
 import hashlib
+import re
 import time
 from typing import Any, Dict, List, Optional
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -13,7 +15,7 @@ async def init_db():
     global _client, _db
     if _client is None:
         LOGGER.info(f"Connecting to MongoDB at {Config.DATABASE_URL.split('@')[-1]}...")
-        _client = AsyncIOMotorClient(Config.DATABASE_URL)
+        _client = AsyncIOMotorClient(Config.DATABASE_URL, serverSelectionTimeoutMS=5000)
         # Default database name if not specified in URI
         _db = _client.get_default_database("telegram_music")
 
@@ -28,6 +30,12 @@ async def init_db():
         await _db.playback_history.create_index([("timestamp", -1)])
         await _db.playback_history.create_index([("track_id", 1)])
         await _db.tracks.create_index([("play_count", -1)])
+        await _db.playlists.create_index([("id", 1)], unique=True)
+        await _db.stars.create_index([("username", 1), ("item_id", 1), ("type", 1)], unique=True)
+        await _db.tracks.create_index([("genre", 1)])
+        await _db.users.create_index([("username", 1)], unique=True)
+        await _db.api_tokens.create_index([("token", 1)], unique=True)
+        await _db.scan_state.create_index([("channel_id", 1)], unique=True)
 
         # Seed initial channels from Config if collection is empty
         channel_count = await _db.channels.count_documents({})
@@ -49,6 +57,7 @@ async def init_db():
                     upsert=True,
                 )
 
+        await MusicDB.get_settings()
         LOGGER.info("Database initialized successfully.")
 
 
@@ -58,7 +67,15 @@ def make_id(text: str) -> str:
 
 
 class MusicDB:
-    @staticmethod
+    _settings_cache: Optional[Dict[str, Any]] = None
+
+    @classmethod
+    def get_cached_setting(cls, key: str, default: Any = None) -> Any:
+        if cls._settings_cache and key in cls._settings_cache:
+            val = cls._settings_cache[key]
+            if val is not None and val != "":
+                return val
+        return default
     async def upsert_track(data: Dict[str, Any]) -> str:
         """
         Upsert a track, and automatically maintain Artist and Album records.
@@ -72,6 +89,7 @@ class MusicDB:
         track_id = make_id(f"{data['channel_id']}_{data['message_id']}")
 
         data["id"] = track_id
+        data["title"] = title
         data["artist_id"] = artist_id
         data["artist_name"] = artist_name
         data["album_id"] = album_id
@@ -100,20 +118,30 @@ class MusicDB:
         )
 
         # 3. Upsert Album
+        album_set = {}
+        if data.get("year"):
+            album_set["year"] = data["year"]
+        if data.get("genre"):
+            album_set["genre"] = data["genre"]
+        if data.get("cover_file_id"):
+            album_set["cover_file_id"] = data["cover_file_id"]
+
+        album_update_op: Dict[str, Any] = {
+            "$setOnInsert": {
+                "id": album_id,
+                "title": album_name,
+                "artist_id": artist_id,
+                "artist_name": artist_name,
+                "created_at": time.time(),
+            },
+            "$addToSet": {"tracks": track_id},
+        }
+        if album_set:
+            album_update_op["$set"] = album_set
+
         await _db.albums.update_one(
             {"id": album_id},
-            {
-                "$setOnInsert": {
-                    "id": album_id,
-                    "title": album_name,
-                    "artist_id": artist_id,
-                    "artist_name": artist_name,
-                    "year": data.get("year"),
-                    "cover_file_id": data.get("cover_file_id"),
-                    "created_at": time.time(),
-                },
-                "$addToSet": {"tracks": track_id},
-            },
+            album_update_op,
             upsert=True,
         )
 
@@ -122,6 +150,18 @@ class MusicDB:
     @staticmethod
     async def get_track(track_id: str) -> Optional[Dict[str, Any]]:
         return await _db.tracks.find_one({"id": track_id}, {"_id": 0})
+
+    @staticmethod
+    async def get_tracks(limit: int = 500, offset: int = 0) -> List[Dict[str, Any]]:
+        cursor = _db.tracks.find({}, {"_id": 0}).sort("updated_at", -1).skip(offset).limit(limit)
+        return await cursor.to_list(length=limit)
+
+    @staticmethod
+    async def get_last_modified() -> int:
+        doc = await _db.tracks.find_one({}, {"updated_at": 1, "_id": 0}, sort=[("updated_at", -1)])
+        if doc and "updated_at" in doc:
+            return int(doc["updated_at"] * 1000)
+        return int(time.time() * 1000)
 
     @staticmethod
     async def get_tracks_by_album(album_id: str) -> List[Dict[str, Any]]:
@@ -176,7 +216,8 @@ class MusicDB:
         # Clean query: strip quotes if present e.g. '""'
         q = (query or "").strip().strip('"').strip("'")
         if q:
-            rgx = {"$regex": q, "$options": "i"}
+            escaped_q = re.escape(q)
+            rgx = {"$regex": escaped_q, "$options": "i"}
             art_q = {"name": rgx}
             alb_q = {"$or": [{"title": rgx}, {"artist_name": rgx}]}
             trk_q = {"$or": [{"title": rgx}, {"artist_name": rgx}, {"album_name": rgx}]}
@@ -189,19 +230,31 @@ class MusicDB:
         albums_cursor = _db.albums.find(alb_q, {"_id": 0}).skip(album_offset).limit(album_limit)
         tracks_cursor = _db.tracks.find(trk_q, {"_id": 0}).sort("updated_at", -1).skip(song_offset).limit(song_limit)
 
+        artists, albums, tracks = await asyncio.gather(
+            artists_cursor.to_list(length=artist_limit),
+            albums_cursor.to_list(length=album_limit),
+            tracks_cursor.to_list(length=song_limit),
+        )
+
         return {
-            "artists": await artists_cursor.to_list(length=artist_limit),
-            "albums": await albums_cursor.to_list(length=album_limit),
-            "tracks": await tracks_cursor.to_list(length=song_limit),
+            "artists": artists,
+            "albums": albums,
+            "tracks": tracks,
         }
 
     @staticmethod
     async def get_stats() -> Dict[str, int]:
+        tracks_count, artists_count, albums_count, channels_count = await asyncio.gather(
+            _db.tracks.count_documents({}),
+            _db.artists.count_documents({}),
+            _db.albums.count_documents({}),
+            _db.channels.count_documents({}),
+        )
         return {
-            "tracks": await _db.tracks.count_documents({}),
-            "artists": await _db.artists.count_documents({}),
-            "albums": await _db.albums.count_documents({}),
-            "channels": await _db.channels.count_documents({}),
+            "tracks": tracks_count,
+            "artists": artists_count,
+            "albums": albums_count,
+            "channels": channels_count,
         }
 
     # --- Channels Management ---
@@ -210,9 +263,17 @@ class MusicDB:
     async def get_channels() -> List[Dict[str, Any]]:
         cursor = _db.channels.find({}, {"_id": 0}).sort("created_at", -1)
         channels = await cursor.to_list(length=100)
-        # Compute track counts for each channel
+        if not channels:
+            return []
+
+        pipeline = [
+            {"$group": {"_id": "$channel_id", "total": {"$sum": 1}}}
+        ]
+        counts = await _db.tracks.aggregate(pipeline).to_list(length=1000)
+        counts_map = {item["_id"]: item["total"] for item in counts}
+
         for ch in channels:
-            ch["total_tracks"] = await _db.tracks.count_documents({"channel_id": ch["channel_id"]})
+            ch["total_tracks"] = counts_map.get(ch["channel_id"], 0)
         return channels
 
     @staticmethod
@@ -245,13 +306,40 @@ class MusicDB:
     @staticmethod
     async def remove_channel(channel_id: int) -> bool:
         cid = int(channel_id)
+        # Find all tracks belonging to this channel
+        tracks = await _db.tracks.find({"channel_id": cid}, {"id": 1, "album_id": 1, "artist_id": 1}).to_list(length=100000)
+        track_ids = [t["id"] for t in tracks]
+        album_ids = list({t["album_id"] for t in tracks if t.get("album_id")})
+        artist_ids = list({t["artist_id"] for t in tracks if t.get("artist_id")})
+
+        if track_ids:
+            # Delete tracks
+            await _db.tracks.delete_many({"channel_id": cid})
+            # Remove tracks from albums
+            for alb_id in album_ids:
+                await _db.albums.update_one({"id": alb_id}, {"$pull": {"tracks": {"$in": track_ids}}})
+                # Check if album is now empty
+                alb_doc = await _db.albums.find_one({"id": alb_id}, {"tracks": 1})
+                if alb_doc and not alb_doc.get("tracks"):
+                    await _db.albums.delete_one({"id": alb_id})
+                    for art_id in artist_ids:
+                        await _db.artists.update_one({"id": art_id}, {"$pull": {"albums": alb_id}})
+
+            # Prune empty artists
+            for art_id in artist_ids:
+                art_doc = await _db.artists.find_one({"id": art_id}, {"albums": 1})
+                if art_doc and not art_doc.get("albums"):
+                    await _db.artists.delete_one({"id": art_id})
+
         res = await _db.channels.delete_one({"channel_id": cid})
         return res.deleted_count > 0
 
     # --- Settings Management ---
 
-    @staticmethod
-    async def get_settings() -> Dict[str, Any]:
+    @classmethod
+    async def get_settings(cls) -> Dict[str, Any]:
+        if cls._settings_cache is not None:
+            return cls._settings_cache
         doc = await _db.settings.find_one({"_id": "app_settings"}, {"_id": 0})
         if not doc:
             doc = {
@@ -263,14 +351,17 @@ class MusicDB:
                 "prefetch_chunks": 4,
             }
             await _db.settings.update_one({"_id": "app_settings"}, {"$set": doc}, upsert=True)
+        cls._settings_cache = doc
         return doc
 
-    @staticmethod
-    async def update_settings(new_settings: Dict[str, Any]) -> Dict[str, Any]:
+    @classmethod
+    async def update_settings(cls, new_settings: Dict[str, Any]) -> Dict[str, Any]:
         clean = {k: v for k, v in new_settings.items() if k != "_id"}
         clean["updated_at"] = time.time()
         await _db.settings.update_one({"_id": "app_settings"}, {"$set": clean}, upsert=True)
-        return await MusicDB.get_settings()
+        doc = await _db.settings.find_one({"_id": "app_settings"}, {"_id": 0})
+        cls._settings_cache = doc
+        return doc
 
     # --- Playback Telemetry & History ---
 
@@ -380,4 +471,579 @@ class MusicDB:
             "top_tracks": top_tracks,
             "top_artists": top_artists,
             "clients": clients,
+        }
+
+    # --- Playlists ---
+
+    @staticmethod
+    async def create_playlist(
+        name: str,
+        song_ids: Optional[List[str]] = None,
+        comment: str = "",
+        owner: str = "admin",
+        public: bool = True,
+    ) -> str:
+        song_ids = song_ids or []
+        playlist_id = make_id(f"{owner}_{name}_{time.time()}")
+        now = time.time()
+
+        duration = 0
+        if song_ids:
+            tracks = await _db.tracks.find({"id": {"$in": song_ids}}).to_list(len(song_ids))
+            duration = sum(t.get("duration", 0) for t in tracks)
+
+        doc = {
+            "id": playlist_id,
+            "name": name,
+            "comment": comment,
+            "owner": owner,
+            "public": public,
+            "song_count": len(song_ids),
+            "duration": duration,
+            "tracks": song_ids,
+            "cover_art": f"pl-{playlist_id}",
+            "created_at": now,
+            "updated_at": now,
+        }
+        await _db.playlists.insert_one(doc)
+        return playlist_id
+
+    @staticmethod
+    async def get_playlists(owner: Optional[str] = None) -> List[Dict[str, Any]]:
+        query = {}
+        if owner:
+            query = {"$or": [{"owner": owner}, {"public": True}]}
+        cursor = _db.playlists.find(query, {"_id": 0}).sort("updated_at", -1)
+        return await cursor.to_list(500)
+
+    @staticmethod
+    async def get_playlist(playlist_id: str) -> Optional[Dict[str, Any]]:
+        return await _db.playlists.find_one({"id": playlist_id}, {"_id": 0})
+
+    @staticmethod
+    async def update_playlist(
+        playlist_id: str,
+        name: Optional[str] = None,
+        comment: Optional[str] = None,
+        public: Optional[bool] = None,
+        song_ids_to_add: Optional[List[str]] = None,
+        song_indices_to_remove: Optional[List[int]] = None,
+    ) -> bool:
+        pl = await _db.playlists.find_one({"id": playlist_id})
+        if not pl:
+            return False
+
+        tracks = list(pl.get("tracks", []))
+        if song_ids_to_add:
+            tracks.extend(song_ids_to_add)
+
+        if song_indices_to_remove:
+            for idx in sorted(song_indices_to_remove, reverse=True):
+                if 0 <= idx < len(tracks):
+                    tracks.pop(idx)
+
+        duration = 0
+        if tracks:
+            track_docs = await _db.tracks.find({"id": {"$in": tracks}}).to_list(len(tracks))
+            dur_map = {t["id"]: t.get("duration", 0) for t in track_docs}
+            duration = sum(dur_map.get(tid, 0) for tid in tracks)
+
+        updates: Dict[str, Any] = {
+            "tracks": tracks,
+            "song_count": len(tracks),
+            "duration": duration,
+            "updated_at": time.time(),
+        }
+        if name is not None:
+            updates["name"] = name
+        if comment is not None:
+            updates["comment"] = comment
+        if public is not None:
+            updates["public"] = public
+
+        await _db.playlists.update_one({"id": playlist_id}, {"$set": updates})
+        return True
+
+    @staticmethod
+    async def delete_playlist(playlist_id: str) -> bool:
+        res = await _db.playlists.delete_one({"id": playlist_id})
+        return res.deleted_count > 0
+
+    @staticmethod
+    async def get_tracks_by_ids(track_ids: List[str]) -> List[Dict[str, Any]]:
+        if not track_ids:
+            return []
+        cursor = _db.tracks.find({"id": {"$in": track_ids}}, {"_id": 0})
+        docs = await cursor.to_list(len(track_ids))
+        doc_map = {d["id"]: d for d in docs}
+        return [doc_map[tid] for tid in track_ids if tid in doc_map]
+
+    # --- Stars ---
+
+    @staticmethod
+    async def star_items(
+        username: str,
+        song_ids: Optional[List[str]] = None,
+        album_ids: Optional[List[str]] = None,
+        artist_ids: Optional[List[str]] = None,
+    ) -> None:
+        now = time.time()
+        ops = []
+        for sid in (song_ids or []):
+            if sid:
+                ops.append(_db.stars.update_one(
+                    {"username": username, "item_id": sid, "type": "song"},
+                    {"$set": {"starred_at": now}},
+                    upsert=True,
+                ))
+        for aid in (album_ids or []):
+            if aid:
+                ops.append(_db.stars.update_one(
+                    {"username": username, "item_id": aid, "type": "album"},
+                    {"$set": {"starred_at": now}},
+                    upsert=True,
+                ))
+        for arid in (artist_ids or []):
+            if arid:
+                ops.append(_db.stars.update_one(
+                    {"username": username, "item_id": arid, "type": "artist"},
+                    {"$set": {"starred_at": now}},
+                    upsert=True,
+                ))
+        if ops:
+            await asyncio.gather(*ops)
+
+    @staticmethod
+    async def unstar_items(
+        username: str,
+        song_ids: Optional[List[str]] = None,
+        album_ids: Optional[List[str]] = None,
+        artist_ids: Optional[List[str]] = None,
+    ) -> None:
+        ops = []
+        for sid in (song_ids or []):
+            if sid:
+                ops.append(_db.stars.delete_one({"username": username, "item_id": sid, "type": "song"}))
+        for aid in (album_ids or []):
+            if aid:
+                ops.append(_db.stars.delete_one({"username": username, "item_id": aid, "type": "album"}))
+        for arid in (artist_ids or []):
+            if arid:
+                ops.append(_db.stars.delete_one({"username": username, "item_id": arid, "type": "artist"}))
+        if ops:
+            await asyncio.gather(*ops)
+
+    @staticmethod
+    async def get_starred(username: str) -> Dict[str, List[Dict[str, Any]]]:
+        stars = await _db.stars.find({"username": username}, {"_id": 0}).to_list(1000)
+        song_ids = [s["item_id"] for s in stars if s["type"] == "song"]
+        album_ids = [s["item_id"] for s in stars if s["type"] == "album"]
+        artist_ids = [s["item_id"] for s in stars if s["type"] == "artist"]
+        star_map = {s["item_id"]: s.get("starred_at", 0) for s in stars}
+
+        songs = []
+        if song_ids:
+            s_docs = await _db.tracks.find({"id": {"$in": song_ids}}, {"_id": 0}).to_list(len(song_ids))
+            for s in s_docs:
+                s["starred"] = star_map.get(s["id"], 0)
+                songs.append(s)
+
+        albums = []
+        if album_ids:
+            a_docs = await _db.albums.find({"id": {"$in": album_ids}}, {"_id": 0}).to_list(len(album_ids))
+            for a in a_docs:
+                a["starred"] = star_map.get(a["id"], 0)
+                albums.append(a)
+
+        artists = []
+        if artist_ids:
+            ar_docs = await _db.artists.find({"id": {"$in": artist_ids}}, {"_id": 0}).to_list(len(artist_ids))
+            for ar in ar_docs:
+                ar["starred"] = star_map.get(ar["id"], 0)
+                artists.append(ar)
+
+        return {"songs": songs, "albums": albums, "artists": artists}
+
+    # --- Browsing & Filtering ---
+
+    @staticmethod
+    async def get_random_songs(
+        size: int = 10,
+        genre: Optional[str] = None,
+        from_year: Optional[int] = None,
+        to_year: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        size = min(max(1, size), 500)
+        match: Dict[str, Any] = {}
+        if genre:
+            match["genre"] = {"$regex": f"^{re.escape(genre)}$", "$options": "i"}
+        if from_year or to_year:
+            year_query: Dict[str, Any] = {}
+            if from_year:
+                year_query["$gte"] = from_year
+            if to_year:
+                year_query["$lte"] = to_year
+            match["year"] = year_query
+
+        pipeline = []
+        if match:
+            pipeline.append({"$match": match})
+        pipeline.append({"$sample": {"size": size}})
+        pipeline.append({"$project": {"_id": 0}})
+
+        return await _db.tracks.aggregate(pipeline).to_list(size)
+
+    @staticmethod
+    async def get_songs_by_genre(genre: str, count: int = 10, offset: int = 0) -> List[Dict[str, Any]]:
+        count = min(max(1, count), 500)
+        query = {"genre": {"$regex": f"^{re.escape(genre)}$", "$options": "i"}}
+        cursor = _db.tracks.find(query, {"_id": 0}).skip(offset).limit(count)
+        return await cursor.to_list(count)
+
+    @staticmethod
+    async def get_top_songs(artist_name: str, count: int = 50) -> List[Dict[str, Any]]:
+        count = min(max(1, count), 500)
+        query = {"artist_name": {"$regex": f"^{re.escape(artist_name)}$", "$options": "i"}}
+        cursor = _db.tracks.find(query, {"_id": 0}).sort("play_count", -1).limit(count)
+        return await cursor.to_list(count)
+
+    @staticmethod
+    async def get_genres() -> List[Dict[str, Any]]:
+        pipeline = [
+            {"$match": {"genre": {"$exists": True, "$ne": "", "$nin": [None, "Unknown"]}}},
+            {"$group": {
+                "_id": "$genre",
+                "songCount": {"$sum": 1},
+                "albums": {"$addToSet": "$album_id"},
+            }},
+            {"$project": {
+                "name": "$_id",
+                "songCount": 1,
+                "albumCount": {"$size": "$albums"},
+                "_id": 0,
+            }},
+            {"$sort": {"songCount": -1}},
+        ]
+        return await _db.tracks.aggregate(pipeline).to_list(500)
+
+    @staticmethod
+    async def get_album_list_by_type(
+        list_type: str,
+        size: int = 500,
+        offset: int = 0,
+        from_year: Optional[int] = None,
+        to_year: Optional[int] = None,
+        genre: Optional[str] = None,
+        username: str = "admin",
+    ) -> List[Dict[str, Any]]:
+        size = min(max(1, size), 500)
+        list_type = list_type.lower() if list_type else "newest"
+
+        if list_type == "starred":
+            stars = await _db.stars.find({"username": username, "type": "album"}, {"_id": 0}).to_list(1000)
+            album_ids = [s["item_id"] for s in stars]
+            if not album_ids:
+                return []
+            cursor = _db.albums.find({"id": {"$in": album_ids}}, {"_id": 0}).skip(offset).limit(size)
+            return await cursor.to_list(size)
+
+        if list_type == "random":
+            pipeline = [
+                {"$sample": {"size": size}},
+                {"$project": {"_id": 0}},
+            ]
+            return await _db.albums.aggregate(pipeline).to_list(size)
+
+        query: Dict[str, Any] = {}
+        if genre:
+            query["genre"] = {"$regex": re.escape(genre), "$options": "i"}
+        if from_year or to_year:
+            y_filter = {}
+            if from_year:
+                y_filter["$gte"] = from_year
+            if to_year:
+                y_filter["$lte"] = to_year
+            query["year"] = y_filter
+
+        sort_field = "title"
+        sort_dir = 1
+
+        if list_type in ("newest", "byyear"):
+            sort_field = "created_at"
+            sort_dir = -1
+        elif list_type in ("frequent", "recent"):
+            sort_field = "updated_at"
+            sort_dir = -1
+        elif list_type == "alphabeticalbyartist":
+            sort_field = "artist_name"
+            sort_dir = 1
+        elif list_type == "alphabeticalbyname":
+            sort_field = "title"
+            sort_dir = 1
+
+        cursor = _db.albums.find(query, {"_id": 0}).sort(sort_field, sort_dir).skip(offset).limit(size)
+        return await cursor.to_list(size)
+
+    # --- User Management (Subsonic Multi-User / RBAC) ---
+
+    @staticmethod
+    async def get_user(username: str) -> Optional[Dict[str, Any]]:
+        if not username:
+            return None
+        return await _db.users.find_one({"username": username.lower().strip()}, {"_id": 0})
+
+    @staticmethod
+    async def get_users() -> List[Dict[str, Any]]:
+        cursor = _db.users.find({}, {"_id": 0}).sort("username", 1)
+        return await cursor.to_list(100)
+
+    @staticmethod
+    async def create_user(user_data: Dict[str, Any]) -> str:
+        username = user_data["username"].lower().strip()
+        now = time.time()
+        doc = {
+            "username": username,
+            "password": user_data.get("password", ""),
+            "email": user_data.get("email", f"{username}@local"),
+            "scrobblingEnabled": bool(user_data.get("scrobblingEnabled", True)),
+            "adminRole": bool(user_data.get("adminRole", False)),
+            "settingsRole": bool(user_data.get("settingsRole", False)),
+            "downloadRole": bool(user_data.get("downloadRole", True)),
+            "uploadRole": bool(user_data.get("uploadRole", False)),
+            "playlistRole": bool(user_data.get("playlistRole", True)),
+            "coverArtRole": bool(user_data.get("coverArtRole", True)),
+            "commentRole": bool(user_data.get("commentRole", True)),
+            "podcastRole": bool(user_data.get("podcastRole", False)),
+            "streamRole": bool(user_data.get("streamRole", True)),
+            "jukeboxRole": bool(user_data.get("jukeboxRole", False)),
+            "shareRole": bool(user_data.get("shareRole", False)),
+            "created_at": now,
+            "updated_at": now,
+        }
+        await _db.users.update_one({"username": username}, {"$set": doc}, upsert=True)
+        return username
+
+    @staticmethod
+    async def update_user(username: str, updates: Dict[str, Any]) -> bool:
+        clean = {k: v for k, v in updates.items() if k not in ("_id", "username")}
+        clean["updated_at"] = time.time()
+        res = await _db.users.update_one({"username": username.lower().strip()}, {"$set": clean})
+        return res.matched_count > 0
+
+    @staticmethod
+    async def delete_user(username: str) -> bool:
+        res = await _db.users.delete_one({"username": username.lower().strip()})
+        return res.deleted_count > 0
+
+    # --- Smart Playlists ---
+
+    @staticmethod
+    async def get_smart_playlist(smart_id: str) -> Optional[Dict[str, Any]]:
+        tracks = []
+        name = ""
+        comment = ""
+
+        if smart_id == "smart-top-played":
+            name = "Top 50 Most Played"
+            comment = "Most streamed tracks across the library"
+            cursor = _db.tracks.find({"play_count": {"$gt": 0}}, {"_id": 0}).sort("play_count", -1).limit(50)
+            tracks = await cursor.to_list(50)
+        elif smart_id == "smart-recently-added":
+            name = "Recently Added"
+            comment = "Latest 50 tracks indexed into library"
+            cursor = _db.tracks.find({}, {"_id": 0}).sort("created_at", -1).limit(50)
+            tracks = await cursor.to_list(50)
+        elif smart_id == "smart-recently-played":
+            name = "Recently Played"
+            comment = "Recently streamed tracks"
+            cursor = _db.tracks.find({"last_played_at": {"$gt": 0}}, {"_id": 0}).sort("last_played_at", -1).limit(50)
+            tracks = await cursor.to_list(50)
+        elif smart_id == "smart-random-100":
+            name = "Random 100"
+            comment = "Dynamic randomized 100-track mix"
+            pipeline = [{"$sample": {"size": 100}}, {"$project": {"_id": 0}}]
+            tracks = await _db.tracks.aggregate(pipeline).to_list(100)
+        else:
+            return None
+
+        total_duration = sum(t.get("duration", 0) for t in tracks)
+        now = time.time()
+        return {
+            "id": smart_id,
+            "name": name,
+            "comment": comment,
+            "owner": "system",
+            "public": True,
+            "song_count": len(tracks),
+            "duration": total_duration,
+            "cover_art": f"pl-{smart_id}",
+            "created_at": now,
+            "updated_at": now,
+            "tracks": tracks,
+        }
+
+    # --- API Tokens & Per-User Quotas ---
+
+    @staticmethod
+    async def create_api_token(
+        name: str,
+        username: str = "admin",
+        daily_limit_gb: float = 0.0,
+        monthly_limit_gb: float = 0.0,
+        expires_at: Optional[float] = None,
+        is_admin: bool = False,
+    ) -> Dict[str, Any]:
+        import secrets
+        token_str = secrets.token_hex(16)
+        now = time.time()
+        doc = {
+            "token": token_str,
+            "name": name.strip() or f"User-{token_str[:6]}",
+            "username": username.lower().strip(),
+            "daily_limit_gb": float(daily_limit_gb or 0.0),
+            "monthly_limit_gb": float(monthly_limit_gb or 0.0),
+            "expires_at": float(expires_at) if expires_at else None,
+            "is_admin": bool(is_admin),
+            "is_active": True,
+            "created_at": now,
+            "updated_at": now,
+            "usage": {
+                "daily_bytes": 0,
+                "monthly_bytes": 0,
+                "total_bytes": 0,
+                "last_daily_reset": now,
+                "last_monthly_reset": now,
+            },
+        }
+        await _db.api_tokens.insert_one(doc)
+        doc.pop("_id", None)
+        return doc
+
+    @staticmethod
+    async def get_api_tokens() -> List[Dict[str, Any]]:
+        cursor = _db.api_tokens.find({}, {"_id": 0}).sort("created_at", -1)
+        return await cursor.to_list(200)
+
+    @staticmethod
+    async def get_api_token(token_str: str) -> Optional[Dict[str, Any]]:
+        if not token_str:
+            return None
+        return await _db.api_tokens.find_one({"token": token_str.strip()}, {"_id": 0})
+
+    @staticmethod
+    async def delete_api_token(token_str: str) -> bool:
+        res = await _db.api_tokens.delete_one({"token": token_str.strip()})
+        return res.deleted_count > 0
+
+    @staticmethod
+    async def update_api_token(token_str: str, updates: Dict[str, Any]) -> bool:
+        clean = {k: v for k, v in updates.items() if k not in ("_id", "token")}
+        clean["updated_at"] = time.time()
+        res = await _db.api_tokens.update_one({"token": token_str.strip()}, {"$set": clean})
+        return res.matched_count > 0
+
+    @staticmethod
+    async def record_token_usage(token_str: str, bytes_streamed: int) -> None:
+        if not token_str or bytes_streamed <= 0:
+            return
+        now = time.time()
+        tok = await _db.api_tokens.find_one({"token": token_str})
+        if not tok:
+            return
+
+        usage = tok.get("usage", {})
+        last_daily = usage.get("last_daily_reset", 0)
+        last_monthly = usage.get("last_monthly_reset", 0)
+
+        # Check day reset (86400s)
+        daily_bytes = usage.get("daily_bytes", 0)
+        if now - last_daily > 86400:
+            daily_bytes = 0
+            last_daily = now
+
+        # Check month reset (30 days ~ 2592000s)
+        monthly_bytes = usage.get("monthly_bytes", 0)
+        if now - last_monthly > 2592000:
+            monthly_bytes = 0
+            last_monthly = now
+
+        daily_bytes += bytes_streamed
+        monthly_bytes += bytes_streamed
+        total_bytes = usage.get("total_bytes", 0) + bytes_streamed
+
+        await _db.api_tokens.update_one(
+            {"token": token_str},
+            {"$set": {
+                "usage": {
+                    "daily_bytes": daily_bytes,
+                    "monthly_bytes": monthly_bytes,
+                    "total_bytes": total_bytes,
+                    "last_daily_reset": last_daily,
+                    "last_monthly_reset": last_monthly,
+                },
+                "last_active": now,
+            }}
+        )
+
+    @staticmethod
+    async def verify_token_access(token_str: str) -> Dict[str, Any]:
+        """Verify token validity, expiration, and daily/monthly quotas."""
+        tok = await MusicDB.get_api_token(token_str)
+        if not tok or not tok.get("is_active", True):
+            return {"valid": False, "reason": "invalid_token"}
+
+        if tok.get("is_admin"):
+            return {"valid": True, "token": tok}
+
+        now = time.time()
+        if tok.get("expires_at") and now > tok["expires_at"]:
+            return {"valid": False, "reason": "expired", "token": tok}
+
+        usage = tok.get("usage", {})
+        daily_limit = tok.get("daily_limit_gb", 0.0)
+        if daily_limit > 0:
+            daily_gb = usage.get("daily_bytes", 0) / (1024 ** 3)
+            if daily_gb >= daily_limit:
+                return {"valid": False, "reason": "daily_limit_exceeded", "token": tok}
+
+        monthly_limit = tok.get("monthly_limit_gb", 0.0)
+        if monthly_limit > 0:
+            monthly_gb = usage.get("monthly_bytes", 0) / (1024 ** 3)
+            if monthly_gb >= monthly_limit:
+                return {"valid": False, "reason": "monthly_limit_exceeded", "token": tok}
+
+        return {"valid": True, "token": tok}
+
+    # --- Home Feed Aggregator ---
+
+    @staticmethod
+    async def get_home_feed() -> Dict[str, Any]:
+        """Aggregate data for the modern homepage."""
+        recently_added = await _db.tracks.find({}, {"_id": 0}).sort("created_at", -1).limit(12).to_list(12)
+        top_albums = await _db.albums.find({}, {"_id": 0}).sort("created_at", -1).limit(8).to_list(8)
+        for alb in top_albums:
+            alb["song_count"] = len(alb.get("tracks", []))
+
+        popular_artists = await _db.artists.find({}, {"_id": 0}).limit(8).to_list(8)
+        for art in popular_artists:
+            art["album_count"] = len(art.get("albums", []))
+
+        top_tracks = await _db.tracks.find({"play_count": {"$gt": 0}}, {"_id": 0}).sort("play_count", -1).limit(10).to_list(10)
+        if not top_tracks:
+            top_tracks = await _db.tracks.find({}, {"_id": 0}).limit(10).to_list(10)
+
+        flac_showcase = await _db.tracks.find(
+            {"suffix": {"$regex": "^flac$", "$options": "i"}},
+            {"_id": 0}
+        ).sort("updated_at", -1).limit(10).to_list(10)
+
+        stats = await MusicDB.get_stats()
+
+        return {
+            "recently_added": recently_added,
+            "top_albums": top_albums,
+            "popular_artists": popular_artists,
+            "top_tracks": top_tracks,
+            "flac_showcase": flac_showcase,
+            "stats": stats,
         }
