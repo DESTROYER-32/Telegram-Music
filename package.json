@@ -1,0 +1,12 @@
+{
+  "name": "telegram-music",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Telegram Cloud Music Server with OpenSubsonic and Web Player",
+  "scripts": {
+    "build:css": "tailwindcss --content \"./Backend/web/templates/**/*.html,./Backend/web/static/js/**/*.js\" --minify -o Backend/web/static/css/tailwind.min.css"
+  },
+  "devDependencies": {
+    "tailwindcss": "^3.4.16"
+  }
+}

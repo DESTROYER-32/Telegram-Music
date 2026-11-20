@@ -1,7 +1,7 @@
 import os
 from typing import Optional
 from fastapi import APIRouter, Depends, Form, Header, HTTPException, Query, Request, Response
-from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, StreamingResponse
 from fastapi.templating import Jinja2Templates
 
 from Backend.config import Config
@@ -115,6 +115,22 @@ async def require_admin(request: Request):
 api_router = APIRouter(dependencies=[Depends(require_session)])
 admin_api_router = APIRouter(dependencies=[Depends(require_admin)])
 stream_api_router = APIRouter(dependencies=[Depends(require_stream_access)])
+
+
+@web_router.api_route("/favicon.ico", methods=["GET", "HEAD"], include_in_schema=False)
+async def favicon_ico():
+    path = os.path.join(os.path.dirname(__file__), "static", "favicon.ico")
+    if os.path.exists(path):
+        return FileResponse(path, media_type="image/x-icon")
+    return Response(status_code=204)
+
+
+@web_router.api_route("/favicon.svg", methods=["GET", "HEAD"], include_in_schema=False)
+async def favicon_svg():
+    path = os.path.join(os.path.dirname(__file__), "static", "favicon.svg")
+    if os.path.exists(path):
+        return FileResponse(path, media_type="image/svg+xml")
+    return Response(status_code=204)
 
 
 @web_router.get("/login", response_class=HTMLResponse)
