@@ -93,12 +93,15 @@ async def scan_command_handler(client: Client, message: Message):
     LOGGER.info(f"Received /scan from owner: {user_id}")
     from Backend.telegram.scanner import scan_manager
     channels = await MusicDB.get_channels()
-    if not channels and not Config.MUSIC_CHANNELS:
+    if channels:
+        cids = {ch["channel_id"] for ch in channels if ch.get("is_active", True)}
+    else:
+        cids = set(Config.MUSIC_CHANNELS)
+
+    if not cids:
         return await message.reply_text("❌ No channels configured.")
 
     await message.reply_text("🔄 <b>Starting background scan on configured channels...</b>", parse_mode=enums.ParseMode.HTML)
-    cids = {ch["channel_id"] for ch in channels if ch.get("is_active", True)}
-    cids.update(Config.MUSIC_CHANNELS)
     for cid in cids:
         asyncio.create_task(scan_manager.start_scan(cid, resume=True))
 
@@ -164,8 +167,10 @@ async def callback_query_handler(client: Client, query: CallbackQuery):
         await query.answer("Starting channel scan in background...", show_alert=True)
         from Backend.telegram.scanner import scan_manager
         channels = await MusicDB.get_channels()
-        cids = {ch["channel_id"] for ch in channels if ch.get("is_active", True)}
-        cids.update(Config.MUSIC_CHANNELS)
+        if channels:
+            cids = {ch["channel_id"] for ch in channels if ch.get("is_active", True)}
+        else:
+            cids = set(Config.MUSIC_CHANNELS)
         for cid in cids:
             asyncio.create_task(scan_manager.start_scan(cid, resume=True))
 
@@ -183,6 +188,29 @@ async def callback_query_handler(client: Client, query: CallbackQuery):
             text,
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("🔙 Back", callback_data="cb_back")]
+            ]),
+            parse_mode=enums.ParseMode.HTML,
+        )
+
+    elif data == "cb_exec_cleardb":
+        if not is_owner(user_id):
+            return await query.answer("Access denied.", show_alert=True)
+        await query.answer("Wiping scan database...", show_alert=False)
+        from Backend.telegram.scanner import scan_manager
+        scan_manager.reset_all_progress()
+        res = await MusicDB.clear_scan_database()
+        text = (
+            "✅ <b>Scan Database Cleared!</b>\n\n"
+            f"• Tracks Removed: <code>{res.get('deleted_tracks', 0)}</code>\n"
+            f"• Albums Removed: <code>{res.get('deleted_albums', 0)}</code>\n"
+            f"• Artists Removed: <code>{res.get('deleted_artists', 0)}</code>\n\n"
+            "You can now trigger /scan to start indexing from scratch."
+        )
+        await query.message.edit_text(
+            text,
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("🔄 Start Scan Now", callback_data="cb_scan")],
+                [InlineKeyboardButton("🔙 Main Menu", callback_data="cb_back")],
             ]),
             parse_mode=enums.ParseMode.HTML,
         )
@@ -205,6 +233,31 @@ async def callback_query_handler(client: Client, query: CallbackQuery):
             parse_mode=enums.ParseMode.HTML,
             disable_web_page_preview=True,
         )
+
+
+@Client.on_message(filters.command(["cleardb", "clear_database"]) & filters.private, group=10)
+async def clear_db_command_handler(client: Client, message: Message):
+    user_id = message.from_user.id if message.from_user else None
+    if not is_owner(user_id):
+        return await message.reply_text("⛔ <b>Access Denied:</b> Owner privileges required.", parse_mode=enums.ParseMode.HTML)
+
+    stats = await MusicDB.get_stats()
+    text = (
+        "⚠️ <b>Confirm Database Wipe</b>\n\n"
+        f"This will permanently delete:\n"
+        f"• <b>{stats.get('tracks', 0)}</b> tracks\n"
+        f"• <b>{stats.get('albums', 0)}</b> albums\n"
+        f"• <b>{stats.get('artists', 0)}</b> artists\n\n"
+        "Your channels, user accounts, and bot credentials will be kept intact.\n\n"
+        "Are you sure you want to proceed?"
+    )
+    markup = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("🗑️ Yes, Clear Database", callback_data="cb_exec_cleardb"),
+            InlineKeyboardButton("❌ Cancel", callback_data="cb_back"),
+        ]
+    ])
+    await message.reply_text(text, reply_markup=markup, parse_mode=enums.ParseMode.HTML)
 
 
 @Client.on_message(filters.command(["token", "subscribe", "myplan"]) & filters.private, group=10)
@@ -260,6 +313,7 @@ def register_bot_handlers(bot: Client):
     bot.add_handler(MessageHandler(start_handler, filters.command(["start", "help"]) & filters.private))
     bot.add_handler(MessageHandler(stats_handler, filters.command("stats") & filters.private))
     bot.add_handler(MessageHandler(scan_command_handler, filters.command("scan") & filters.private))
+    bot.add_handler(MessageHandler(clear_db_command_handler, filters.command(["cleardb", "clear_database"]) & filters.private))
     bot.add_handler(MessageHandler(user_token_handler, filters.command(["token", "subscribe", "myplan"]) & filters.private))
     bot.add_handler(MessageHandler(direct_audio_upload_handler, filters.private & (filters.audio | filters.document)))
     bot.add_handler(CallbackQueryHandler(callback_query_handler))

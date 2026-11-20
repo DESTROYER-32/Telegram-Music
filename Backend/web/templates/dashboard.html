@@ -22,6 +22,10 @@
         <i class="fa-solid fa-rotate text-purple-400"></i>
         <span id="scan-btn-text">Rescan Library</span>
       </button>
+      <button onclick="confirmClearScanDatabase()" class="btn-ghost px-3.5 py-2 text-xs text-rose-400 hover:text-rose-300 hover:border-rose-500/40" title="Wipe all indexed media and reset scan cursors">
+        <i class="fa-solid fa-trash-can text-rose-400"></i>
+        <span>Clear Database</span>
+      </button>
       <a href="/player" class="btn-primary px-5 py-2 text-xs shadow-lg shadow-purple-500/20">
         <i class="fa-solid fa-play text-xs"></i>
         <span>Launch Player</span>
@@ -79,6 +83,33 @@
       </div>
       <div class="text-2xl font-bold text-white mt-2 font-mono" id="stat-streamed-today">0 MB</div>
       <p class="text-[11px] text-zinc-500 mt-1" id="stat-today-plays">0 playback sessions</p>
+    </div>
+  </div>
+
+  <!-- Monitored Telegram Channels Section -->
+  <div class="glass-panel p-6 bg-zinc-900/40 border border-zinc-800 space-y-4">
+    <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+      <div>
+        <h2 class="text-base font-bold text-white flex items-center space-x-2">
+          <i class="fa-solid fa-tower-broadcast text-purple-400"></i>
+          <span>Monitored Telegram Channels</span>
+        </h2>
+        <p class="text-xs text-zinc-400 mt-0.5">Source channels monitored for live audio uploads and background library indexing.</p>
+      </div>
+      <div class="flex items-center space-x-3">
+        <button onclick="loadDashboardChannels()" class="btn-ghost px-3 py-1.5 text-xs text-zinc-300" title="Refresh channels">
+          <i class="fa-solid fa-rotate"></i>
+          <span>Refresh</span>
+        </button>
+        <button onclick="openDashAddChannelModal()" class="btn-primary px-3.5 py-1.5 text-xs">
+          <i class="fa-solid fa-plus text-[10px]"></i>
+          <span>Add Channel</span>
+        </button>
+      </div>
+    </div>
+
+    <div id="dashboard-channels-list" class="space-y-3 pt-2">
+      <div class="p-6 text-center text-xs text-zinc-500">Loading channels...</div>
     </div>
   </div>
 
@@ -247,6 +278,46 @@
 
 </div>
 
+<!-- Dashboard Add Channel Modal -->
+<div id="dash-add-channel-modal" class="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4 hidden">
+  <div class="w-full max-w-md glass-panel p-6 bg-zinc-900 border border-zinc-700 shadow-2xl space-y-4">
+    <div class="flex items-center justify-between pb-2 border-b border-zinc-800">
+      <h3 class="text-sm font-bold text-white flex items-center space-x-2">
+        <i class="fa-solid fa-folder-plus text-purple-400"></i>
+        <span>Add Monitored Channel</span>
+      </h3>
+      <button onclick="closeDashAddChannelModal()" class="text-zinc-500 hover:text-white text-xs">
+        <i class="fa-solid fa-xmark"></i>
+      </button>
+    </div>
+
+    <div class="space-y-3 text-xs">
+      <div>
+        <label class="label-caps block mb-1">Channel ID, @Username, or Link (Required)</label>
+        <input type="text" id="dash-modal-channel-id" class="field px-3 py-2 text-xs font-mono" placeholder="@channel_username or -1001737335544">
+        <p class="text-[10px] text-zinc-500 mt-1">Make sure the bot (@HydroFlacBot) is added as an Administrator to this channel.</p>
+      </div>
+
+      <div>
+        <label class="label-caps block mb-1">Friendly Label / Title (Optional)</label>
+        <input type="text" id="dash-modal-channel-title" class="field px-3 py-2 text-xs" placeholder="Auto-detected from Telegram if blank">
+      </div>
+
+      <div class="flex items-center space-x-2 pt-1">
+        <input type="checkbox" id="dash-modal-channel-scan-now" class="rounded bg-zinc-800 border-zinc-700 text-purple-600 focus:ring-purple-500" checked>
+        <label for="dash-modal-channel-scan-now" class="text-xs text-zinc-300 cursor-pointer">Start background scan immediately upon addition</label>
+      </div>
+    </div>
+
+    <div class="flex items-center justify-end space-x-2 pt-2">
+      <button onclick="closeDashAddChannelModal()" class="btn-ghost px-4 py-2 text-xs">Cancel</button>
+      <button onclick="submitDashAddChannel()" class="btn-primary px-4 py-2 text-xs">
+        <i class="fa-solid fa-plus text-[10px] mr-1"></i> Add Channel
+      </button>
+    </div>
+  </div>
+</div>
+
 <!-- Mini Floating Audio Player -->
 <div id="mini-player" class="fixed bottom-0 left-0 right-0 h-20 bg-zinc-900/95 backdrop-blur-xl border-t border-zinc-800 px-6 hidden items-center justify-between z-50">
   <div class="flex items-center space-x-3 w-1/3">
@@ -308,6 +379,23 @@ async function triggerScan() {
     alert("Error starting scan: " + e);
   } finally {
     btn.textContent = "Rescan Library";
+  }
+}
+
+async function confirmClearScanDatabase() {
+  const promptText = prompt("⚠️ WARNING: This will permanently wipe all indexed tracks, albums, artists, and scan cursors from MongoDB!\n\nYour users, access tokens, and channel list will be kept intact.\n\nType 'CLEAR' below to confirm:");
+  if (promptText !== "CLEAR") {
+    if (promptText !== null) alert("Confirmation phrase did not match. Operation cancelled.");
+    return;
+  }
+
+  try {
+    const res = await fetch("/api/scan/clear", { method: "POST" });
+    const data = await res.json();
+    alert(`Scan database cleared successfully!\n\nDeleted:\n• ${data.deleted_tracks || 0} tracks\n• ${data.deleted_albums || 0} albums\n• ${data.deleted_artists || 0} artists`);
+    window.location.reload();
+  } catch(e) {
+    alert("Error clearing scan database: " + e);
   }
 }
 
@@ -635,11 +723,193 @@ pBarBg.addEventListener("click", (e) => {
   if (audio.duration) audio.currentTime = pos * audio.duration;
 });
 
+// Channel Management functions
+let channelPollingActive = false;
+
+async function loadDashboardChannels() {
+  const container = document.getElementById("dashboard-channels-list");
+  if (!container) return;
+  try {
+    const res = await fetch("/api/channels");
+    const channels = await res.json();
+    if (!channels.length) {
+      container.innerHTML = `
+        <div class="p-6 text-center text-xs text-zinc-500 bg-zinc-950/40 rounded-xl border border-zinc-800/60">
+          No channels configured. Click <b>Add Channel</b> above to monitor a Telegram music source.
+        </div>`;
+      return;
+    }
+
+    container.innerHTML = channels.map(ch => {
+      const prog = ch.scan_progress || {};
+      const status = prog.status || ch.scan_status || "idle";
+      const isScanning = status === "scanning";
+      const isPaused = status === "paused";
+      const pct = prog.percent !== undefined ? prog.percent : (ch.scan_progress_percent || 0);
+
+      let badgeColor = "bg-zinc-800 text-zinc-400 border border-zinc-700";
+      if (status === "scanning") badgeColor = "bg-purple-500/20 text-purple-300 border border-purple-500/40 animate-pulse";
+      else if (status === "paused") badgeColor = "bg-amber-500/20 text-amber-300 border border-amber-500/40";
+      else if (status === "completed") badgeColor = "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40";
+      else if (status === "floodwait") badgeColor = "bg-rose-500/20 text-rose-300 border border-rose-500/40";
+
+      const usernameDisplay = ch.username ? `<a href="https://t.me/${ch.username}" target="_blank" class="text-purple-400 hover:underline">@${escapeHtml(ch.username)}</a>` : '';
+
+      return `
+        <div class="glass-panel p-4 bg-zinc-950/60 border border-zinc-800/80 rounded-xl space-y-3">
+          <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div>
+              <div class="flex items-center space-x-2">
+                <span class="font-bold text-white text-sm">${escapeHtml(ch.title || 'Channel')}</span>
+                ${usernameDisplay}
+              </div>
+              <div class="text-[11px] font-mono text-zinc-500 mt-0.5">ID: ${ch.channel_id}</div>
+            </div>
+
+            <div class="flex items-center space-x-2">
+              <span class="text-[10px] font-mono px-2 py-0.5 rounded-full ${badgeColor}">
+                ${status.toUpperCase()}
+              </span>
+              <span class="text-[10px] font-mono text-zinc-400 bg-zinc-900 px-2 py-0.5 rounded border border-zinc-800">
+                ${ch.total_tracks || 0} tracks
+              </span>
+            </div>
+          </div>
+
+          <!-- Progress Bar -->
+          <div class="space-y-1">
+            <div class="flex justify-between text-[10px] font-mono text-zinc-400">
+              <span>Progress: ${pct}%</span>
+              <span>Msg ID: ${prog.current_id || ch.last_scanned_id || 0} / ${prog.latest_id || ch.latest_msg_id || 'Auto'}</span>
+            </div>
+            <div class="w-full h-1.5 bg-zinc-800 rounded-full overflow-hidden">
+              <div class="h-full bg-purple-500 transition-all duration-300 ${isScanning ? 'animate-pulse' : ''}" style="width: ${pct}%"></div>
+            </div>
+          </div>
+
+          <!-- Controls -->
+          <div class="flex items-center justify-between pt-2 border-t border-zinc-900 text-xs">
+            <div class="flex items-center space-x-2">
+              ${isScanning ? `
+                <button onclick="dashPauseScan(${ch.channel_id})" class="btn-ghost px-2.5 py-1 text-[11px] text-amber-300 hover:text-amber-200">
+                  <i class="fa-solid fa-pause text-[10px]"></i><span>Pause</span>
+                </button>
+                <button onclick="dashCancelScan(${ch.channel_id})" class="btn-ghost px-2.5 py-1 text-[11px] text-red-400 hover:text-red-300">
+                  <i class="fa-solid fa-stop text-[10px]"></i><span>Cancel</span>
+                </button>
+              ` : `
+                <button onclick="dashStartScan(${ch.channel_id})" class="btn-ghost px-2.5 py-1 text-[11px] text-purple-300 hover:text-purple-200">
+                  <i class="fa-solid fa-play text-[10px]"></i><span>${isPaused ? 'Resume' : 'Scan'}</span>
+                </button>
+                <button onclick="dashClearChannel(${ch.channel_id})" class="btn-ghost px-2.5 py-1 text-[11px] text-rose-400 hover:text-rose-300 hover:border-rose-500/40" title="Wipe scanned tracks and reset cursor for this channel">
+                  <i class="fa-solid fa-eraser text-[10px]"></i><span>Clear Data</span>
+                </button>
+              `}
+            </div>
+
+            <button onclick="dashDeleteChannel(${ch.channel_id})" class="text-zinc-500 hover:text-rose-400 transition text-[11px]" title="Remove Channel">
+              <i class="fa-solid fa-trash-can mr-1"></i><span>Remove</span>
+            </button>
+          </div>
+        </div>
+      `;
+    }).join("");
+  } catch (e) {
+    container.innerHTML = `<div class="p-4 text-xs text-red-400">Error loading channels: ${e}</div>`;
+  }
+}
+
+function openDashAddChannelModal() {
+  document.getElementById("dash-add-channel-modal").classList.remove("hidden");
+}
+
+function closeDashAddChannelModal() {
+  document.getElementById("dash-add-channel-modal").classList.add("hidden");
+}
+
+async function submitDashAddChannel() {
+  const cid = document.getElementById("dash-modal-channel-id").value.trim();
+  const title = document.getElementById("dash-modal-channel-title").value.trim();
+  const scanNow = document.getElementById("dash-modal-channel-scan-now")?.checked ?? true;
+
+  if (!cid) return alert("Channel ID, @username, or invite link is required");
+
+  try {
+    const res = await fetch("/api/channels", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ channel_id: cid, title, start_scan: scanNow }),
+    });
+    if (!res.ok) {
+      const err = await res.json();
+      return alert(err.detail || "Failed to add channel");
+    }
+    closeDashAddChannelModal();
+    document.getElementById("dash-modal-channel-id").value = "";
+    document.getElementById("dash-modal-channel-title").value = "";
+    loadDashboardChannels();
+  } catch (e) {
+    alert("Error adding channel: " + e);
+  }
+}
+
+async function dashStartScan(cid) {
+  await fetch(`/api/channels/${cid}/scan`, { method: "POST" });
+  loadDashboardChannels();
+}
+
+async function dashPauseScan(cid) {
+  await fetch(`/api/channels/${cid}/pause`, { method: "POST" });
+  loadDashboardChannels();
+}
+
+async function dashCancelScan(cid) {
+  await fetch(`/api/channels/${cid}/cancel`, { method: "POST" });
+  loadDashboardChannels();
+}
+
+async function dashClearChannel(cid) {
+  if (!confirm(`Are you sure you want to clear all scanned tracks for channel ${cid} and reset its scan cursor to 0?\n\nThis will remove indexed tracks for this channel so you can re-index fresh.`)) return;
+  try {
+    const res = await fetch(`/api/channels/${cid}/clear`, { method: "POST" });
+    const data = await res.json();
+    alert(`Channel cleared! ${data.deleted_tracks || 0} tracks removed.`);
+    loadDashboardChannels();
+  } catch (e) {
+    alert("Error clearing channel: " + e);
+  }
+}
+
+async function dashDeleteChannel(cid) {
+  if (!confirm(`Are you sure you want to remove channel ${cid} from monitoring?\n\nThis will stop any active scan, delete its indexed tracks, and remove it from the database.`)) return;
+  try {
+    const res = await fetch(`/api/channels/${cid}`, { method: "DELETE" });
+    if (!res.ok) {
+      const err = await res.json();
+      return alert(err.detail || "Failed to remove channel");
+    }
+    loadDashboardChannels();
+  } catch (e) {
+    alert("Error removing channel: " + e);
+  }
+}
+
 // Initial boot
 const urlDisplay = document.getElementById("subsonic-url-display");
 if (urlDisplay) urlDisplay.textContent = window.location.origin;
 loadRecent();
+loadDashboardChannels();
 pollStreamMonitor();
 setInterval(pollStreamMonitor, 2500);
+setInterval(async () => {
+  try {
+    const res = await fetch("/api/channels/scan_status");
+    const statusMap = await res.json();
+    const hasActive = Object.values(statusMap).some(s => s.status === "scanning");
+    if (hasActive) {
+      loadDashboardChannels();
+    }
+  } catch (_) {}
+}, 3000);
 </script>
 {% endblock %}

@@ -111,6 +111,26 @@
     </div>
   </div>
 
+  <!-- Danger Zone: Database & Library Maintenance -->
+  <div class="glass-panel p-6 bg-rose-950/20 border border-rose-900/40 space-y-4">
+    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+      <div>
+        <h2 class="text-sm font-bold text-rose-400 uppercase tracking-wider flex items-center space-x-2">
+          <i class="fa-solid fa-triangle-exclamation"></i>
+          <span>Database & Library Maintenance</span>
+        </h2>
+        <p class="text-xs text-zinc-400 mt-1">Clear all indexed tracks, albums, artists, and scan cursors from the database. Preserves your channels, user accounts, and bot credentials.</p>
+      </div>
+
+      <div class="flex items-center space-x-3 shrink-0">
+        <button onclick="confirmClearScanDatabase()" class="px-4 py-2 text-xs font-semibold rounded-lg bg-rose-600/30 text-rose-200 border border-rose-500/50 hover:bg-rose-600 hover:text-white transition flex items-center space-x-2 shadow-lg shadow-rose-950/50">
+          <i class="fa-solid fa-trash-can"></i>
+          <span>Clear Scan Database</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
 </div>
 
 <!-- Add Channel Modal -->
@@ -128,19 +148,19 @@
 
     <div class="space-y-3 text-xs">
       <div>
-        <label class="label-caps block mb-1">Channel ID (Required)</label>
-        <input type="text" id="modal-channel-id" class="field px-3 py-2 text-xs font-mono" placeholder="EXAMPLE_CHANNEL_ID">
-        <p class="text-[10px] text-zinc-500 mt-1">Make sure @HydroFlacBot is added as an Administrator to this channel.</p>
+        <label class="label-caps block mb-1">Channel ID, @Username, or Link (Required)</label>
+        <input type="text" id="modal-channel-id" class="field px-3 py-2 text-xs font-mono" placeholder="@channel_username or -1001737335544">
+        <p class="text-[10px] text-zinc-500 mt-1">Make sure the bot (@HydroFlacBot) is added as an Administrator to this channel.</p>
       </div>
 
       <div>
-        <label class="label-caps block mb-1">Friendly Label / Title</label>
-        <input type="text" id="modal-channel-title" class="field px-3 py-2 text-xs" placeholder="e.g. Master FLAC Vault">
+        <label class="label-caps block mb-1">Friendly Label / Title (Optional)</label>
+        <input type="text" id="modal-channel-title" class="field px-3 py-2 text-xs" placeholder="Auto-detected from Telegram if left blank">
       </div>
 
-      <div>
-        <label class="label-caps block mb-1">Channel Username (Optional)</label>
-        <input type="text" id="modal-channel-username" class="field px-3 py-2 text-xs font-mono" placeholder="@channel_username">
+      <div class="flex items-center space-x-2 pt-1">
+        <input type="checkbox" id="modal-channel-scan-now" class="rounded bg-zinc-800 border-zinc-700 text-purple-600 focus:ring-purple-500" checked>
+        <label for="modal-channel-scan-now" class="text-xs text-zinc-300 cursor-pointer">Start background scan immediately upon addition</label>
       </div>
     </div>
 
@@ -234,11 +254,14 @@ async function loadChannels() {
                 <button onclick="startScan(${ch.channel_id})" class="btn-ghost px-2.5 py-1 text-[11px] text-purple-300 hover:text-purple-200">
                   <i class="fa-solid fa-play text-[10px]"></i><span>${isPaused ? 'Resume' : 'Scan'}</span>
                 </button>
+                <button onclick="clearChannelData(${ch.channel_id})" class="btn-ghost px-2.5 py-1 text-[11px] text-rose-400 hover:text-rose-300 hover:border-rose-500/40" title="Wipe scanned tracks and reset cursor for this channel">
+                  <i class="fa-solid fa-eraser text-[10px]"></i><span>Clear Data</span>
+                </button>
               `}
             </div>
 
             <button onclick="deleteChannel(${ch.channel_id})" class="text-zinc-500 hover:text-red-400 transition text-[11px]" title="Remove Channel">
-              <i class="fa-solid fa-trash-can"></i>
+              <i class="fa-solid fa-trash-can mr-1"></i><span>Delete</span>
             </button>
           </div>
         </div>
@@ -355,6 +378,35 @@ async function deleteChannel(cid) {
   loadChannels();
 }
 
+async function clearChannelData(cid) {
+  if (!confirm(`Are you sure you want to clear all scanned tracks for channel ${cid} and reset its scan cursor to 0?\n\nThis will remove indexed tracks for this channel so you can re-index fresh.`)) return;
+  try {
+    const res = await fetch(`/api/channels/${cid}/clear`, { method: "POST" });
+    const data = await res.json();
+    alert(`Channel cleared! ${data.deleted_tracks || 0} tracks removed.`);
+    loadChannels();
+  } catch (e) {
+    alert("Error clearing channel: " + e);
+  }
+}
+
+async function confirmClearScanDatabase() {
+  const promptText = prompt("⚠️ WARNING: This will permanently wipe all indexed tracks, albums, artists, and scan cursors from MongoDB!\n\nYour users, access tokens, and channel list will be kept intact.\n\nType 'CLEAR' below to confirm:");
+  if (promptText !== "CLEAR") {
+    if (promptText !== null) alert("Confirmation phrase did not match. Operation cancelled.");
+    return;
+  }
+
+  try {
+    const res = await fetch("/api/scan/clear", { method: "POST" });
+    const data = await res.json();
+    alert(`Scan database cleared successfully!\n\nDeleted:\n• ${data.deleted_tracks || 0} tracks\n• ${data.deleted_albums || 0} albums\n• ${data.deleted_artists || 0} artists`);
+    loadChannels();
+  } catch (e) {
+    alert("Error clearing scan database: " + e);
+  }
+}
+
 function openAddChannelModal() {
   document.getElementById("add-channel-modal").classList.remove("hidden");
 }
@@ -366,15 +418,15 @@ function closeAddChannelModal() {
 async function submitAddChannel() {
   const cid = document.getElementById("modal-channel-id").value.trim();
   const title = document.getElementById("modal-channel-title").value.trim();
-  const username = document.getElementById("modal-channel-username").value.trim().replace("@", "");
+  const scanNow = document.getElementById("modal-channel-scan-now")?.checked ?? true;
 
-  if (!cid) return alert("Channel ID is required");
+  if (!cid) return alert("Channel ID, @username, or invite link is required");
 
   try {
     const res = await fetch("/api/channels", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ channel_id: cid, title, username }),
+      body: JSON.stringify({ channel_id: cid, title, start_scan: scanNow }),
     });
     if (!res.ok) {
       const err = await res.json();
@@ -383,7 +435,6 @@ async function submitAddChannel() {
     closeAddChannelModal();
     document.getElementById("modal-channel-id").value = "";
     document.getElementById("modal-channel-title").value = "";
-    document.getElementById("modal-channel-username").value = "";
     loadChannels();
   } catch (e) {
     alert("Error adding channel: " + e);

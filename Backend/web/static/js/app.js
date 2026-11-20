@@ -73,30 +73,102 @@ document.addEventListener("DOMContentLoaded", () => {
     return `${m}:${s < 10 ? "0" : ""}${s}`;
   }
 
-  // --- Reliable Web Audio API Engine ---
-  let audioCtx = null;
-  let gainNode = null;
-  let sourceNode = null;
-  let audioCtxInitAttempted = false;
+  // --- Native ReplayGain & Volume Engine ---
+  let userVolume = 1.0;
 
-  function safeResumeAudioContext() {
-    if (!audioCtx && !audioCtxInitAttempted) {
-      audioCtxInitAttempted = true;
-      try {
-        const AudioContext = window.AudioContext || window.webkitAudioContext;
-        if (AudioContext) {
-          audioCtx = new AudioContext();
-          gainNode = audioCtx.createGain();
-          sourceNode = audioCtx.createMediaElementSource(audio);
-          sourceNode.connect(gainNode);
-          gainNode.connect(audioCtx.destination);
-        }
-      } catch (err) {
-        console.warn("Web Audio API routing bypassed:", err);
-      }
+  function updateEffectiveVolume(track) {
+    let baseVol = userVolume;
+    if (volSlider) {
+      const v = parseFloat(volSlider.value);
+      if (!isNaN(v)) baseVol = v;
     }
-    if (audioCtx && audioCtx.state === "suspended") {
-      audioCtx.resume().catch((e) => console.debug("AudioContext resume:", e));
+    userVolume = baseVol;
+
+    let mult = 1.0;
+    if (track && track.replaygain_track_gain != null) {
+      mult = Math.min(2.0, Math.max(0.2, Math.pow(10, track.replaygain_track_gain / 20)));
+    }
+    audio.volume = Math.max(0, Math.min(1.0, baseVol * mult));
+  }
+
+  // --- LocalStorage Player State Keys ---
+  const STORAGE_KEY_QUEUE = "tgmusic_queue";
+  const STORAGE_KEY_INDEX = "tgmusic_current_index";
+  const STORAGE_KEY_POS = "tgmusic_playback_pos";
+  const STORAGE_KEY_TRACK = "tgmusic_current_track";
+  const STORAGE_KEY_VOLUME = "tgmusic_volume";
+
+  function savePlayerState() {
+    try {
+      if (queue && queue.length) {
+        localStorage.setItem(STORAGE_KEY_QUEUE, JSON.stringify(queue.slice(0, 150)));
+      }
+      localStorage.setItem(STORAGE_KEY_INDEX, String(currentIndex));
+      if (currentIndex >= 0 && queue[currentIndex]) {
+        localStorage.setItem(STORAGE_KEY_TRACK, JSON.stringify(queue[currentIndex]));
+      }
+      if (audio && !isNaN(audio.currentTime) && audio.currentTime > 0) {
+        localStorage.setItem(STORAGE_KEY_POS, String(Math.floor(audio.currentTime)));
+      }
+      if (volSlider) {
+        localStorage.setItem(STORAGE_KEY_VOLUME, volSlider.value);
+      }
+    } catch (_) {}
+  }
+
+  function restorePlayerState() {
+    try {
+      const savedQueue = localStorage.getItem(STORAGE_KEY_QUEUE);
+      const savedIdx = localStorage.getItem(STORAGE_KEY_INDEX);
+      const savedPos = localStorage.getItem(STORAGE_KEY_POS);
+      const savedTrack = localStorage.getItem(STORAGE_KEY_TRACK);
+      const savedVol = localStorage.getItem(STORAGE_KEY_VOLUME);
+
+      if (savedVol !== null && volSlider) {
+        const v = parseFloat(savedVol);
+        if (!isNaN(v) && v >= 0 && v <= 1) {
+          volSlider.value = v;
+          userVolume = v;
+          audio.volume = v;
+          if (volIcon) {
+            if (v === 0) volIcon.className = "fa-solid fa-volume-xmark";
+            else if (v < 0.5) volIcon.className = "fa-solid fa-volume-low";
+            else volIcon.className = "fa-solid fa-volume-high";
+          }
+        }
+      }
+
+      if (savedQueue) {
+        try {
+          queue = JSON.parse(savedQueue) || [];
+        } catch (_) {
+          queue = [];
+        }
+      }
+      if (!queue.length && savedTrack) {
+        try {
+          const t = JSON.parse(savedTrack);
+          if (t && t.id) queue = [t];
+        } catch (_) {}
+      }
+
+      const idx = savedIdx !== null ? parseInt(savedIdx, 10) : 0;
+      if (queue.length > 0 && idx >= 0 && idx < queue.length) {
+        // Restore last played track into player dock without autoplaying
+        window.setTrack(idx, false);
+
+        if (savedPos) {
+          const pos = parseFloat(savedPos);
+          if (!isNaN(pos) && pos > 0) {
+            audio.currentTime = pos;
+            if (timeCurrent) timeCurrent.textContent = fmtTime(pos);
+            drawWaveform();
+          }
+        }
+      }
+      renderQueue();
+    } catch (e) {
+      console.debug("Restore player state error:", e);
     }
   }
 
@@ -191,17 +263,8 @@ document.addEventListener("DOMContentLoaded", () => {
     currentIndex = idx;
     const t = queue[currentIndex];
 
-    // Safely resume Web Audio on user gesture
-    if (autoPlay) {
-      safeResumeAudioContext();
-    }
-
-    if (t.replaygain_track_gain != null && gainNode) {
-      const targetGain = Math.min(2.0, Math.max(0.2, Math.pow(10, t.replaygain_track_gain / 20)));
-      gainNode.gain.setValueAtTime(targetGain, audioCtx ? audioCtx.currentTime : 0);
-    } else if (gainNode) {
-      gainNode.gain.setValueAtTime(1.0, audioCtx ? audioCtx.currentTime : 0);
-    }
+    // Native ReplayGain volume adjustment
+    updateEffectiveVolume(t);
 
     // Direct stream endpoint
     audio.src = `/api/stream/${encodeURIComponent(t.id)}`;
@@ -243,6 +306,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
     renderQueue();
     loadTrackLyrics(t.id);
+    savePlayerState();
   };
 
   window.playTrackList = function(tracks, startIndex = 0) {
@@ -250,6 +314,7 @@ document.addEventListener("DOMContentLoaded", () => {
     queue = [...tracks];
     renderQueue();
     window.setTrack(startIndex, true);
+    savePlayerState();
   };
 
   // --- Like / Starred Functions ---
@@ -593,9 +658,59 @@ document.addEventListener("DOMContentLoaded", () => {
 
   window.setTrackFromList = function(list, index) {
     if (!list || index < 0 || index >= list.length) return;
+    const clickedTrack = list[index];
+
+    // If clicking on the exact track currently active in the player:
+    if (currentIndex >= 0 && queue[currentIndex] && queue[currentIndex].id === clickedTrack.id) {
+      if (audio.paused) {
+        audio.play().catch((e) => console.warn("Play error:", e));
+      } else {
+        audio.pause();
+      }
+      return;
+    }
+
+    // If clicked track is already in the current queue, jump to it without duplicating!
+    const existingQueueIdx = queue.findIndex((t) => t.id === clickedTrack.id);
+    if (existingQueueIdx !== -1) {
+      window.setTrack(existingQueueIdx, true);
+      return;
+    }
+
+    // Otherwise, replace queue with this list and play
     queue = [...list];
     renderQueue();
     window.setTrack(index, true);
+    savePlayerState();
+  };
+
+  window.playSingleTrack = function(track) {
+    if (!track) return;
+    if (currentIndex >= 0 && queue[currentIndex] && queue[currentIndex].id === track.id) {
+      if (audio.paused) audio.play().catch(() => {});
+      else audio.pause();
+      return;
+    }
+    const existingIdx = queue.findIndex((t) => t.id === track.id);
+    if (existingIdx !== -1) {
+      window.setTrack(existingIdx, true);
+      return;
+    }
+    queue.push(track);
+    renderQueue();
+    window.setTrack(queue.length - 1, true);
+    savePlayerState();
+  };
+
+  window.addTrackToQueue = function(track) {
+    if (!track) return;
+    const existingIdx = queue.findIndex((t) => t.id === track.id);
+    if (existingIdx !== -1) {
+      return;
+    }
+    queue.push(track);
+    renderQueue();
+    savePlayerState();
   };
 
   // --- Detail Views: Album, Artist, Playlist ---
@@ -960,12 +1075,21 @@ document.addEventListener("DOMContentLoaded", () => {
       vinylAssembly.classList.remove("playing");
       vinylAssembly.classList.add("paused");
     }
+    savePlayerState();
   });
 
+  let lastPosSaveTime = 0;
   audio.addEventListener("timeupdate", () => {
     if (timeCurrent) timeCurrent.textContent = fmtTime(audio.currentTime);
     drawWaveform();
     updateActiveLyric(audio.currentTime);
+
+    // Save playback position periodically (every 3 seconds) for instant restore on refresh
+    const now = Date.now();
+    if (now - lastPosSaveTime > 3000) {
+      lastPosSaveTime = now;
+      savePlayerState();
+    }
   });
 
   audio.addEventListener("loadedmetadata", () => {
@@ -973,6 +1097,7 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   audio.addEventListener("ended", () => {
+    savePlayerState();
     if (isRepeat) {
       audio.currentTime = 0;
       audio.play().catch(() => {});
@@ -988,7 +1113,6 @@ document.addEventListener("DOMContentLoaded", () => {
   // --- Controls Event Handlers ---
   if (playBtn) {
     playBtn.addEventListener("click", () => {
-      safeResumeAudioContext();
       if (!audio.src && queue.length > 0) {
         window.setTrack(0, true);
         return;
@@ -1049,12 +1173,14 @@ document.addEventListener("DOMContentLoaded", () => {
   if (volSlider) {
     volSlider.addEventListener("input", (e) => {
       const val = parseFloat(e.target.value);
-      audio.volume = val;
+      userVolume = val;
+      updateEffectiveVolume(currentIndex >= 0 ? queue[currentIndex] : null);
       if (volIcon) {
         if (val === 0) volIcon.className = "fa-solid fa-volume-xmark";
         else if (val < 0.5) volIcon.className = "fa-solid fa-volume-low";
         else volIcon.className = "fa-solid fa-volume-high";
       }
+      savePlayerState();
     });
   }
 
@@ -1071,6 +1197,7 @@ document.addEventListener("DOMContentLoaded", () => {
         volSlider.value = audio.volume;
         if (volIcon) volIcon.className = "fa-solid fa-volume-high";
       }
+      savePlayerState();
     });
   }
 
@@ -1093,8 +1220,18 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
+  function updatePlayerThemeUI() {
+    const isLight = document.documentElement.classList.contains("light");
+    const pIcon = document.getElementById("player-theme-toggle-icon");
+    if (pIcon) {
+      pIcon.className = isLight ? "fa-solid fa-moon text-amber-500" : "fa-solid fa-sun text-yellow-300";
+    }
+  }
+
   // --- Initial Boot ---
   loadHomeFeed();
   loadUserPlaylists();
   loadStarredList();
+  restorePlayerState();
+  updatePlayerThemeUI();
 });

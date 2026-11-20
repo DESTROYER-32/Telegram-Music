@@ -38,5 +38,5 @@ class Config:
 
     SUBSONIC_USER = os.getenv("SUBSONIC_USER", "admin").strip()
     SUBSONIC_PASS = os.getenv("SUBSONIC_PASS", "admin").strip()
-    SESSION_SECRET = os.getenv("SESSION_SECRET", "").strip() or secrets.token_hex(32)
+    SESSION_SECRET = os.getenv("SESSION_SECRET", "").strip() or "REPLACE_WITH_RANDOM_SECRET"
     SERVER_NAME = "Telegram-Music"

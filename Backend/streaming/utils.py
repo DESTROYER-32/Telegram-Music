@@ -178,6 +178,54 @@ def normalize_audio_mime(filename: str, raw_mime: Optional[str] = None) -> str:
     return guess_audio_mime(filename)
 
 
+def _picture_block_invalid(body: bytes) -> bool:
+    # PICTURE layout: type(4) mime_len(4) mime desc_len(4) desc width(4)
+    # height(4) depth(4) colors(4) data_len(4) data
+    if len(body) < 8:
+        return True
+    mime_len = int.from_bytes(body[4:8], "big")
+    if mime_len == 0 or 8 + mime_len + 4 > len(body):
+        return True
+    p = 8 + mime_len
+    desc_len = int.from_bytes(body[p:p + 4], "big")
+    p += 4 + desc_len
+    if p + 20 > len(body):
+        return True
+    data_len = int.from_bytes(body[p + 16:p + 20], "big")
+    return p + 20 + data_len != len(body)
+
+
+def repair_flac_metadata(chunk: bytes) -> bytes:
+    """
+    Convert malformed FLAC PICTURE blocks (e.g. zero-length MIME, as written
+    by some taggers) into PADDING in-place. Chromium rejects the whole file
+    on an invalid PICTURE block while ffmpeg/GStreamer tolerate it. Block
+    lengths are preserved so file size and HTTP range offsets stay valid.
+    Must be called on a chunk starting at file offset 0; blocks extending
+    past the chunk are left untouched.
+    """
+    if not chunk.startswith(b"fLaC"):
+        return chunk
+    buf = bytearray(chunk)
+    pos = 4
+    n = len(buf)
+    changed = False
+    while pos + 4 <= n:
+        hdr = buf[pos]
+        btype = hdr & 0x7F
+        length = int.from_bytes(buf[pos + 1:pos + 4], "big")
+        body_end = pos + 4 + length
+        if body_end > n:
+            break
+        if btype == 6 and _picture_block_invalid(buf[pos + 4:body_end]):
+            buf[pos] = (hdr & 0x80) | 1
+            changed = True
+        pos = body_end
+        if hdr & 0x80:
+            break
+    return bytes(buf) if changed else chunk
+
+
 def safe_content_disposition(filename: str, disposition_type: str = "inline") -> str:
     """
     Format a safe Content-Disposition header conforming to RFC 6266 and RFC 5987.

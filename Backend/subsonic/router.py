@@ -1390,9 +1390,51 @@ def cover_response(content: bytes, media_type: str = "image/jpeg") -> Response:
         media_type=media_type,
         headers={
             "Cache-Control": "public, max-age=86400",
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
             "ETag": f'"{etag}"',
         },
     )
+
+
+async def _download_thumb_from_track(track: dict) -> Optional[bytes]:
+    if not track:
+        return None
+    cache_k = f"tr_{track['id']}"
+    if cache_k in _COVER_CACHE:
+        return _COVER_CACHE[cache_k]
+
+    chat_id = track.get("channel_id")
+    msg_id = track.get("message_id")
+    if chat_id and msg_id:
+        try:
+            msg = await bot.StreamBot.get_messages(chat_id, msg_id)
+            if msg:
+                media = getattr(msg, "audio", None) or getattr(msg, "document", None)
+                thumbs = getattr(media, "thumbs", None) if media else None
+                if thumbs and len(thumbs) > 0:
+                    buf = await bot.StreamBot.download_media(thumbs[0], in_memory=True)
+                    if buf:
+                        data = buf.getvalue() if hasattr(buf, "getvalue") else bytes(buf)
+                        if data and len(data) > 0:
+                            _COVER_CACHE[cache_k] = data
+                            return data
+        except Exception as e:
+            LOGGER.debug(f"Direct thumb download failed for {chat_id}/{msg_id}: {e}")
+
+    # Fallback to stored thumb_fid
+    thumb_fid = track.get("cover_file_id")
+    if thumb_fid:
+        try:
+            buf = await bot.StreamBot.download_media(thumb_fid, in_memory=True)
+            if buf:
+                data = buf.getvalue() if hasattr(buf, "getvalue") else bytes(buf)
+                if data and len(data) > 0:
+                    _COVER_CACHE[cache_k] = data
+                    return data
+        except Exception:
+            pass
+    return None
 
 
 @router.api_route("/rest/getCoverArt", methods=["GET", "POST", "HEAD"])
@@ -1404,67 +1446,132 @@ async def get_cover_art(request: Request):
     raw_id = params.get("id", "")
     target_id = raw_id.replace("tr-", "").replace("al-", "").replace("art-", "")
 
-    if target_id and target_id != "default":
-        client_ip = extract_client_ip(request)
-        if not (check_auth(params, client_ip=client_ip) or bool(request.session.get("authenticated"))):
-            return subsonic_error(40, "Wrong username or password")
+    # Clean fallback SVG
+    default_svg = (
+        b'<svg xmlns="http://www.w3.org/2000/svg" width="300" height="300" viewBox="0 0 100 100">'
+        b'<circle cx="50" cy="50" r="48" fill="#18181b"/>'
+        b'<circle cx="50" cy="50" r="44" fill="none" stroke="#27272a" stroke-width="2"/>'
+        b'<circle cx="50" cy="50" r="30" fill="none" stroke="#27272a" stroke-width="1"/>'
+        b'<circle cx="50" cy="50" r="18" fill="#8b5cf6"/>'
+        b'<circle cx="50" cy="50" r="6" fill="#09090b"/>'
+        b'</svg>'
+    )
 
-    if target_id and target_id != "default":
+    if not target_id or target_id == "default":
+        return cover_response(default_svg, media_type="image/svg+xml")
+
+    try:
         # 1. Check Track
         track = await MusicDB.get_track(target_id)
         if track:
-            thumb_fid = track.get("cover_file_id")
-            if thumb_fid:
-                cache_k = f"tg_{thumb_fid}"
-                if cache_k in _COVER_CACHE:
-                    return cover_response(_COVER_CACHE[cache_k])
+            cache_k = f"tr_{track['id']}"
+            if cache_k in _COVER_CACHE:
+                return cover_response(_COVER_CACHE[cache_k])
+
+            t_bytes = await _download_thumb_from_track(track)
+            if t_bytes:
+                return cover_response(t_bytes)
+
+            # Check cached or enriched track cover URL
+            cover_url = track.get("cover_image_url")
+            if not cover_url:
+                cover_url = await MetadataEngine.get_track_artwork(
+                    title=track.get("title", ""),
+                    artist=track.get("artist_name", ""),
+                    album=track.get("album_name", ""),
+                )
+                if cover_url:
+                    from Backend.database.db import _db
+                    await _db.tracks.update_one({"id": track["id"]}, {"$set": {"cover_image_url": cover_url}})
+
+            if cover_url:
+                if cover_url in _COVER_CACHE:
+                    return cover_response(_COVER_CACHE[cover_url])
                 try:
-                    img_bytes = await bot.StreamBot.download_media(thumb_fid, in_memory=True)
-                    if img_bytes:
-                        data = bytes(img_bytes.getbuffer())
-                        _COVER_CACHE[cache_k] = data
-                        return cover_response(data)
+                    import httpx
+                    async with httpx.AsyncClient(timeout=5.0) as client:
+                        resp = await client.get(cover_url)
+                        if resp.status_code == 200:
+                            _COVER_CACHE[cover_url] = resp.content
+                            _COVER_CACHE[cache_k] = resp.content
+                            return cover_response(resp.content)
                 except Exception as e:
-                    LOGGER.warning(f"Error downloading track cover: {e}")
+                    LOGGER.debug(f"Error fetching remote track art: {e}")
 
             # Check album for track
             album = await MusicDB.get_album(track.get("album_id", ""))
-            if album and album.get("cover_file_id"):
-                alb_thumb = album["cover_file_id"]
-                cache_k = f"tg_{alb_thumb}"
-                if cache_k in _COVER_CACHE:
-                    return cover_response(_COVER_CACHE[cache_k])
-                try:
-                    img_bytes = await bot.StreamBot.download_media(alb_thumb, in_memory=True)
-                    if img_bytes:
-                        data = bytes(img_bytes.getbuffer())
-                        _COVER_CACHE[cache_k] = data
-                        return cover_response(data)
-                except Exception:
-                    pass
+            if album:
+                for tr_id in (album.get("tracks") or [])[:5]:
+                    alb_tr = await MusicDB.get_track(tr_id)
+                    if alb_tr:
+                        alb_tr_bytes = await _download_thumb_from_track(alb_tr)
+                        if alb_tr_bytes:
+                            _COVER_CACHE[cache_k] = alb_tr_bytes
+                            return cover_response(alb_tr_bytes)
+
+                large_url = album.get("large_image_url")
+                if not large_url and album.get("title") and album.get("artist_name"):
+                    details = await MetadataEngine.get_album_details(album["title"], album["artist_name"])
+                    large_url = details.get("largeImageUrl")
+
+                if large_url:
+                    if large_url in _COVER_CACHE:
+                        return cover_response(_COVER_CACHE[large_url])
+                    try:
+                        import httpx
+                        async with httpx.AsyncClient(timeout=5.0) as client:
+                            resp = await client.get(large_url)
+                            if resp.status_code == 200:
+                                _COVER_CACHE[large_url] = resp.content
+                                _COVER_CACHE[cache_k] = resp.content
+                                return cover_response(resp.content)
+                    except Exception as e:
+                        LOGGER.debug(f"Error fetching remote album art for track: {e}")
+
+            # Check artist for track fallback
+            art_name = track.get("artist_name")
+            if art_name:
+                art_details = await MetadataEngine.get_artist_details(art_name)
+                art_img = art_details.get("largeImageUrl")
+                if art_img:
+                    if art_img in _COVER_CACHE:
+                        return cover_response(_COVER_CACHE[art_img])
+                    try:
+                        import httpx
+                        async with httpx.AsyncClient(timeout=5.0) as client:
+                            resp = await client.get(art_img)
+                            if resp.status_code == 200:
+                                _COVER_CACHE[art_img] = resp.content
+                                _COVER_CACHE[cache_k] = resp.content
+                                return cover_response(resp.content)
+                    except Exception as e:
+                        LOGGER.debug(f"Error fetching remote artist art for track: {e}")
 
         # 2. Check Album directly
         album = await MusicDB.get_album(target_id)
         if album:
-            if album.get("cover_file_id"):
-                alb_thumb = album["cover_file_id"]
-                cache_k = f"tg_{alb_thumb}"
-                if cache_k in _COVER_CACHE:
-                    return cover_response(_COVER_CACHE[cache_k])
-                try:
-                    img_bytes = await bot.StreamBot.download_media(alb_thumb, in_memory=True)
-                    if img_bytes:
-                        data = bytes(img_bytes.getbuffer())
-                        _COVER_CACHE[cache_k] = data
-                        return cover_response(data)
-                except Exception as e:
-                    LOGGER.warning(f"Error downloading album cover: {e}")
+            cache_k = f"al_{album['id']}"
+            if cache_k in _COVER_CACHE:
+                return cover_response(_COVER_CACHE[cache_k])
+
+            # Check album tracks for fresh thumbnail
+            for tr_id in (album.get("tracks") or [])[:5]:
+                tr_doc = await MusicDB.get_track(tr_id)
+                if tr_doc:
+                    t_bytes = await _download_thumb_from_track(tr_doc)
+                    if t_bytes:
+                        _COVER_CACHE[cache_k] = t_bytes
+                        return cover_response(t_bytes)
 
             # Check enriched high-res artwork
             large_url = album.get("large_image_url")
             if not large_url and album.get("title") and album.get("artist_name"):
                 details = await MetadataEngine.get_album_details(album["title"], album["artist_name"])
                 large_url = details.get("largeImageUrl")
+
+            if not large_url and album.get("artist_name"):
+                art_details = await MetadataEngine.get_artist_details(album["artist_name"])
+                large_url = art_details.get("largeImageUrl")
 
             if large_url:
                 if large_url in _COVER_CACHE:
@@ -1482,6 +1589,21 @@ async def get_cover_art(request: Request):
         # 3. Check Artist directly
         artist = await MusicDB.get_artist(target_id)
         if artist:
+            cache_k = f"art_{artist['id']}"
+            if cache_k in _COVER_CACHE:
+                return cover_response(_COVER_CACHE[cache_k])
+
+            for alb_id in (artist.get("albums") or [])[:3]:
+                alb_doc = await MusicDB.get_album(alb_id)
+                if alb_doc:
+                    for tr_id in (alb_doc.get("tracks") or [])[:3]:
+                        tr_doc = await MusicDB.get_track(tr_id)
+                        if tr_doc:
+                            t_bytes = await _download_thumb_from_track(tr_doc)
+                            if t_bytes:
+                                _COVER_CACHE[cache_k] = t_bytes
+                                return cover_response(t_bytes)
+
             large_url = artist.get("large_image_url")
             if not large_url and artist.get("name"):
                 details = await MetadataEngine.get_artist_details(artist["name"])
@@ -1499,15 +1621,8 @@ async def get_cover_art(request: Request):
                             return cover_response(resp.content)
                 except Exception as e:
                     LOGGER.debug(f"Error fetching remote artist photo: {e}")
+    except Exception as e:
+        LOGGER.warning(f"Unhandled error in get_cover_art: {e}")
 
-    # Fallback default artwork SVG
-    svg = (
-        b'<svg xmlns="http://www.w3.org/2000/svg" width="300" height="300" viewBox="0 0 100 100">'
-        b'<circle cx="50" cy="50" r="48" fill="#18181b"/>'
-        b'<circle cx="50" cy="50" r="44" fill="none" stroke="#27272a" stroke-width="2"/>'
-        b'<circle cx="50" cy="50" r="30" fill="none" stroke="#27272a" stroke-width="1"/>'
-        b'<circle cx="50" cy="50" r="18" fill="#8b5cf6"/>'
-        b'<circle cx="50" cy="50" r="6" fill="#09090b"/>'
-        b'</svg>'
-    )
-    return cover_response(svg, media_type="image/svg+xml")
+    # Fallback default artwork SVG (never return XML/JSON error on image route)
+    return cover_response(default_svg, media_type="image/svg+xml")

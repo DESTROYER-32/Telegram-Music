@@ -334,6 +334,91 @@ class MusicDB:
         res = await _db.channels.delete_one({"channel_id": cid})
         return res.deleted_count > 0
 
+    @staticmethod
+    async def clear_scan_database(channel_id: Optional[int] = None) -> Dict[str, Any]:
+        """
+        Clear indexed music library data (tracks, albums, artists, scan cursors).
+        If channel_id is provided, only tracks belonging to that channel are wiped.
+        """
+        if channel_id is not None:
+            cid = int(channel_id)
+            res_tracks = await _db.tracks.delete_many({"channel_id": cid})
+            await _db.channels.update_one(
+                {"channel_id": cid},
+                {"$set": {
+                    "last_scanned_id": 0,
+                    "scan_status": "idle",
+                    "scan_percent": 0.0,
+                    "total_tracks": 0,
+                    "updated_at": time.time(),
+                }}
+            )
+            await _db.scan_state.delete_many({"channel_id": cid})
+
+            # Check if any tracks remain globally
+            remaining = await _db.tracks.count_documents({})
+            if remaining == 0:
+                res_alb = await _db.albums.delete_many({})
+                res_art = await _db.artists.delete_many({})
+                await _db.playback_history.delete_many({})
+                deleted_albums = res_alb.deleted_count
+                deleted_artists = res_art.deleted_count
+            else:
+                # Remove orphan albums and artists
+                active_albums = await _db.tracks.distinct("album_id")
+                res_alb = await _db.albums.delete_many({"id": {"$nin": active_albums}})
+                active_artists = await _db.tracks.distinct("artist_id")
+                res_art = await _db.artists.delete_many({"id": {"$nin": active_artists}})
+                deleted_albums = res_alb.deleted_count
+                deleted_artists = res_art.deleted_count
+
+            try:
+                from Backend.subsonic.router import _COVER_CACHE
+                _COVER_CACHE.clear()
+            except Exception:
+                pass
+
+            LOGGER.info(f"Cleared scan database for channel {cid}: {res_tracks.deleted_count} tracks removed.")
+            return {
+                "status": "ok",
+                "cleared_scope": f"channel_{cid}",
+                "deleted_tracks": res_tracks.deleted_count,
+                "deleted_albums": deleted_albums,
+                "deleted_artists": deleted_artists,
+            }
+
+        # Clear entire scan database across all channels
+        res_tracks = await _db.tracks.delete_many({})
+        res_albums = await _db.albums.delete_many({})
+        res_artists = await _db.artists.delete_many({})
+        await _db.playback_history.delete_many({})
+        await _db.scan_state.delete_many({})
+        await _db.channels.update_many(
+            {},
+            {"$set": {
+                "last_scanned_id": 0,
+                "scan_status": "idle",
+                "scan_percent": 0.0,
+                "total_tracks": 0,
+                "updated_at": time.time(),
+            }}
+        )
+
+        try:
+            from Backend.subsonic.router import _COVER_CACHE
+            _COVER_CACHE.clear()
+        except Exception:
+            pass
+
+        LOGGER.info(f"Cleared entire scan database: {res_tracks.deleted_count} tracks, {res_albums.deleted_count} albums, {res_artists.deleted_count} artists removed.")
+        return {
+            "status": "ok",
+            "cleared_scope": "all",
+            "deleted_tracks": res_tracks.deleted_count,
+            "deleted_albums": res_albums.deleted_count,
+            "deleted_artists": res_artists.deleted_count,
+        }
+
     # --- Settings Management ---
 
     @classmethod

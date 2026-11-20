@@ -11,10 +11,28 @@ from Backend.logger import LOGGER
 from Backend.metadata.tags import extract_metadata_from_message
 from Backend.telegram.bot import StreamBot
 
-SCAN_BATCH_SIZE = 100
+SCAN_BATCH_SIZE = 200
 MAX_EMPTY_BATCHES = 40
 
+
+def get_scan_clients():
+    """Return all connected bot clients from multi_clients pool for concurrent distributed scanning."""
+    try:
+        from Backend.telegram.clients import multi_clients
+        clients = [c for c in multi_clients.values() if getattr(c, "is_connected", False)]
+        if clients:
+            return clients
+    except Exception as e:
+        LOGGER.debug(f"Could not retrieve multi_clients pool: {e}")
+    return [StreamBot]
+
 _channel_cache: Dict[str, Any] = {"timestamp": 0.0, "channel_ids": set()}
+
+
+def invalidate_channel_cache():
+    """Force cache expiration for active channel IDs."""
+    _channel_cache["timestamp"] = 0.0
+    _channel_cache["channel_ids"] = set()
 
 
 async def get_active_channel_ids() -> Set[int]:
@@ -25,8 +43,12 @@ async def get_active_channel_ids() -> Set[int]:
 
     try:
         channels = await MusicDB.get_channels()
-        cids = {ch["channel_id"] for ch in channels if ch.get("is_active", True)}
-        cids.update(Config.MUSIC_CHANNELS)
+        if channels:
+            # MongoDB channels is single source of truth when populated
+            cids = {ch["channel_id"] for ch in channels if ch.get("is_active", True)}
+        else:
+            # Fall back to Config.MUSIC_CHANNELS only on initial uninitialized database
+            cids = set(Config.MUSIC_CHANNELS)
         _channel_cache["channel_ids"] = cids
         _channel_cache["timestamp"] = now
         return cids
@@ -97,6 +119,7 @@ class ChannelScanManager:
             "percent": 0.0,
             "tracks_indexed": 0,
             "scanned_count": 0,
+            "active_bots": len(get_scan_clients()),
         })
 
     def get_all_progress(self) -> Dict[str, Dict[str, Any]]:
@@ -152,17 +175,37 @@ class ChannelScanManager:
         LOGGER.info(f"Scan cancelled for channel {cid}.")
         return True
 
+    def reset_channel_progress(self, channel_id: int):
+        cid = int(channel_id)
+        self.cancel_scan(cid)
+        self._progress[cid] = {
+            "channel_id": cid,
+            "status": "idle",
+            "current_id": 0,
+            "latest_id": 0,
+            "percent": 0.0,
+            "tracks_indexed": 0,
+            "scanned_count": 0,
+            "active_bots": len(get_scan_clients()),
+        }
+
+    def reset_all_progress(self):
+        for cid in list(self._tasks.keys()):
+            self.cancel_scan(cid)
+        self._progress.clear()
+
     async def _scan_worker(self, channel_id: int, resume: bool):
         cid = int(channel_id)
-        LOGGER.info(f"Scan worker starting for channel: {cid} (resume={resume})...")
+        bots = get_scan_clients()
+        LOGGER.info(f"Scan worker starting for channel: {cid} (resume={resume}) with {len(bots)} active bot(s)...")
         await MusicDB.update_channel(cid, {"scan_status": "scanning"})
 
         channel_doc = await MusicDB.get_channel(cid)
         last_scanned_id = (channel_doc or {}).get("last_scanned_id", 0) if resume else 0
         prev_latest_id = (channel_doc or {}).get("latest_msg_id", 0)
 
-        # Determine upper message bound
-        latest_id = await probe_last_message_id(StreamBot, cid)
+        # Determine upper message bound using primary or first bot
+        latest_id = await probe_last_message_id(bots[0], cid)
         if not latest_id:
             latest_id = prev_latest_id or 5000
 
@@ -170,164 +213,200 @@ class ChannelScanManager:
 
         total_indexed = 0
         total_scanned = 0
+        stats_lock = asyncio.Lock()
 
-        # 1. Upward catch-up pass: if new messages arrived since previous latest_msg_id
+        # Helper to process audio messages with bounded semaphore
+        proc_sem = asyncio.Semaphore(16)
+        async def _process_batch_audio(audio_msgs):
+            nonlocal total_indexed
+            async def _proc(m):
+                async with proc_sem:
+                    return await process_audio_message(m)
+            results = await asyncio.gather(*[_proc(m) for m in audio_msgs], return_exceptions=True)
+            new_count = sum(1 for r in results if isinstance(r, str))
+            if new_count:
+                async with stats_lock:
+                    total_indexed += new_count
+            return new_count
+
+        # 1. Upward catch-up pass across all bots: if new messages arrived since previous latest_msg_id
         if resume and prev_latest_id > 0 and latest_id > prev_latest_id:
-            LOGGER.info(f"Catch-up scan for channel {cid}: scanning new messages {prev_latest_id + 1} to {latest_id}")
+            LOGGER.info(f"Multi-bot catch-up scan for channel {cid}: scanning new messages {prev_latest_id + 1} to {latest_id}")
             up_current = prev_latest_id + 1
-            while up_current <= latest_id and not self._stop_flags.get(cid, False):
-                if cid in self._pause_flags:
-                    await self._pause_flags[cid].wait()
+            up_lock = asyncio.Lock()
 
-                up_end = min(latest_id, up_current + SCAN_BATCH_SIZE - 1)
-                batch_ids = list(range(up_current, up_end + 1))
-                try:
-                    msgs = await StreamBot.get_messages(cid, batch_ids)
-                except FloodWait as e:
-                    LOGGER.info(f"FloodWait during catch-up scan on {cid}: sleeping {e.value}s")
-                    await asyncio.sleep(e.value)
+            async def _up_worker(b_idx: int, client: Client):
+                nonlocal up_current, total_scanned
+                b_name = getattr(getattr(client, "me", None), "username", f"bot_{b_idx}")
+                while not self._stop_flags.get(cid, False):
+                    if cid in self._pause_flags:
+                        await self._pause_flags[cid].wait()
+
+                    async with up_lock:
+                        if up_current > latest_id:
+                            break
+                        start = up_current
+                        end = min(latest_id, start + SCAN_BATCH_SIZE - 1)
+                        up_current = end + 1
+                        batch_ids = list(range(start, end + 1))
+
                     try:
-                        msgs = await StreamBot.get_messages(cid, batch_ids)
-                    except Exception as ex:
-                        LOGGER.error(f"Catch-up retry failed for {up_current}-{up_end} on {cid}: {ex}")
+                        msgs = await client.get_messages(cid, batch_ids)
+                    except FloodWait as e:
+                        LOGGER.warning(f"Bot @{b_name} FloodWait {e.value}s during catch-up scan on {cid}. Sleeping...")
+                        await asyncio.sleep(e.value)
+                        try:
+                            msgs = await client.get_messages(cid, batch_ids)
+                        except Exception as ex:
+                            LOGGER.error(f"Bot @{b_name} catch-up retry failed for {start}-{end}: {ex}")
+                            msgs = []
+                    except Exception as e:
+                        LOGGER.error(f"Bot @{b_name} catch-up batch failed for {start}-{end}: {e}")
                         msgs = []
-                except Exception as e:
-                    LOGGER.error(f"Catch-up batch failed for {up_current}-{up_end} on {cid}: {e}")
-                    msgs = []
 
-                if not isinstance(msgs, list):
-                    msgs = [msgs]
-                audio_msgs = [
-                    m for m in msgs
-                    if m and not m.empty and (getattr(m, "audio", None) or getattr(m, "document", None))
-                ]
-                if audio_msgs:
-                    sem = asyncio.Semaphore(8)
-                    async def _proc(m):
-                        async with sem:
-                            return await process_audio_message(m)
-                    results = await asyncio.gather(*[_proc(m) for m in audio_msgs], return_exceptions=True)
-                    for r in results:
-                        if isinstance(r, str):
-                            total_indexed += 1
+                    if not isinstance(msgs, list):
+                        msgs = [msgs]
+                    audio_msgs = [
+                        m for m in msgs
+                        if m and not m.empty and (getattr(m, "audio", None) or getattr(m, "document", None))
+                    ]
+                    if audio_msgs:
+                        await _process_batch_audio(audio_msgs)
 
-                total_scanned += len(batch_ids)
-                up_current = up_end + 1
-                await asyncio.sleep(0.02)
+                    async with stats_lock:
+                        total_scanned += len(batch_ids)
 
-        # 2. Downward main scan pass
+                    await asyncio.sleep(0.02)
+
+            await asyncio.gather(*[_up_worker(idx, client) for idx, client in enumerate(bots)])
+
+        # 2. Downward main scan pass across all bots
         start_id = last_scanned_id if (last_scanned_id and last_scanned_id > 0) else latest_id
-        current = start_id
+        next_id = start_id
+        lowest_scanned_id = start_id
         empty_streak = 0
+        slice_lock = asyncio.Lock()
+        last_persisted_scanned = 0
 
-        init_pct = round(((latest_id - current) / max(1, latest_id)) * 100, 1)
+        init_pct = round(((latest_id - start_id) / max(1, latest_id)) * 100, 1)
         self._progress[cid] = {
             "channel_id": cid,
             "status": "scanning",
-            "current_id": current,
+            "current_id": start_id,
             "latest_id": latest_id,
             "percent": min(100.0, max(0.0, init_pct)),
             "tracks_indexed": total_indexed,
             "scanned_count": total_scanned,
+            "active_bots": len(bots),
         }
 
-        try:
-            while current > 0 and not self._stop_flags.get(cid, False):
+        async def _down_worker(b_idx: int, client: Client):
+            nonlocal next_id, lowest_scanned_id, empty_streak, total_scanned, last_persisted_scanned
+            b_name = getattr(getattr(client, "me", None), "username", f"bot_{b_idx}")
+
+            while not self._stop_flags.get(cid, False):
                 if cid in self._pause_flags:
                     await self._pause_flags[cid].wait()
 
-                if empty_streak >= MAX_EMPTY_BATCHES or (current <= 100 and empty_streak >= 5):
-                    LOGGER.info(f"Channel {cid} scan stopping: reached empty batch limit at message {current}.")
+                if empty_streak >= MAX_EMPTY_BATCHES or (next_id <= 100 and empty_streak >= 5):
                     break
 
-                lower = max(1, current - SCAN_BATCH_SIZE + 1)
-                batch_ids = list(range(lower, current + 1))
-                batch_ids.reverse()
+                async with slice_lock:
+                    if next_id <= 0:
+                        break
+                    upper = next_id
+                    lower = max(1, upper - SCAN_BATCH_SIZE + 1)
+                    next_id = lower - 1
+                    batch_ids = list(range(lower, upper + 1))
+                    batch_ids.reverse()
 
                 messages = []
                 try:
-                    messages = await StreamBot.get_messages(cid, batch_ids)
+                    messages = await client.get_messages(cid, batch_ids)
                 except FloodWait as e:
-                    LOGGER.info(f"FloodWait during scan on {cid}: sleeping for {e.value} seconds...")
+                    LOGGER.warning(f"Bot @{b_name} FloodWait {e.value}s on {cid}. Bot sleeping (other bots continue)...")
                     await asyncio.sleep(e.value)
                     try:
-                        messages = await StreamBot.get_messages(cid, batch_ids)
+                        messages = await client.get_messages(cid, batch_ids)
                     except Exception as ex:
-                        LOGGER.error(f"Retry failed for batch {lower}-{current} on {cid}: {ex}")
-                        current = lower - 1
-                        empty_streak += 1
-                        continue
+                        LOGGER.error(f"Bot @{b_name} retry failed for batch {lower}-{upper}: {ex}")
+                        messages = []
                 except Exception as e:
-                    LOGGER.error(f"Error fetching batch {lower}-{current} on {cid}: {e}")
-                    current = lower - 1
-                    empty_streak += 1
-                    continue
+                    LOGGER.error(f"Bot @{b_name} error fetching batch {lower}-{upper}: {e}")
+                    messages = []
 
                 if not isinstance(messages, list):
                     messages = [messages]
 
                 valid_messages = [m for m in messages if m and not m.empty]
-                total_scanned += len(batch_ids)
 
-                if not valid_messages:
-                    empty_streak += 1
-                else:
-                    empty_streak = 0
-                    audio_msgs = [
-                        m for m in valid_messages
-                        if getattr(m, "audio", None) or getattr(m, "document", None)
-                    ]
-                    if audio_msgs:
-                        sem = asyncio.Semaphore(8)
-                        async def _proc_down(m):
-                            async with sem:
-                                return await process_audio_message(m)
-                        results = await asyncio.gather(*[_proc_down(m) for m in audio_msgs], return_exceptions=True)
-                        for r in results:
-                            if isinstance(r, str):
-                                total_indexed += 1
+                async with stats_lock:
+                    total_scanned += len(batch_ids)
+                    if lower < lowest_scanned_id:
+                        lowest_scanned_id = lower
 
-                current = lower - 1
+                    if not valid_messages:
+                        empty_streak += 1
+                    else:
+                        empty_streak = 0
 
-                # Update memory progress
-                pct = round(((latest_id - current) / max(1, latest_id)) * 100, 1)
-                clamped_pct = min(100.0, max(0.0, pct))
-                self._progress[cid].update({
-                    "current_id": current,
-                    "percent": clamped_pct,
-                    "tracks_indexed": total_indexed,
-                    "scanned_count": total_scanned,
-                })
+                audio_msgs = [
+                    m for m in valid_messages
+                    if getattr(m, "audio", None) or getattr(m, "document", None)
+                ]
+                if audio_msgs:
+                    await _process_batch_audio(audio_msgs)
 
-                # Persist state periodically
-                if total_scanned % 500 == 0 or current <= 0:
-                    await MusicDB.update_channel(cid, {
-                        "last_scanned_id": current,
-                        "scan_percent": clamped_pct,
+                # Update progress in memory
+                async with stats_lock:
+                    pct = round(((latest_id - lowest_scanned_id) / max(1, latest_id)) * 100, 1)
+                    clamped_pct = min(100.0, max(0.0, pct))
+                    self._progress[cid].update({
+                        "current_id": lowest_scanned_id,
+                        "percent": clamped_pct,
+                        "tracks_indexed": total_indexed,
+                        "scanned_count": total_scanned,
+                        "active_bots": len(bots),
                     })
 
-                # Cooperative pause so audio streaming and bot queries remain instant
-                await asyncio.sleep(0.05)
+                    # Periodically persist checkpoint to MongoDB
+                    if total_scanned - last_persisted_scanned >= 1000 or lowest_scanned_id <= 1:
+                        last_persisted_scanned = total_scanned
+                        await MusicDB.update_channel(cid, {
+                            "last_scanned_id": lowest_scanned_id,
+                            "scan_percent": clamped_pct,
+                        })
+
+                # Yield cooperatively
+                await asyncio.sleep(0.02)
+
+        try:
+            LOGGER.info(f"Launching {len(bots)} parallel bot scanner workers for channel {cid}...")
+            worker_tasks = [
+                asyncio.create_task(_down_worker(idx, client))
+                for idx, client in enumerate(bots)
+            ]
+            await asyncio.gather(*worker_tasks)
 
             # Finished
-            status = "completed" if current <= 0 else "stopped"
+            status = "completed" if lowest_scanned_id <= 1 else "stopped"
             self._progress[cid]["status"] = status
-            final_pct = 100.0 if current <= 0 else self._progress[cid]["percent"]
+            final_pct = 100.0 if lowest_scanned_id <= 1 else self._progress[cid]["percent"]
             await MusicDB.update_channel(cid, {
                 "scan_status": status,
-                "last_scanned_id": current,
+                "last_scanned_id": lowest_scanned_id,
                 "scan_percent": final_pct,
             })
-            LOGGER.info(f"Scan finished for channel {cid}! Status: {status}. Total newly indexed: {total_indexed}")
+            LOGGER.info(f"Multi-bot scan finished for channel {cid}! Status: {status}. Total newly indexed: {total_indexed}, Total inspected: {total_scanned}")
 
         except asyncio.CancelledError:
-            LOGGER.info(f"Scan task cancelled for channel {cid}.")
+            LOGGER.info(f"Multi-bot scan task cancelled for channel {cid}.")
             self._progress[cid]["status"] = "cancelled"
-            await MusicDB.update_channel(cid, {"scan_status": "cancelled", "last_scanned_id": current})
+            await MusicDB.update_channel(cid, {"scan_status": "cancelled", "last_scanned_id": lowest_scanned_id})
         except Exception as e:
-            LOGGER.error(f"Unhandled error in scan worker for {cid}: {e}", exc_info=True)
+            LOGGER.error(f"Unhandled error in multi-bot scan worker for {cid}: {e}", exc_info=True)
             self._progress[cid]["status"] = "error"
-            await MusicDB.update_channel(cid, {"scan_status": "error", "last_scanned_id": current})
+            await MusicDB.update_channel(cid, {"scan_status": "error", "last_scanned_id": lowest_scanned_id})
         finally:
             self._tasks.pop(cid, None)
 

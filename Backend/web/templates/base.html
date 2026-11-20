@@ -1,9 +1,26 @@
 <!DOCTYPE html>
-<html lang="en" class="dark">
+<html lang="en" class="dark" data-accent="purple">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <title>{% block title %}Telegram Music{% endblock %}</title>
+
+  <script>
+    // Apply theme immediately to prevent FOUT
+    (function() {
+      const mode = localStorage.getItem('tgmusic_theme') || 'dark';
+      const accent = localStorage.getItem('tgmusic_accent') || 'purple';
+      const root = document.documentElement;
+      if (mode === 'light') {
+        root.classList.remove('dark');
+        root.classList.add('light');
+      } else {
+        root.classList.remove('light');
+        root.classList.add('dark');
+      }
+      root.setAttribute('data-accent', accent);
+    })();
+  </script>
 
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -14,6 +31,8 @@
   <style>
     :root {
       --primary: #A855F7;
+      --primary-rgb: 168, 85, 247;
+      --primary-hover: #9333EA;
       --on-primary: #FFFFFF;
       --bg: #09090B;
       --card: #141416;
@@ -26,10 +45,202 @@
       --radius: 18px;
     }
 
+    /* Light Mode */
+    html.light {
+      --bg: #F8FAFC;
+      --card: #FFFFFF;
+      --card-high: #F1F5F9;
+      --border: #E2E8F0;
+      --text: #0F172A;
+      --text-sec: #64748B;
+    }
+
+    /* Accent Palette */
+    html[data-accent="purple"] {
+      --primary: #A855F7;
+      --primary-rgb: 168, 85, 247;
+      --primary-hover: #9333EA;
+    }
+    html[data-accent="emerald"] {
+      --primary: #10B981;
+      --primary-rgb: 16, 185, 129;
+      --primary-hover: #059669;
+    }
+    html[data-accent="cyan"] {
+      --primary: #06B6D4;
+      --primary-rgb: 6, 182, 212;
+      --primary-hover: #0891B2;
+    }
+    html[data-accent="rose"] {
+      --primary: #F43F5E;
+      --primary-rgb: 244, 63, 94;
+      --primary-hover: #E11D48;
+    }
+    html[data-accent="amber"] {
+      --primary: #F59E0B;
+      --primary-rgb: 245, 158, 11;
+      --primary-hover: #D97706;
+    }
+
+    /* Dynamic Accent Color Utility Overrides */
+    html[data-accent] .text-purple-400,
+    html[data-accent] .text-purple-300,
+    html[data-accent] .text-purple-500,
+    html[data-accent] .hover\:text-purple-400:hover,
+    html[data-accent] .group:hover .group-hover\:text-purple-400,
+    html[data-accent] .accent-purple {
+      color: var(--primary) !important;
+    }
+
+    html[data-accent] .bg-purple-600,
+    html[data-accent] .bg-purple-500,
+    html[data-accent] .bg-purple-700,
+    html[data-accent] .hover\:bg-purple-500:hover,
+    html[data-accent] .hover\:bg-purple-600:hover {
+      background-color: var(--primary) !important;
+    }
+
+    html[data-accent] .border-purple-500,
+    html[data-accent] .border-purple-600,
+    html[data-accent] .border-purple-500\/20,
+    html[data-accent] .border-purple-500\/30,
+    html[data-accent] .border-purple-500\/40 {
+      border-color: rgba(var(--primary-rgb), 0.35) !important;
+    }
+
+    html[data-accent] .bg-purple-500\/10,
+    html[data-accent] .bg-purple-500\/20,
+    html[data-accent] .bg-purple-600\/20 {
+      background-color: rgba(var(--primary-rgb), 0.15) !important;
+    }
+
+    html[data-accent] .shadow-purple-500\/30,
+    html[data-accent] .shadow-purple-500\/20,
+    html[data-accent] .shadow-purple-900\/50 {
+      box-shadow: 0 10px 25px -5px rgba(var(--primary-rgb), 0.35) !important;
+    }
+
+    html[data-accent] input[type="range"].accent-purple-500 {
+      accent-color: var(--primary) !important;
+    }
+
+    /* Complete Light Mode Overrides for Tailwind Zinc colors */
+    html.light,
+    html.light body,
+    html.light main {
+      background-color: #F8FAFC !important;
+      color: #0F172A !important;
+    }
+
+    html.light .bg-zinc-950,
+    html.light .bg-zinc-950\/80,
+    html.light .bg-zinc-950\/90 {
+      background-color: #F8FAFC !important;
+    }
+
+    html.light .bg-zinc-900,
+    html.light .bg-zinc-900\/95,
+    html.light .bg-zinc-900\/90,
+    html.light .bg-zinc-900\/80,
+    html.light .bg-zinc-900\/60,
+    html.light .bg-zinc-900\/40 {
+      background-color: #FFFFFF !important;
+    }
+
+    html.light .bg-zinc-800,
+    html.light .bg-zinc-800\/90,
+    html.light .bg-zinc-800\/80,
+    html.light .bg-zinc-800\/60,
+    html.light .bg-zinc-800\/40 {
+      background-color: #F1F5F9 !important;
+    }
+
+    html.light aside {
+      background-color: #FFFFFF !important;
+      border-color: #E2E8F0 !important;
+    }
+
+    html.light .hover\:bg-zinc-900:hover,
+    html.light .hover\:bg-zinc-900\/60:hover,
+    html.light .hover\:bg-zinc-800:hover,
+    html.light .hover\:bg-zinc-800\/30:hover,
+    html.light .hover\:bg-zinc-800\/50:hover,
+    html.light .hover\:bg-zinc-800\/60:hover {
+      background-color: #F1F5F9 !important;
+    }
+
+    html.light .text-white {
+      color: #0F172A !important;
+    }
+
+    html.light .text-zinc-100,
+    html.light .text-zinc-200,
+    html.light .text-zinc-300 {
+      color: #1E293B !important;
+    }
+
+    html.light .text-zinc-400 {
+      color: #64748B !important;
+    }
+
+    html.light .text-zinc-500,
+    html.light .text-zinc-600 {
+      color: #94A3B8 !important;
+    }
+
+    html.light .border-zinc-800,
+    html.light .border-zinc-800\/80,
+    html.light .border-zinc-800\/60,
+    html.light .border-zinc-700 {
+      border-color: #E2E8F0 !important;
+    }
+
+    html.light .glass-card,
+    html.light .glass-panel {
+      background-color: #FFFFFF !important;
+      border-color: #E2E8F0 !important;
+      color: #0F172A !important;
+      box-shadow: 0 1px 3px 0 rgba(0, 0, 0, 0.05), 0 1px 2px -1px rgba(0, 0, 0, 0.05) !important;
+    }
+
+    html.light .glass-card:hover {
+      background-color: #F8FAFC !important;
+      border-color: var(--primary) !important;
+    }
+
+    html.light .field {
+      background-color: #FFFFFF !important;
+      border-color: #CBD5E1 !important;
+      color: #0F172A !important;
+    }
+
+    html.light .field:focus {
+      border-color: var(--primary) !important;
+      box-shadow: 0 0 0 2px rgba(var(--primary-rgb), 0.2) !important;
+    }
+
+    html.light #player-dock {
+      background-color: rgba(255, 255, 255, 0.98) !important;
+      border-top-color: #E2E8F0 !important;
+      box-shadow: 0 -4px 20px rgba(0, 0, 0, 0.06) !important;
+    }
+
+    html.light #drawer-queue,
+    html.light #drawer-visualizer {
+      background-color: rgba(255, 255, 255, 0.98) !important;
+      border-left-color: #E2E8F0 !important;
+      box-shadow: -4px 0 25px rgba(0, 0, 0, 0.08) !important;
+    }
+
+    html.light tr:hover {
+      background-color: #F8FAFC !important;
+    }
+
     body {
       font-family: 'Space Grotesk', -apple-system, BlinkMacSystemFont, sans-serif;
       background-color: var(--bg);
       color: var(--text);
+      transition: background-color 0.25s ease, color 0.25s ease;
     }
 
     .font-mono {
@@ -40,6 +251,7 @@
       background: var(--card);
       border: 1px solid var(--border);
       border-radius: var(--radius);
+      transition: background-color 0.25s ease, border-color 0.25s ease;
     }
 
     .btn-primary {
@@ -54,7 +266,8 @@
       transition: all 0.2s ease;
     }
     .btn-primary:hover {
-      filter: brightness(1.1);
+      background: var(--primary-hover);
+      filter: brightness(1.05);
       transform: translateY(-1px);
     }
 
@@ -72,7 +285,7 @@
     }
     .btn-ghost:hover {
       background: var(--card-high);
-      border-color: #3F3F46;
+      border-color: var(--border);
     }
 
     .field {
@@ -82,7 +295,7 @@
       border-radius: 12px;
       color: var(--text);
       outline: none;
-      transition: border-color 0.2s ease;
+      transition: border-color 0.2s ease, background-color 0.2s ease;
     }
     .field:focus {
       border-color: var(--primary);
@@ -102,11 +315,61 @@
       height: 6px;
     }
     ::-webkit-scrollbar-thumb {
-      background: #27272A;
+      background: var(--border);
       border-radius: 9999px;
     }
-    ::-webkit-scrollbar-thumb:hover {
-      background: #3F3F46;
+
+    /* Light mode utility style adaptation */
+    html.light body {
+      background-color: #F8FAFC !important;
+      color: #0F172A !important;
+    }
+    html.light .glass-panel {
+      background-color: #FFFFFF !important;
+      border-color: #E2E8F0 !important;
+      box-shadow: 0 2px 4px rgba(0, 0, 0, 0.04);
+    }
+    html.light .glass-card {
+      background-color: #FFFFFF !important;
+      border-color: #E2E8F0 !important;
+    }
+    html.light .bg-zinc-950 {
+      background-color: #F8FAFC !important;
+    }
+    html.light .bg-zinc-900 {
+      background-color: #FFFFFF !important;
+    }
+    html.light .bg-zinc-900\/80,
+    html.light .bg-zinc-900\/40,
+    html.light .bg-zinc-900\/60,
+    html.light .bg-zinc-900\/95 {
+      background-color: rgba(255, 255, 255, 0.95) !important;
+    }
+    html.light .bg-zinc-800 {
+      background-color: #F1F5F9 !important;
+    }
+    html.light .border-zinc-800,
+    html.light .border-zinc-700 {
+      border-color: #E2E8F0 !important;
+    }
+    html.light .text-white {
+      color: #0F172A !important;
+    }
+    html.light .text-zinc-400,
+    html.light .text-zinc-500 {
+      color: #64748B !important;
+    }
+    html.light .text-zinc-300 {
+      color: #334155 !important;
+    }
+    html.light .field {
+      background-color: #FFFFFF !important;
+      border-color: #CBD5E1 !important;
+      color: #0F172A !important;
+    }
+    html.light header {
+      background-color: rgba(255, 255, 255, 0.9) !important;
+      border-color: #E2E8F0 !important;
     }
   </style>
 </head>
@@ -116,7 +379,7 @@
   <!-- Top Navigation Header -->
   <header class="border-b border-zinc-800/80 bg-zinc-950/80 backdrop-blur-md sticky top-0 z-40 px-4 lg:px-8 py-3.5 flex items-center justify-between">
     <div class="flex items-center space-x-6">
-      <a href="/" class="flex items-center space-x-3 group">
+      <a href="{% if is_admin %}/{% else %}/player{% endif %}" class="flex items-center space-x-3 group">
         <span class="w-9 h-9 rounded-xl bg-purple-600 flex items-center justify-center text-white shadow-lg shadow-purple-500/20 group-hover:scale-105 transition">
           <i class="fa-solid fa-music text-sm"></i>
         </span>
@@ -127,12 +390,15 @@
       </a>
 
       <nav class="hidden md:flex items-center space-x-1">
+        {% if is_admin %}
         <a href="/" class="px-3.5 py-1.5 rounded-full text-xs font-semibold transition {% if active_page == 'dashboard' %}bg-zinc-800 text-white{% else %}text-zinc-400 hover:text-white hover:bg-zinc-900{% endif %}">
           <i class="fa-solid fa-chart-simple mr-1.5 text-purple-400"></i>Dashboard
         </a>
+        {% endif %}
         <a href="/player" class="px-3.5 py-1.5 rounded-full text-xs font-semibold transition {% if active_page == 'player' %}bg-zinc-800 text-white{% else %}text-zinc-400 hover:text-white hover:bg-zinc-900{% endif %}">
           <i class="fa-solid fa-play mr-1.5 text-purple-400"></i>Web Player
         </a>
+        {% if is_admin %}
         <a href="/media" class="px-3.5 py-1.5 rounded-full text-xs font-semibold transition {% if active_page == 'media' %}bg-zinc-800 text-white{% else %}text-zinc-400 hover:text-white hover:bg-zinc-900{% endif %}">
           <i class="fa-solid fa-compact-disc mr-1.5 text-purple-400"></i>Media Library
         </a>
@@ -142,10 +408,54 @@
         <a href="/settings" class="px-3.5 py-1.5 rounded-full text-xs font-semibold transition {% if active_page == 'settings' %}bg-zinc-800 text-white{% else %}text-zinc-400 hover:text-white hover:bg-zinc-900{% endif %}">
           <i class="fa-solid fa-gear mr-1.5 text-purple-400"></i>Settings
         </a>
+        {% endif %}
       </nav>
     </div>
 
-    <div class="flex items-center space-x-3">
+    <div class="flex items-center space-x-2.5">
+      <!-- Theme Accent Selector Dropdown -->
+      <div class="relative group">
+        <button class="btn-ghost w-8 h-8 rounded-full p-0 flex items-center justify-center text-xs" title="Change Theme Accent">
+          <i class="fa-solid fa-palette text-purple-400 group-hover:rotate-12 transition"></i>
+        </button>
+        <div class="absolute right-0 top-full mt-2 w-36 glass-panel p-2 shadow-2xl bg-zinc-900 border border-zinc-700 rounded-xl hidden group-hover:flex flex-col space-y-1 z-50 text-xs">
+          <button onclick="setThemeAccent('purple')" class="w-full flex items-center space-x-2 px-2.5 py-1.5 rounded-lg hover:bg-zinc-800 text-left">
+            <span class="w-3 h-3 rounded-full bg-purple-500"></span>
+            <span class="text-xs">Amethyst</span>
+          </button>
+          <button onclick="setThemeAccent('emerald')" class="w-full flex items-center space-x-2 px-2.5 py-1.5 rounded-lg hover:bg-zinc-800 text-left">
+            <span class="w-3 h-3 rounded-full bg-emerald-500"></span>
+            <span class="text-xs">Emerald</span>
+          </button>
+          <button onclick="setThemeAccent('cyan')" class="w-full flex items-center space-x-2 px-2.5 py-1.5 rounded-lg hover:bg-zinc-800 text-left">
+            <span class="w-3 h-3 rounded-full bg-cyan-500"></span>
+            <span class="text-xs">Electric Cyan</span>
+          </button>
+          <button onclick="setThemeAccent('rose')" class="w-full flex items-center space-x-2 px-2.5 py-1.5 rounded-lg hover:bg-zinc-800 text-left">
+            <span class="w-3 h-3 rounded-full bg-rose-500"></span>
+            <span class="text-xs">Sunset Rose</span>
+          </button>
+          <button onclick="setThemeAccent('amber')" class="w-full flex items-center space-x-2 px-2.5 py-1.5 rounded-lg hover:bg-zinc-800 text-left">
+            <span class="w-3 h-3 rounded-full bg-amber-500"></span>
+            <span class="text-xs">Solar Gold</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Light / Dark Mode Toggle -->
+      <button onclick="toggleThemeMode()" id="nav-theme-toggle-btn" class="btn-ghost w-8 h-8 rounded-full p-0 flex items-center justify-center text-xs text-zinc-400 hover:text-white" title="Toggle Light/Dark Mode">
+        <i id="nav-theme-toggle-icon" class="fa-solid fa-sun"></i>
+      </button>
+
+      {% if username %}
+      <span class="inline-flex items-center px-2.5 py-1 rounded-full text-xs bg-zinc-900 border border-zinc-800 text-zinc-300 font-medium">
+        <i class="fa-solid fa-user text-purple-400 mr-1.5"></i>{{ username }}
+        {% if is_admin %}
+        <span class="text-[9px] uppercase px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-300 font-bold ml-1.5">Admin</span>
+        {% endif %}
+      </span>
+      {% endif %}
+
       <span class="hidden sm:inline-flex items-center px-2.5 py-1 rounded-full text-xs bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 font-mono">
         <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 mr-2 animate-pulse"></span>
         @HydroFlacBot
@@ -163,6 +473,42 @@
   <main class="flex-1">
     {% block content %}{% endblock %}
   </main>
+
+  <script>
+    function updateThemeToggleUI() {
+      const isLight = document.documentElement.classList.contains('light');
+      const navIcon = document.getElementById('nav-theme-toggle-icon');
+      if (navIcon) {
+        navIcon.className = isLight ? 'fa-solid fa-moon text-amber-500' : 'fa-solid fa-sun text-yellow-300';
+      }
+      const playerIcon = document.getElementById('player-theme-toggle-icon');
+      if (playerIcon) {
+        playerIcon.className = isLight ? 'fa-solid fa-moon text-amber-500' : 'fa-solid fa-sun text-yellow-300';
+      }
+    }
+
+    function toggleThemeMode() {
+      const isLight = document.documentElement.classList.contains('light');
+      const root = document.documentElement;
+      if (isLight) {
+        root.classList.remove('light');
+        root.classList.add('dark');
+        localStorage.setItem('tgmusic_theme', 'dark');
+      } else {
+        root.classList.remove('dark');
+        root.classList.add('light');
+        localStorage.setItem('tgmusic_theme', 'light');
+      }
+      updateThemeToggleUI();
+    }
+
+    function setThemeAccent(accent) {
+      document.documentElement.setAttribute('data-accent', accent);
+      localStorage.setItem('tgmusic_accent', accent);
+    }
+
+    document.addEventListener('DOMContentLoaded', updateThemeToggleUI);
+  </script>
 
   {% block scripts %}{% endblock %}
 </body>

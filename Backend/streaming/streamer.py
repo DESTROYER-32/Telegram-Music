@@ -8,7 +8,7 @@ from pyrogram.errors import AuthBytesInvalid, FloodWait
 from pyrogram.file_id import FileId
 from pyrogram.session import Auth, Session
 from Backend.logger import LOGGER
-from Backend.streaming.utils import LRUCache
+from Backend.streaming.utils import LRUCache, repair_flac_metadata
 
 
 class AudioStreamer:
@@ -281,6 +281,8 @@ class AudioStreamer:
                     break
 
                 current_part += 1
+                if current_part == 1 and offset == 0:
+                    chunk = repair_flac_metadata(chunk)
                 if part_count == 1:
                     slice_data = chunk[first_cut:first_cut + total_req_bytes]
                 elif current_part == 1:

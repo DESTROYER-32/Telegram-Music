@@ -9,7 +9,7 @@ from Backend.logger import LOGGER
 # In-memory failure tracking for IP rate limiting: ip -> list of failure timestamps
 _FAILED_ATTEMPTS: Dict[str, List[float]] = defaultdict(list)
 _MAX_FAILURES = 10
-_WINDOW_SECONDS = 300  # 5 minutes
+_WINDOW_SECONDS = 180  # 3 minutes
 
 
 def get_effective_subsonic_creds() -> Tuple[str, str]:
@@ -19,8 +19,26 @@ def get_effective_subsonic_creds() -> Tuple[str, str]:
     return user, pwd
 
 
-def is_ip_rate_limited(ip: str) -> bool:
+def is_local_or_private_ip(ip: str) -> bool:
     if not ip:
+        return True
+    ip = ip.strip()
+    if ip in ("127.0.0.1", "localhost", "::1", "testclient"):
+        return True
+    if ip.startswith("172.") or ip.startswith("10.") or ip.startswith("192.168."):
+        return True
+    return False
+
+
+def reset_ip_rate_limit(ip: Optional[str] = None):
+    if ip:
+        _FAILED_ATTEMPTS.pop(ip, None)
+    else:
+        _FAILED_ATTEMPTS.clear()
+
+
+def is_ip_rate_limited(ip: str) -> bool:
+    if not ip or is_local_or_private_ip(ip):
         return False
     now = time.time()
     attempts = [t for t in _FAILED_ATTEMPTS.get(ip, []) if now - t < _WINDOW_SECONDS]

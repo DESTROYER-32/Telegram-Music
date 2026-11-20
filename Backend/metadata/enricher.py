@@ -213,6 +213,25 @@ class MetadataEngine:
                     except Exception as e:
                         LOGGER.debug(f"Deezer artist lookup failed for {name}: {e}")
 
+                    # 1b. iTunes Podcast / Artist fallback if Deezer had no picture
+                    if not image_large:
+                        try:
+                            it_res = await client.get(
+                                "https://itunes.apple.com/search",
+                                params={"term": name, "limit": 1},
+                            )
+                            if it_res.status_code == 200:
+                                it_results = it_res.json().get("results", [])
+                                if it_results:
+                                    first_res = it_results[0]
+                                    pic = first_res.get("artworkUrl600") or first_res.get("artworkUrl100", "").replace("100x100bb.jpg", "600x600bb.jpg")
+                                    if pic:
+                                        image_large = pic
+                                        image_med = pic
+                                        image_small = pic
+                        except Exception as e:
+                            LOGGER.debug(f"iTunes fallback failed for {name}: {e}")
+
                     # 2. Wikipedia for biography
                     try:
                         wiki_title = urllib.parse.quote(name.replace(" ", "_"), safe="")
@@ -281,7 +300,7 @@ class MetadataEngine:
 
         title = (album_title or "").strip()
         artist = (artist_name or "").strip()
-        if not title or title.lower() in ("singles", "unknown album"):
+        if not title:
             return {
                 "notes": "",
                 "musicBrainzId": "",
@@ -291,10 +310,23 @@ class MetadataEngine:
                 "largeImageUrl": "",
             }
 
+        # If generic Singles or compilation, inherit high-res artwork from artist directly
+        if title.lower() in ("singles", "unknown album", "single") and artist:
+            art_info = await MetadataEngine.get_artist_details(artist)
+            if art_info.get("largeImageUrl"):
+                return {
+                    "notes": f"Singles collection by {artist}",
+                    "musicBrainzId": art_info.get("musicBrainzId", ""),
+                    "lastFmUrl": art_info.get("lastFmUrl", ""),
+                    "smallImageUrl": art_info.get("smallImageUrl", ""),
+                    "mediumImageUrl": art_info.get("mediumImageUrl", ""),
+                    "largeImageUrl": art_info.get("largeImageUrl", ""),
+                }
+
         album_doc = await _db.albums.find_one({"title": title, "artist_name": artist})
         now = time.time()
         if album_doc:
-            if album_doc.get("enriched"):
+            if album_doc.get("enriched") and (album_doc.get("large_image_url") or album_doc.get("notes")):
                 return {
                     "notes": album_doc.get("notes", ""),
                     "musicBrainzId": album_doc.get("musicbrainz_id", ""),
@@ -303,7 +335,7 @@ class MetadataEngine:
                     "mediumImageUrl": album_doc.get("medium_image_url", ""),
                     "largeImageUrl": album_doc.get("large_image_url", ""),
                 }
-            if now - album_doc.get("enriched_failed_at", 0) < 86400:
+            if now - album_doc.get("enriched_failed_at", 0) < 3600:
                 return {
                     "notes": "",
                     "musicBrainzId": "",
@@ -325,22 +357,41 @@ class MetadataEngine:
                 async with httpx.AsyncClient(timeout=6.0, headers={"User-Agent": USER_AGENT}) as client:
                     # 1. Deezer album search for cover art & release info
                     try:
+                        dz_query = f'artist:"{artist}" album:"{title}"' if title.lower() not in ("singles", "unknown album") else artist
                         dz_res = await client.get(
-                            "https://api.deezer.com/search/album",
-                            params={"q": f'artist:"{artist}" album:"{title}"', "limit": 1},
+                            "https://api.deezer.com/search/album" if title.lower() not in ("singles", "unknown album") else "https://api.deezer.com/search",
+                            params={"q": dz_query, "limit": 1},
                         )
                         if dz_res.status_code == 200:
                             dz_data = dz_res.json().get("data", [])
                             if dz_data:
-                                first_alb = dz_data[0]
+                                first_alb = dz_data[0].get("album", dz_data[0]) if "album" in dz_data[0] else dz_data[0]
                                 image_small = first_alb.get("cover_small") or ""
                                 image_med = first_alb.get("cover_medium") or ""
                                 image_large = first_alb.get("cover_xl") or first_alb.get("cover_big") or ""
-                                notes = f"Release by {artist}. Track count: {first_alb.get('nb_tracks', 'N/A')}."
+                                notes = f"Release by {artist}."
                     except Exception as e:
                         LOGGER.debug(f"Deezer album lookup failed for {title}: {e}")
 
-                    # 2. MusicBrainz for album MBID
+                    # 2. iTunes Search API fallback if Deezer didn't find artwork
+                    if not image_large:
+                        try:
+                            it_term = f"{artist} {title}".strip()
+                            it_res = await client.get(
+                                "https://itunes.apple.com/search",
+                                params={"term": it_term, "entity": "album", "limit": 1},
+                            )
+                            if it_res.status_code == 200:
+                                results = it_res.json().get("results", [])
+                                if results:
+                                    art100 = results[0].get("artworkUrl100", "")
+                                    if art100:
+                                        image_large = art100.replace("100x100bb.jpg", "600x600bb.jpg")
+                                        image_med = art100
+                        except Exception as e:
+                            LOGGER.debug(f"iTunes album lookup failed for {title}: {e}")
+
+                    # 3. MusicBrainz for album MBID
                     try:
                         mb_res = await client.get(
                             "https://musicbrainz.org/ws/2/release/",
@@ -378,3 +429,85 @@ class MetadataEngine:
             "mediumImageUrl": image_med,
             "largeImageUrl": image_large,
         }
+
+    @staticmethod
+    async def get_track_artwork(title: str, artist: str, album: str = "") -> Optional[str]:
+        """
+        Search high-resolution artwork for a track using Deezer and iTunes.
+        Returns a high-res cover image URL, or None if not found.
+        """
+        clean_title = re.sub(r"[\(\[\{].*?[\)\]\}]", "", title or "").strip()
+        clean_artist = re.sub(r"[\(\[\{].*?[\)\]\}]", "", artist or "").strip()
+        query = f"{clean_artist} {clean_title}".strip()
+        if not query:
+            return None
+
+        try:
+            async with _API_SEMAPHORE:
+                async with httpx.AsyncClient(timeout=5.0, headers={"User-Agent": USER_AGENT}) as client:
+                    # 1. Deezer Track Search
+                    try:
+                        dz_res = await client.get(
+                            "https://api.deezer.com/search",
+                            params={"q": query, "limit": 1},
+                        )
+                        if dz_res.status_code == 200:
+                            data = dz_res.json().get("data", [])
+                            if data:
+                                alb = data[0].get("album", {})
+                                url = alb.get("cover_xl") or alb.get("cover_big") or alb.get("cover_medium")
+                                if url:
+                                    return url
+                    except Exception as e:
+                        LOGGER.debug(f"Deezer track search failed for {query}: {e}")
+
+                    # 2. iTunes Search API fallback (offers 600x600 artwork)
+                    try:
+                        it_res = await client.get(
+                            "https://itunes.apple.com/search",
+                            params={"term": query, "entity": "song", "limit": 1},
+                        )
+                        if it_res.status_code == 200:
+                            results = it_res.json().get("results", [])
+                            if results:
+                                art100 = results[0].get("artworkUrl100", "")
+                                if art100:
+                                    return art100.replace("100x100bb.jpg", "600x600bb.jpg").replace("100x100bb.png", "600x600bb.png")
+                    except Exception as e:
+                        LOGGER.debug(f"iTunes track search failed for {query}: {e}")
+
+                    # 3. If album is specified and not Singles, try Deezer album
+                    if album and album.lower() not in ("singles", "unknown album", ""):
+                        try:
+                            dz_alb = await client.get(
+                                "https://api.deezer.com/search/album",
+                                params={"q": f'artist:"{clean_artist}" album:"{album}"', "limit": 1},
+                            )
+                            if dz_alb.status_code == 200:
+                                a_data = dz_alb.json().get("data", [])
+                                if a_data:
+                                    url = a_data[0].get("cover_xl") or a_data[0].get("cover_big")
+                                    if url:
+                                        return url
+                        except Exception:
+                            pass
+
+                    # 4. Fallback to artist portrait
+                    if clean_artist:
+                        try:
+                            dz_art = await client.get(
+                                "https://api.deezer.com/search/artist",
+                                params={"q": clean_artist, "limit": 1},
+                            )
+                            if dz_art.status_code == 200:
+                                art_data = dz_art.json().get("data", [])
+                                if art_data:
+                                    url = art_data[0].get("picture_xl") or art_data[0].get("picture_big")
+                                    if url:
+                                        return url
+                        except Exception:
+                            pass
+        except Exception as e:
+            LOGGER.debug(f"Error fetching track artwork for {query}: {e}")
+
+        return None

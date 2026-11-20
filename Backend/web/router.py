@@ -38,6 +38,10 @@ def is_authenticated(request: Request) -> bool:
     return bool(request.session.get("authenticated"))
 
 
+def is_admin(request: Request) -> bool:
+    return bool(request.session.get("authenticated") and request.session.get("is_admin"))
+
+
 def require_session(request: Request):
     if not is_authenticated(request):
         raise HTTPException(status_code=401, detail="Authentication required")
@@ -79,18 +83,49 @@ async def require_stream_access(request: Request):
     raise HTTPException(status_code=401, detail="Authentication required")
 
 
+async def is_admin_request(request: Request) -> bool:
+    # 1. Session admin check
+    if is_admin(request):
+        return True
+
+    # 2. Check X-API-Token or Bearer Authorization token with admin privilege
+    token = request.headers.get("X-API-Token")
+    auth_header = request.headers.get("Authorization", "")
+    if auth_header.startswith("Bearer "):
+        token = auth_header[7:].strip()
+    if not token:
+        token = request.query_params.get("token")
+
+    if token:
+        tok_doc = await MusicDB.get_api_token(token)
+        if tok_doc and tok_doc.get("is_active", True) and tok_doc.get("is_admin"):
+            return True
+
+    return False
+
+
+async def require_admin(request: Request):
+    if not await is_admin_request(request):
+        if not is_authenticated(request):
+            raise HTTPException(status_code=401, detail="Authentication required")
+        raise HTTPException(status_code=403, detail="Administrator privileges required")
+    return True
+
+
 api_router = APIRouter(dependencies=[Depends(require_session)])
+admin_api_router = APIRouter(dependencies=[Depends(require_admin)])
 stream_api_router = APIRouter(dependencies=[Depends(require_stream_access)])
 
 
 @web_router.get("/login", response_class=HTMLResponse)
 async def login_get(request: Request):
     if is_authenticated(request):
-        return RedirectResponse(url="/", status_code=302)
+        target = "/" if is_admin(request) else "/player"
+        return RedirectResponse(url=target, status_code=302)
     return templates.TemplateResponse(
         request=request,
         name="login.html",
-        context={"is_authenticated": False, "error": None},
+        context={"is_authenticated": False, "is_admin": False, "error": None},
     )
 
 
@@ -105,25 +140,48 @@ async def login_post(
         return templates.TemplateResponse(
             request=request,
             name="login.html",
-            context={"is_authenticated": False, "error": "Too many failed attempts. Please try again later."},
+            context={"is_authenticated": False, "is_admin": False, "error": "Too many failed attempts. Please try again later."},
             status_code=429,
         )
 
     expected_user, expected_pass = get_effective_subsonic_creds()
-    valid_user = safe_str_compare(username.strip().lower(), expected_user.lower())
-    valid_pass = safe_str_compare(password.strip(), expected_pass)
+    valid_admin_user = safe_str_compare(username.strip().lower(), expected_user.lower())
+    valid_admin_pass = safe_str_compare(password.strip(), expected_pass)
 
-    if valid_user and valid_pass:
+    if valid_admin_user and valid_admin_pass:
         record_auth_success(client_ip)
         request.session["authenticated"] = True
         request.session["username"] = username.strip()
+        request.session["is_admin"] = True
         return RedirectResponse(url="/", status_code=302)
+
+    # Check MongoDB Subsonic Users created via Access Management
+    db_user = await MusicDB.get_user(username.strip())
+    if db_user and safe_str_compare(password.strip(), db_user.get("password", "")):
+        record_auth_success(client_ip)
+        user_is_admin = bool(db_user.get("adminRole", False))
+        request.session["authenticated"] = True
+        request.session["username"] = db_user["username"]
+        request.session["is_admin"] = user_is_admin
+        target = "/" if user_is_admin else "/player"
+        return RedirectResponse(url=target, status_code=302)
+
+    # Check API Tokens
+    tok = await MusicDB.get_api_token(password.strip() or username.strip())
+    if tok and tok.get("is_active", True):
+        record_auth_success(client_ip)
+        token_is_admin = bool(tok.get("is_admin", False))
+        request.session["authenticated"] = True
+        request.session["username"] = tok.get("username", tok.get("name", "token_user"))
+        request.session["is_admin"] = token_is_admin
+        target = "/" if token_is_admin else "/player"
+        return RedirectResponse(url=target, status_code=302)
 
     record_auth_failure(client_ip)
     return templates.TemplateResponse(
         request=request,
         name="login.html",
-        context={"is_authenticated": False, "error": "Invalid username or password."},
+        context={"is_authenticated": False, "is_admin": False, "error": "Invalid username or password."},
         status_code=401,
     )
 
@@ -138,6 +196,8 @@ async def logout(request: Request):
 async def dashboard_page(request: Request):
     if not is_authenticated(request):
         return RedirectResponse(url="/login", status_code=302)
+    if not is_admin(request):
+        return RedirectResponse(url="/player", status_code=302)
 
     expected_user, expected_pass = get_effective_subsonic_creds()
     stats = await MusicDB.get_stats()
@@ -147,6 +207,8 @@ async def dashboard_page(request: Request):
         name="dashboard.html",
         context={
             "is_authenticated": True,
+            "is_admin": True,
+            "username": request.session.get("username", "admin"),
             "active_page": "dashboard",
             "stats": stats,
             "subsonic_user": expected_user,
@@ -161,13 +223,16 @@ async def player_page(request: Request):
     if not is_authenticated(request):
         return RedirectResponse(url="/login", status_code=302)
 
-    expected_user, expected_pass = get_effective_subsonic_creds()
+    admin_status = is_admin(request)
+    expected_user, expected_pass = get_effective_subsonic_creds() if admin_status else ("", "")
     stats = await MusicDB.get_stats()
     return templates.TemplateResponse(
         request=request,
         name="player.html",
         context={
             "is_authenticated": True,
+            "is_admin": admin_status,
+            "username": request.session.get("username", "user"),
             "active_page": "player",
             "stats": stats,
             "subsonic_user": expected_user,
@@ -181,12 +246,16 @@ async def player_page(request: Request):
 async def media_page(request: Request):
     if not is_authenticated(request):
         return RedirectResponse(url="/login", status_code=302)
+    if not is_admin(request):
+        return RedirectResponse(url="/player", status_code=302)
 
     return templates.TemplateResponse(
         request=request,
         name="media.html",
         context={
             "is_authenticated": True,
+            "is_admin": True,
+            "username": request.session.get("username", "admin"),
             "active_page": "media",
             "config": Config,
         },
@@ -197,12 +266,16 @@ async def media_page(request: Request):
 async def settings_page(request: Request):
     if not is_authenticated(request):
         return RedirectResponse(url="/login", status_code=302)
+    if not is_admin(request):
+        return RedirectResponse(url="/player", status_code=302)
 
     return templates.TemplateResponse(
         request=request,
         name="settings.html",
         context={
             "is_authenticated": True,
+            "is_admin": True,
+            "username": request.session.get("username", "admin"),
             "active_page": "settings",
             "config": Config,
         },
@@ -213,6 +286,8 @@ async def settings_page(request: Request):
 async def access_page(request: Request):
     if not is_authenticated(request):
         return RedirectResponse(url="/login", status_code=302)
+    if not is_admin(request):
+        return RedirectResponse(url="/player", status_code=302)
 
     expected_user, expected_pass = get_effective_subsonic_creds()
     tokens = await MusicDB.get_api_tokens()
@@ -222,6 +297,8 @@ async def access_page(request: Request):
         name="access_manage.html",
         context={
             "is_authenticated": True,
+            "is_admin": True,
+            "username": request.session.get("username", "admin"),
             "active_page": "access",
             "tokens": tokens,
             "users": users,
@@ -264,7 +341,7 @@ async def api_search(q: str = Query(...)):
     return await MusicDB.search(q, limit=30)
 
 
-@api_router.get("/api/channels")
+@admin_api_router.get("/api/channels")
 async def api_get_channels():
     from Backend.telegram.scanner import scan_manager
     channels = await MusicDB.get_channels()
@@ -274,74 +351,131 @@ async def api_get_channels():
     return channels
 
 
-@api_router.post("/api/channels")
+def _parse_channel_input(raw):
+    import re
+    s = str(raw).strip()
+    if not s:
+        return None, None
+    c_match = re.search(r"t\.me/c/(\d+)", s)
+    if c_match:
+        return int(f"-100{c_match.group(1)}"), None
+
+    u_match = re.search(r"t\.me/([a-zA-Z0-9_]+)", s)
+    if u_match:
+        return None, u_match.group(1)
+
+    try:
+        val = int(s)
+        if val > 0 and len(s) >= 9:
+            return int(f"-100{s}"), None
+        return val, None
+    except ValueError:
+        pass
+
+    return None, s.lstrip("@").strip()
+
+
+@admin_api_router.post("/api/channels")
 async def api_add_channel(request: Request):
     try:
         data = await request.json()
     except Exception:
         data = {}
-    channel_id_raw = data.get("channel_id")
+    channel_id_raw = data.get("channel_id") or data.get("identifier")
     if not channel_id_raw:
-        raise HTTPException(status_code=400, detail="Missing channel_id")
+        raise HTTPException(status_code=400, detail="Missing channel_id or username")
 
-    try:
-        channel_id = int(str(channel_id_raw).strip())
-    except ValueError:
-        raise HTTPException(status_code=400, detail="channel_id must be an integer (e.g. -1001737335544)")
-
+    cid, uname = _parse_channel_input(channel_id_raw)
     title = data.get("title", "").strip()
-    username = data.get("username", "").strip()
-    doc = await MusicDB.add_channel(channel_id, title=title, username=username)
-    return {"status": "ok", "channel": doc}
+    username = data.get("username", "").strip() or (uname or "")
+
+    stream_bot = getattr(bot, "StreamBot", None)
+    target = cid if cid is not None else (f"@{uname}" if uname else None)
+    if stream_bot and getattr(stream_bot, "is_connected", False) and target:
+        try:
+            chat = await stream_bot.get_chat(target)
+            cid = chat.id
+            if not title and getattr(chat, "title", None):
+                title = chat.title
+            if not username and getattr(chat, "username", None):
+                username = chat.username
+        except Exception as e:
+            if cid is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Could not resolve Telegram channel '{channel_id_raw}': {e}. Ensure the bot is added as an administrator to the channel, or enter the numeric channel ID.",
+                )
+
+    if cid is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Could not determine channel ID. Please provide a numeric ID (e.g. -1001737335544) or @username.",
+        )
+
+    if not title:
+        title = f"Channel {cid}"
+
+    doc = await MusicDB.add_channel(cid, title=title, username=username)
+
+    from Backend.telegram.scanner import invalidate_channel_cache, scan_manager
+    invalidate_channel_cache()
+
+    start_scan = data.get("start_scan") or data.get("scan_now")
+    if start_scan:
+        import asyncio
+        asyncio.create_task(scan_manager.start_scan(cid, resume=True))
+
+    return {"status": "ok", "channel": doc, "scan_started": bool(start_scan)}
 
 
-@api_router.delete("/api/channels/{channel_id}")
+@admin_api_router.delete("/api/channels/{channel_id}")
 async def api_delete_channel(channel_id: int):
-    from Backend.telegram.scanner import scan_manager
+    from Backend.telegram.scanner import invalidate_channel_cache, scan_manager
     scan_manager.cancel_scan(channel_id)
     success = await MusicDB.remove_channel(channel_id)
+    invalidate_channel_cache()
     return {"status": "ok" if success else "not_found", "channel_id": channel_id}
 
 
-@api_router.post("/api/channels/{channel_id}/scan")
+@admin_api_router.post("/api/channels/{channel_id}/scan")
 async def api_channel_scan(channel_id: int):
     from Backend.telegram.scanner import scan_manager
     res = await scan_manager.start_scan(channel_id, resume=True)
     return res
 
 
-@api_router.post("/api/channels/{channel_id}/pause")
+@admin_api_router.post("/api/channels/{channel_id}/pause")
 async def api_channel_pause(channel_id: int):
     from Backend.telegram.scanner import scan_manager
     success = scan_manager.pause_scan(channel_id)
     return {"status": "paused" if success else "not_scanning", "channel_id": channel_id}
 
 
-@api_router.post("/api/channels/{channel_id}/cancel")
+@admin_api_router.post("/api/channels/{channel_id}/cancel")
 async def api_channel_cancel(channel_id: int):
     from Backend.telegram.scanner import scan_manager
     success = scan_manager.cancel_scan(channel_id)
     return {"status": "cancelled" if success else "not_found", "channel_id": channel_id}
 
 
-@api_router.get("/api/channels/scan_status")
+@admin_api_router.get("/api/channels/scan_status")
 async def api_scan_status():
     from Backend.telegram.scanner import scan_manager
     return scan_manager.get_all_progress()
 
 
-@api_router.get("/api/clients")
+@admin_api_router.get("/api/clients")
 async def api_get_clients():
     from Backend.telegram.clients import get_clients_status
     return get_clients_status()
 
 
-@api_router.get("/api/settings")
+@admin_api_router.get("/api/settings")
 async def api_get_settings():
     return await MusicDB.get_settings()
 
 
-@api_router.post("/api/settings")
+@admin_api_router.post("/api/settings")
 async def api_update_settings(request: Request):
     try:
         data = await request.json()
@@ -358,7 +492,7 @@ async def api_update_settings(request: Request):
     return {"status": "ok", "settings": updated}
 
 
-@api_router.post("/api/scan")
+@admin_api_router.post("/api/scan")
 async def api_trigger_scan():
     from Backend.telegram.scanner import scan_manager
     channels = await MusicDB.get_channels()
@@ -368,6 +502,40 @@ async def api_trigger_scan():
             r = await scan_manager.start_scan(ch["channel_id"], resume=True)
             results.append(r)
     return {"status": "scans_started", "channels": results}
+
+
+@admin_api_router.post("/api/scan/clear")
+async def api_clear_scan_database(request: Request):
+    """Clear all scanned tracks, albums, artists, and reset channel scan cursors."""
+    from Backend.telegram.scanner import scan_manager
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+
+    channel_id = data.get("channel_id")
+    if channel_id:
+        try:
+            cid = int(channel_id)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid channel_id")
+        scan_manager.reset_channel_progress(cid)
+        res = await MusicDB.clear_scan_database(channel_id=cid)
+        return res
+
+    # Clear all channels
+    scan_manager.reset_all_progress()
+    res = await MusicDB.clear_scan_database()
+    return res
+
+
+@admin_api_router.post("/api/channels/{channel_id}/clear")
+async def api_clear_channel_scan(channel_id: int):
+    """Clear scanned tracks and reset scan cursor for a specific channel."""
+    from Backend.telegram.scanner import scan_manager
+    scan_manager.reset_channel_progress(channel_id)
+    res = await MusicDB.clear_scan_database(channel_id=channel_id)
+    return res
 
 
 @stream_api_router.api_route("/api/stream/{track_id}", methods=["GET", "HEAD"])
@@ -398,10 +566,12 @@ async def api_stream_audio(
     mime = normalize_audio_mime(track.get("file_name", "audio.mp3"), track.get("mime_type"))
     file_name = track.get("file_name", "audio.mp3")
 
+    origin = request.headers.get("origin")
     headers = {
         "Accept-Ranges": "bytes",
         "Content-Type": mime,
-        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Origin": origin if origin else "*",
+        "Access-Control-Allow-Credentials": "true" if origin else "false",
         "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
         "Access-Control-Allow-Headers": "Range, Content-Type, Accept, Authorization, X-API-Token",
         "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges",
@@ -449,11 +619,13 @@ async def api_stream_audio(
 
 
 @stream_api_router.options("/api/stream/{track_id}")
-async def options_stream_audio(track_id: str):
+async def options_stream_audio(request: Request, track_id: str):
+    origin = request.headers.get("origin")
     return Response(
         status_code=200,
         headers={
-            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Origin": origin if origin else "*",
+            "Access-Control-Allow-Credentials": "true" if origin else "false",
             "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
             "Access-Control-Allow-Headers": "Range, Content-Type, Accept, Authorization, X-API-Token",
             "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges",
@@ -463,19 +635,19 @@ async def options_stream_audio(track_id: str):
 
 # --- Live Stream Monitor & Telemetry Endpoints ---
 
-@api_router.get("/api/streams/active")
+@admin_api_router.get("/api/streams/active")
 async def api_get_active_streams():
     """Return list of real-time active audio streams."""
     return StreamMonitor.get_active_streams()
 
 
-@api_router.get("/api/streams/recent")
+@admin_api_router.get("/api/streams/recent")
 async def api_get_recent_streams(limit: int = 15):
     """Return recently finished or disconnected playback sessions."""
     return StreamMonitor.get_recent_streams(limit=limit)
 
 
-@api_router.get("/api/analytics/summary")
+@admin_api_router.get("/api/analytics/summary")
 async def api_get_analytics_summary():
     """Return aggregated audio playback analytics and bandwidth stats."""
     summary = await MusicDB.get_analytics_summary()
@@ -673,12 +845,12 @@ async def api_unstar_item(request: Request):
 
 # --- API Tokens & Quota Management ---
 
-@api_router.get("/api/tokens")
+@admin_api_router.get("/api/tokens")
 async def api_list_tokens():
     return await MusicDB.get_api_tokens()
 
 
-@api_router.post("/api/tokens")
+@admin_api_router.post("/api/tokens")
 async def api_create_token(request: Request):
     try:
         data = await request.json()
@@ -706,7 +878,7 @@ async def api_create_token(request: Request):
     return {"status": "ok", "token": token_doc}
 
 
-@api_router.delete("/api/tokens/{token_str}")
+@admin_api_router.delete("/api/tokens/{token_str}")
 async def api_delete_token(token_str: str):
     ok = await MusicDB.delete_api_token(token_str)
     if not ok:
@@ -716,12 +888,12 @@ async def api_delete_token(token_str: str):
 
 # --- Multi-User Management (Subsonic Accounts) ---
 
-@api_router.get("/api/users")
+@admin_api_router.get("/api/users")
 async def api_list_users():
     return await MusicDB.get_users()
 
 
-@api_router.post("/api/users")
+@admin_api_router.post("/api/users")
 async def api_create_user(request: Request):
     try:
         data = await request.json()
@@ -741,7 +913,7 @@ async def api_create_user(request: Request):
     return {"status": "ok", "username": created}
 
 
-@api_router.put("/api/users/{username}")
+@admin_api_router.put("/api/users/{username}")
 async def api_update_user(username: str, request: Request):
     try:
         data = await request.json()
@@ -758,7 +930,7 @@ async def api_update_user(username: str, request: Request):
     return {"status": "ok"}
 
 
-@api_router.delete("/api/users/{username}")
+@admin_api_router.delete("/api/users/{username}")
 async def api_delete_user(username: str):
     ok = await MusicDB.delete_user(username)
     if not ok:
@@ -769,4 +941,5 @@ async def api_delete_user(username: str):
 
 
 web_router.include_router(api_router)
+web_router.include_router(admin_api_router)
 web_router.include_router(stream_api_router)

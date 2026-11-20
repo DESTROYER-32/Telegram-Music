@@ -44,6 +44,41 @@
     opacity: 1;
     transform: translateY(0);
   }
+
+  /* Player Light Mode Adaptations */
+  html.light .h-\[calc\(100vh-65px\)\] {
+    background-color: #F8FAFC !important;
+    color: #0F172A !important;
+  }
+  html.light aside {
+    background-color: #FFFFFF !important;
+    border-color: #E2E8F0 !important;
+  }
+  html.light main {
+    background-color: #F8FAFC !important;
+  }
+  html.light .glass-card {
+    background: #FFFFFF !important;
+    border-color: #E2E8F0 !important;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05);
+  }
+  html.light .glass-card:hover {
+    background: #F1F5F9 !important;
+    border-color: var(--primary) !important;
+  }
+  html.light #player-dock {
+    background-color: rgba(255, 255, 255, 0.98) !important;
+    border-color: #E2E8F0 !important;
+    box-shadow: 0 -4px 12px rgba(0, 0, 0, 0.05);
+  }
+  html.light #drawer-queue,
+  html.light #drawer-visualizer {
+    background-color: rgba(255, 255, 255, 0.98) !important;
+    border-color: #E2E8F0 !important;
+  }
+  html.light tr:hover {
+    background-color: #F1F5F9 !important;
+  }
 </style>
 
 <div class="h-[calc(100vh-65px)] flex overflow-hidden select-none bg-zinc-950 text-white">
@@ -125,7 +160,41 @@
       </div>
 
       <!-- Right Action Badges & Drawer Toggles -->
-      <div class="flex items-center space-x-3">
+      <div class="flex items-center space-x-2.5">
+        <!-- Theme Accent Dropdown -->
+        <div class="relative group">
+          <button class="btn-ghost w-8 h-8 rounded-full p-0 flex items-center justify-center text-xs" title="Change Theme Accent">
+            <i class="fa-solid fa-palette text-purple-400 group-hover:rotate-12 transition"></i>
+          </button>
+          <div class="absolute right-0 top-full mt-2 w-36 glass-panel p-2 shadow-2xl bg-zinc-900 border border-zinc-700 rounded-xl hidden group-hover:flex flex-col space-y-1 z-50 text-xs">
+            <button onclick="setThemeAccent('purple')" class="w-full flex items-center space-x-2 px-2.5 py-1.5 rounded-lg hover:bg-zinc-800 text-left">
+              <span class="w-3 h-3 rounded-full bg-purple-500"></span>
+              <span class="text-xs">Amethyst</span>
+            </button>
+            <button onclick="setThemeAccent('emerald')" class="w-full flex items-center space-x-2 px-2.5 py-1.5 rounded-lg hover:bg-zinc-800 text-left">
+              <span class="w-3 h-3 rounded-full bg-emerald-500"></span>
+              <span class="text-xs">Emerald</span>
+            </button>
+            <button onclick="setThemeAccent('cyan')" class="w-full flex items-center space-x-2 px-2.5 py-1.5 rounded-lg hover:bg-zinc-800 text-left">
+              <span class="w-3 h-3 rounded-full bg-cyan-500"></span>
+              <span class="text-xs">Electric Cyan</span>
+            </button>
+            <button onclick="setThemeAccent('rose')" class="w-full flex items-center space-x-2 px-2.5 py-1.5 rounded-lg hover:bg-zinc-800 text-left">
+              <span class="w-3 h-3 rounded-full bg-rose-500"></span>
+              <span class="text-xs">Sunset Rose</span>
+            </button>
+            <button onclick="setThemeAccent('amber')" class="w-full flex items-center space-x-2 px-2.5 py-1.5 rounded-lg hover:bg-zinc-800 text-left">
+              <span class="w-3 h-3 rounded-full bg-amber-500"></span>
+              <span class="text-xs">Solar Gold</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Mode Toggle -->
+        <button onclick="toggleThemeMode()" id="player-theme-toggle-btn" class="btn-ghost w-8 h-8 rounded-full p-0 flex items-center justify-center text-xs text-zinc-400 hover:text-white" title="Toggle Light/Dark Mode">
+          <i id="player-theme-toggle-icon" class="fa-solid fa-sun"></i>
+        </button>
+
         <button onclick="toggleQueueDrawer()" id="btn-toggle-queue" class="px-3 py-1.5 rounded-lg text-xs font-medium text-zinc-300 hover:text-white bg-zinc-900 border border-zinc-800 transition flex items-center space-x-1.5">
           <i class="fa-solid fa-list-ul text-purple-400"></i>
           <span id="queue-badge-count">Queue (0)</span>
@@ -424,7 +493,7 @@
   </div>
 </div>
 
-<!-- Browser HTML5 Audio Element with CORS -->
-<audio id="audio-engine" crossorigin="anonymous" preload="auto"></audio>
-<script src="/static/js/app.js"></script>
+<!-- Browser HTML5 Native Audio Engine (same-origin credentials preserved) -->
+<audio id="audio-engine" preload="auto"></audio>
+<script src="/static/js/app.js?v=2.2.0"></script>
 {% endblock %}
