@@ -1,6 +1,9 @@
 {% extends "base.html" %}
 
-{% block title %}Telegram Music - Web Player{% endblock %}
+{% block title %}Web Player{% endblock %}
+
+{% block body_class %}player-page h-screen overflow-hidden{% endblock %}
+{% block main_class %}overflow-hidden{% endblock %}
 
 {% block content %}
 <style>
@@ -81,7 +84,7 @@
   }
 </style>
 
-<div class="h-[calc(100vh-65px)] flex overflow-hidden select-none bg-zinc-950 text-white">
+<div class="flex-1 min-h-0 flex overflow-hidden select-none bg-zinc-950 text-white">
 
   <!-- 1. Left Sidebar Navigation -->
   <aside class="w-64 bg-zinc-950 border-r border-zinc-800/80 flex flex-col p-4 space-y-6 shrink-0 hidden md:flex">
@@ -174,7 +177,7 @@
     </div>
 
     <!-- Scrollable Content Area -->
-    <div id="stage-content" class="flex-1 overflow-y-auto p-6 md:p-8 space-y-8 pb-36">
+    <div id="stage-content" class="flex-1 overflow-y-auto p-6 md:p-8 space-y-8 pb-12">
 
       <!-- VIEW A: HOME FEED -->
       <div id="view-home" class="space-y-8">
@@ -193,7 +196,7 @@
           <div class="flex items-center justify-between">
             <h2 class="text-xl font-bold text-white flex items-center space-x-2">
               <i class="fa-solid fa-bolt text-purple-400 text-sm"></i>
-              <span>Recently Added to Telegram</span>
+              <span>Recently Added</span>
             </h2>
             <button onclick="switchStageView('library')" class="text-xs text-zinc-400 hover:text-white">Show all</button>
           </div>
@@ -233,17 +236,17 @@
           </div>
         </div>
 
-        <!-- Section 4: Lossless 24-bit FLAC Showcase -->
-        <div class="space-y-4">
+        <!-- Section 4: Top Tracks Showcase -->
+        <div class="space-y-4" id="section-top-tracks">
           <div class="flex items-center justify-between">
             <h2 class="text-xl font-bold text-white flex items-center space-x-2">
-              <i class="fa-solid fa-award text-amber-400 text-sm"></i>
-              <span>Audiophile Hi-Res Lossless Showcase</span>
+              <i class="fa-solid fa-fire text-amber-400 text-sm"></i>
+              <span>Top Tracks</span>
             </h2>
-            <span class="text-xs font-mono text-purple-400">Pure Telegram FLAC Stream</span>
+            <span class="text-xs font-mono text-zinc-400">Most Streamed</span>
           </div>
 
-          <div id="home-flac-container" class="glass-panel overflow-hidden bg-zinc-900/40">
+          <div id="home-top-tracks-container" class="glass-panel overflow-hidden bg-zinc-900/40">
             <!-- Populated dynamically -->
           </div>
         </div>
@@ -331,16 +334,16 @@
     </div>
 
     <!-- 3. Drawer: Queue Sidebar (Sliding panel) -->
-    <div id="drawer-queue" class="absolute top-14 right-0 bottom-32 w-80 bg-zinc-950/95 backdrop-blur-xl border-l border-zinc-800/80 p-4 hidden flex-col z-20 space-y-3">
+    <div id="drawer-queue" class="absolute top-14 right-0 bottom-0 w-80 bg-zinc-950/95 backdrop-blur-xl border-l border-zinc-800/80 p-4 hidden flex-col z-20 space-y-3">
       <div class="flex items-center justify-between pb-2 border-b border-zinc-800">
         <h3 class="text-xs font-bold text-white uppercase tracking-wider">Play Queue</h3>
         <button onclick="toggleQueueDrawer()" class="text-zinc-400 hover:text-white text-xs"><i class="fa-solid fa-xmark"></i></button>
       </div>
-      <div id="queue-container" class="flex-1 overflow-y-auto space-y-1 pr-1"></div>
+      <div id="queue-container" class="flex-1 overflow-y-auto space-y-1 pr-1 pb-2"></div>
     </div>
 
     <!-- 4. Drawer: Synced Lyrics & Vinyl Visualizer -->
-    <div id="drawer-visualizer" class="absolute inset-x-0 top-14 bottom-32 bg-zinc-950/95 backdrop-blur-2xl z-20 hidden flex-col items-center justify-center p-6 space-y-6">
+    <div id="drawer-visualizer" class="absolute inset-x-0 top-14 bottom-0 bg-zinc-950/95 backdrop-blur-2xl z-20 hidden flex-col items-center justify-center p-6 space-y-6">
       <div class="absolute top-4 right-6">
         <button onclick="toggleVisualizerDrawer()" class="text-zinc-400 hover:text-white text-lg"><i class="fa-solid fa-xmark"></i></button>
       </div>
@@ -370,7 +373,7 @@
         </div>
         <div class="text-center">
           <h2 id="now-title" class="text-2xl font-bold text-white">Select a track</h2>
-          <p id="now-artist" class="text-sm text-zinc-400">Telegram Music Server</p>
+          <p id="now-artist" class="text-sm text-zinc-400">Ready to play</p>
         </div>
       </div>
 
@@ -386,8 +389,8 @@
 
 </div>
 
-<!-- 5. Persistent Bottom Player Dock -->
-<footer class="fixed bottom-0 left-0 right-0 h-24 bg-zinc-950/95 backdrop-blur-2xl border-t border-zinc-800/80 px-4 md:px-8 flex items-center justify-between z-50">
+<!-- 5. Persistent Bottom Player Dock (In-flow layout separation) -->
+<footer class="shrink-0 h-24 bg-zinc-950/95 backdrop-blur-2xl border-t border-zinc-800/80 px-4 md:px-8 flex items-center justify-between z-10 select-none">
   
   <!-- Left: Currently Playing Track Metadata -->
   <div class="w-1/4 flex items-center space-x-3.5 min-w-0">

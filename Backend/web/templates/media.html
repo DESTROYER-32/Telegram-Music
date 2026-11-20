@@ -3,7 +3,7 @@
 {% block title %}Media Library & Discography - Telegram Music Server{% endblock %}
 
 {% block content %}
-<div class="max-w-7xl mx-auto px-4 lg:px-8 py-8 space-y-6">
+<div class="max-w-7xl mx-auto px-4 lg:px-8 py-8 space-y-6 pb-32">
 
   <!-- Header & View Switcher -->
   <div class="flex flex-col md:flex-row md:items-center justify-between gap-4">
@@ -84,6 +84,9 @@
   <div id="container-artists" class="hidden grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
     <!-- Populated by JavaScript -->
   </div>
+
+  <!-- Bottom clearance for mini-player -->
+  <div class="w-full shrink-0 pointer-events-none" style="height: 5rem;" aria-hidden="true"></div>
 
 </div>
 

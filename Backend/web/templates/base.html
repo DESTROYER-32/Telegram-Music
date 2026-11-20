@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-  <title>{% block title %}Telegram Music{% endblock %}</title>
+  <title>{% block title %}Music Player{% endblock %}</title>
 
   <script>
     window.TG_CURRENT_USER = {{ (username or "") | tojson }};
@@ -382,11 +382,11 @@
     }
   </style>
 </head>
-<body class="min-h-screen flex flex-col">
+<body class="min-h-screen flex flex-col {% block body_class %}{% endblock %}">
 
   {% if is_authenticated %}
   <!-- Top Navigation Header -->
-  <header class="border-b border-zinc-800/80 bg-zinc-950/80 backdrop-blur-md sticky top-0 z-40 px-4 lg:px-8 py-3.5 flex items-center justify-between">
+  <header class="border-b border-zinc-800/80 bg-zinc-950/80 backdrop-blur-md sticky top-0 z-40 px-4 lg:px-8 py-3.5 flex items-center justify-between shrink-0">
     <div class="flex items-center space-x-6">
       <a href="{% if is_admin %}/{% else %}/player{% endif %}" class="flex items-center space-x-3 group">
         <span class="w-9 h-9 rounded-xl bg-purple-600 flex items-center justify-center text-white shadow-lg shadow-purple-500/20 group-hover:scale-105 transition">
@@ -394,20 +394,18 @@
         </span>
         <div>
           <span class="text-base font-bold tracking-tight text-white block leading-none">TG Music</span>
-          <span class="text-[11px] text-zinc-400 font-mono leading-none">Telegram Cloud Server</span>
+          <span class="text-[11px] text-zinc-400 font-mono leading-none">Lossless Audio Streamer</span>
         </div>
       </a>
 
+      {% if is_admin %}
       <nav class="hidden md:flex items-center space-x-1">
-        {% if is_admin %}
         <a href="/" class="px-3.5 py-1.5 rounded-full text-xs font-semibold transition {% if active_page == 'dashboard' %}bg-zinc-800 text-white{% else %}text-zinc-400 hover:text-white hover:bg-zinc-900{% endif %}">
           <i class="fa-solid fa-chart-simple mr-1.5 text-purple-400"></i>Dashboard
         </a>
-        {% endif %}
         <a href="/player" class="px-3.5 py-1.5 rounded-full text-xs font-semibold transition {% if active_page == 'player' %}bg-zinc-800 text-white{% else %}text-zinc-400 hover:text-white hover:bg-zinc-900{% endif %}">
           <i class="fa-solid fa-play mr-1.5 text-purple-400"></i>Web Player
         </a>
-        {% if is_admin %}
         <a href="/media" class="px-3.5 py-1.5 rounded-full text-xs font-semibold transition {% if active_page == 'media' %}bg-zinc-800 text-white{% else %}text-zinc-400 hover:text-white hover:bg-zinc-900{% endif %}">
           <i class="fa-solid fa-compact-disc mr-1.5 text-purple-400"></i>Media Library
         </a>
@@ -417,8 +415,8 @@
         <a href="/settings" class="px-3.5 py-1.5 rounded-full text-xs font-semibold transition {% if active_page == 'settings' %}bg-zinc-800 text-white{% else %}text-zinc-400 hover:text-white hover:bg-zinc-900{% endif %}">
           <i class="fa-solid fa-gear mr-1.5 text-purple-400"></i>Settings
         </a>
-        {% endif %}
       </nav>
+      {% endif %}
     </div>
 
     <div class="flex items-center space-x-2.5">
@@ -465,10 +463,12 @@
       </span>
       {% endif %}
 
+      {% if is_admin %}
       <span class="hidden sm:inline-flex items-center px-2.5 py-1 rounded-full text-xs bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 font-mono">
         <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 mr-2 animate-pulse"></span>
         @HydroFlacBot
       </span>
+      {% endif %}
 
       <a href="/logout" class="btn-ghost px-3.5 py-1.5 text-xs text-zinc-400 hover:text-rose-400 hover:border-rose-500/30">
         <i class="fa-solid fa-arrow-right-from-bracket"></i>
@@ -479,7 +479,7 @@
   {% endif %}
 
   <!-- Main Content Wrapper -->
-  <main class="flex-1">
+  <main class="flex-1 flex flex-col min-h-0 {% block main_class %}{% endblock %}">
     {% block content %}{% endblock %}
   </main>
 

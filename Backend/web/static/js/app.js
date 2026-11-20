@@ -644,10 +644,11 @@ document.addEventListener("DOMContentLoaded", () => {
         `).join("");
       }
 
-      // FLAC Lossless Showcase
-      const flacContainer = document.getElementById("home-flac-container");
-      if (flacContainer && data.flac_showcase) {
-        flacContainer.innerHTML = `
+      // Top Tracks Showcase
+      const topTracksContainer = document.getElementById("home-top-tracks-container") || document.getElementById("home-flac-container");
+      const topTracksList = data.top_tracks || data.flac_showcase || [];
+      if (topTracksContainer && topTracksList.length > 0) {
+        topTracksContainer.innerHTML = `
           <table class="w-full text-left text-xs text-zinc-400">
             <thead class="bg-zinc-900/90 uppercase text-[10px] text-zinc-500 border-b border-zinc-800">
               <tr>
@@ -661,21 +662,30 @@ document.addEventListener("DOMContentLoaded", () => {
               </tr>
             </thead>
             <tbody class="divide-y divide-zinc-800/40">
-              ${data.flac_showcase.map((t, idx) => `
-                <tr onclick="setTrackFromList(dataFlacShowcase, ${idx})" class="hover:bg-zinc-800/30 transition cursor-pointer">
+              ${topTracksList.map((t, idx) => {
+                const fmt = (t.suffix || "mp3").toUpperCase();
+                const badgeClass = fmt === "FLAC"
+                  ? "bg-purple-500/20 text-purple-300 border border-purple-500/30 font-bold"
+                  : "bg-zinc-800 text-zinc-300 border border-zinc-700/50 font-medium";
+                return `
+                <tr onclick="setTrackFromList(dataTopTracks, ${idx})" class="hover:bg-zinc-800/30 transition cursor-pointer">
                   <td class="py-2.5 px-4 text-center font-mono text-zinc-500">${idx + 1}</td>
-                  <td class="py-2.5 px-4 font-semibold text-white truncate">${escapeHtml(t.title)}</td>
-                  <td class="py-2.5 px-4 text-zinc-300 truncate">${escapeHtml(t.artist_name || "Unknown")}</td>
-                  <td class="py-2.5 px-4 text-zinc-400 truncate">${escapeHtml(t.album_name || "Singles")}</td>
-                  <td class="py-2.5 px-4 text-center"><span class="px-2 py-0.5 rounded text-[9px] font-mono font-bold bg-purple-500/20 text-purple-300 border border-purple-500/30">FLAC</span></td>
+                  <td class="py-2.5 px-4 font-semibold text-white truncate max-w-[200px]">${escapeHtml(t.title)}</td>
+                  <td class="py-2.5 px-4 text-zinc-300 truncate max-w-[150px]">${escapeHtml(t.artist_name || "Unknown")}</td>
+                  <td class="py-2.5 px-4 text-zinc-400 truncate max-w-[150px]">${escapeHtml(t.album_name || "Singles")}</td>
+                  <td class="py-2.5 px-4 text-center"><span class="px-2 py-0.5 rounded text-[9px] font-mono ${badgeClass}">${escapeHtml(fmt)}</span></td>
                   <td class="py-2.5 px-4 text-right font-mono">${fmtTime(t.duration)}</td>
                   <td class="py-2.5 px-4 text-center"><i class="fa-solid fa-play text-zinc-400 hover:text-purple-400 text-xs"></i></td>
                 </tr>
-              `).join("")}
+              `;
+              }).join("")}
             </tbody>
           </table>
         `;
-        window.dataFlacShowcase = data.flac_showcase;
+        window.dataTopTracks = topTracksList;
+      } else if (topTracksContainer && topTracksList.length === 0) {
+        const sec = document.getElementById("section-top-tracks");
+        if (sec) sec.classList.add("hidden");
       }
     } catch (e) {
       console.error("Home feed error:", e);
@@ -955,7 +965,7 @@ document.addEventListener("DOMContentLoaded", () => {
     document.getElementById("detail-cover").src = "/rest/getCoverArt?id=default";
     document.getElementById("detail-type-tag").textContent = "PLAYLIST";
     document.getElementById("detail-title").textContent = pl.name;
-    document.getElementById("detail-meta").textContent = `${tracks.length} tracks • ${pl.comment || "Telegram Cloud Playlist"}`;
+    document.getElementById("detail-meta").textContent = `${tracks.length} tracks • ${pl.comment || "Cloud Playlist"}`;
 
     const tbody = document.getElementById("detail-tracks-body");
     tbody.innerHTML = tracks.map((t, idx) => `

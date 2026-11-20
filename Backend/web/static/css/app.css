@@ -26,3 +26,36 @@
   background-color: rgba(168, 85, 247, 0.12) !important;
   color: #c084fc !important;
 }
+
+/* Player layout: natural flex separation between main stage and bottom player dock */
+body.player-page {
+  height: 100vh !important;
+  height: 100dvh !important;
+  overflow: hidden !important;
+}
+
+body.player-page main {
+  flex: 1 1 0% !important;
+  min-height: 0 !important;
+  overflow: hidden !important;
+  display: flex !important;
+  flex-direction: column !important;
+  margin-bottom: 0 !important;
+}
+
+/* Utility classes missing from purged tailwind.min.css */
+.h-28 {
+  height: 7rem !important;
+}
+.h-32 {
+  height: 8rem !important;
+}
+.pb-28 {
+  padding-bottom: 7rem !important;
+}
+.pb-32 {
+  padding-bottom: 8rem !important;
+}
+.pb-36 {
+  padding-bottom: 9rem !important;
+}

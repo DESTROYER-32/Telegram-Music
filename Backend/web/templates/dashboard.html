@@ -3,7 +3,7 @@
 {% block title %}Dashboard - Telegram Music Server{% endblock %}
 
 {% block content %}
-<div class="max-w-7xl mx-auto px-4 lg:px-8 py-8 space-y-8">
+<div class="max-w-7xl mx-auto px-4 lg:px-8 py-8 space-y-8 pb-32">
 
   <!-- Welcome / Status Header -->
   <div class="flex flex-col md:flex-row md:items-center justify-between gap-4">
@@ -316,6 +316,9 @@
       </button>
     </div>
   </div>
+
+  <!-- Bottom clearance for floating mini-player -->
+  <div class="w-full shrink-0 pointer-events-none" style="height: 5rem;" aria-hidden="true"></div>
 </div>
 
 <!-- Mini Floating Audio Player -->
