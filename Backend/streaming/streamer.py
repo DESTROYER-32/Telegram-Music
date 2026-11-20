@@ -142,7 +142,11 @@ class AudioStreamer:
         from Backend.streaming.analytics import StreamMonitor
 
         primary_fid = await self.get_file_properties(chat_id, message_id, client=self.client)
-        c_idx, c_client = select_best_client(primary_fid.dc_id)
+        # For private chats (chat_id > 0), only the primary bot can access the user's private messages
+        if int(chat_id) > 0:
+            c_idx, c_client = 0, self.client
+        else:
+            c_idx, c_client = select_best_client(primary_fid.dc_id)
         work_loads[c_idx] = work_loads.get(c_idx, 0) + 1
 
         producer_task = None

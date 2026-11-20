@@ -25,7 +25,7 @@ app = FastAPI(
 # CORS middleware for Web Player & external clients
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origin_regex=r"^https?://.*$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

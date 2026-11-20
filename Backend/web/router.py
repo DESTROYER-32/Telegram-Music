@@ -605,6 +605,12 @@ async def api_stream_audio(
     client_ip = extract_client_ip(request)
     client_name = detect_client_app(user_agent=request.headers.get("user-agent", ""))
     client_device = detect_client_device(request.headers.get("user-agent", ""))
+    stream_user = (
+        request.session.get("username")
+        or (getattr(request.state, "token", {}).get("username") if hasattr(request.state, "token") and isinstance(getattr(request.state, "token", None), dict) else None)
+        or request.query_params.get("u")
+        or "anonymous"
+    )
 
     stream_id = StreamMonitor.create_stream_session(
         track=track,
@@ -614,6 +620,7 @@ async def api_stream_audio(
         range_start=start,
         range_end=end if end > 0 else file_size,
         total_size=file_size,
+        username=stream_user,
     )
 
     generator = bot.streamer.stream_range(
@@ -747,8 +754,9 @@ async def api_create_playlist(request: Request):
 
 
 @api_router.get("/api/playlists/smart/{smart_id}")
-async def api_get_smart_playlist(smart_id: str):
-    pl = await MusicDB.get_smart_playlist(smart_id)
+async def api_get_smart_playlist(smart_id: str, request: Request):
+    user = request.session.get("username", "admin")
+    pl = await MusicDB.get_smart_playlist(smart_id, username=user)
     if not pl:
         raise HTTPException(status_code=404, detail="Smart playlist not found")
     return pl

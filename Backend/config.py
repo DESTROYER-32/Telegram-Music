@@ -38,5 +38,23 @@ class Config:
 
     SUBSONIC_USER = os.getenv("SUBSONIC_USER", "admin").strip()
     SUBSONIC_PASS = os.getenv("SUBSONIC_PASS", "admin").strip()
-    SESSION_SECRET = os.getenv("SESSION_SECRET", "").strip() or "REPLACE_WITH_RANDOM_SECRET"
+
+    _secret_file = os.path.join(root_dir, ".session_secret")
+    _env_secret = os.getenv("SESSION_SECRET", "").strip()
+    if _env_secret:
+        SESSION_SECRET = _env_secret
+    elif os.path.exists(_secret_file):
+        try:
+            with open(_secret_file, "r") as _sf:
+                SESSION_SECRET = _sf.read().strip() or secrets.token_hex(32)
+        except Exception:
+            SESSION_SECRET = secrets.token_hex(32)
+    else:
+        SESSION_SECRET = secrets.token_hex(32)
+        try:
+            with open(_secret_file, "w") as _sf:
+                _sf.write(SESSION_SECRET)
+        except Exception:
+            pass
+
     SERVER_NAME = "Telegram-Music"

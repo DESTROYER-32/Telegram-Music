@@ -284,6 +284,9 @@ class ChannelScanManager:
         start_id = last_scanned_id if (last_scanned_id and last_scanned_id > 0) else latest_id
         next_id = start_id
         lowest_scanned_id = start_id
+        contiguous_lowest_id = start_id
+        completed_slices = set()
+        in_flight_slices = set()
         empty_streak = 0
         slice_lock = asyncio.Lock()
         last_persisted_scanned = 0
@@ -301,7 +304,7 @@ class ChannelScanManager:
         }
 
         async def _down_worker(b_idx: int, client: Client):
-            nonlocal next_id, lowest_scanned_id, empty_streak, total_scanned, last_persisted_scanned
+            nonlocal next_id, lowest_scanned_id, contiguous_lowest_id, empty_streak, total_scanned, last_persisted_scanned
             b_name = getattr(getattr(client, "me", None), "username", f"bot_{b_idx}")
 
             while not self._stop_flags.get(cid, False):
@@ -317,6 +320,7 @@ class ChannelScanManager:
                     upper = next_id
                     lower = max(1, upper - SCAN_BATCH_SIZE + 1)
                     next_id = lower - 1
+                    in_flight_slices.add(lower)
                     batch_ids = list(range(lower, upper + 1))
                     batch_ids.reverse()
 
@@ -340,10 +344,20 @@ class ChannelScanManager:
 
                 valid_messages = [m for m in messages if m and not m.empty]
 
+                async with slice_lock:
+                    in_flight_slices.discard(lower)
+                    completed_slices.add(lower)
+                    # Advance contiguous low-watermark safely without leaving unscanned gaps
+                    while contiguous_lowest_id > 1:
+                        cand_lower = max(1, contiguous_lowest_id - SCAN_BATCH_SIZE + 1)
+                        if cand_lower in completed_slices:
+                            contiguous_lowest_id = cand_lower
+                        else:
+                            break
+
                 async with stats_lock:
                     total_scanned += len(batch_ids)
-                    if lower < lowest_scanned_id:
-                        lowest_scanned_id = lower
+                    lowest_scanned_id = contiguous_lowest_id
 
                     if not valid_messages:
                         empty_streak += 1

@@ -455,9 +455,11 @@ class MusicDB:
         """Record completed stream session into history and increment play counts."""
         now = time.time()
         track_id = session.get("track_id")
+        username = (session.get("username") or "anonymous").lower().strip()
         history_doc = {
             "stream_id": session.get("stream_id"),
             "track_id": track_id,
+            "username": username,
             "title": session.get("title"),
             "artist_name": session.get("artist_name"),
             "album_name": session.get("album_name"),
@@ -484,6 +486,34 @@ class MusicDB:
                     "$set": {"last_played_at": now},
                 },
             )
+
+        # Maintain isolated per-user playback profile
+        if track_id and username:
+            await _db.user_playback.update_one(
+                {"username": username},
+                {"$set": {
+                    "username": username,
+                    "last_track_id": track_id,
+                    "last_track": {
+                        "id": track_id,
+                        "title": session.get("title"),
+                        "artist_name": session.get("artist_name"),
+                        "album_name": session.get("album_name"),
+                        "suffix": session.get("suffix"),
+                        "bitrate": session.get("bitrate"),
+                        "duration": session.get("duration"),
+                    },
+                    "updated_at": now,
+                }},
+                upsert=True,
+            )
+
+    @staticmethod
+    async def get_user_playback_state(username: str) -> Optional[Dict[str, Any]]:
+        """Retrieve the isolated last-played track and state for a specific user profile."""
+        u = (username or "anonymous").lower().strip()
+        doc = await _db.user_playback.find_one({"username": u}, {"_id": 0})
+        return doc
 
     @staticmethod
     async def get_analytics_summary() -> Dict[str, Any]:
@@ -923,10 +953,11 @@ class MusicDB:
     # --- Smart Playlists ---
 
     @staticmethod
-    async def get_smart_playlist(smart_id: str) -> Optional[Dict[str, Any]]:
+    async def get_smart_playlist(smart_id: str, username: str = "admin") -> Optional[Dict[str, Any]]:
         tracks = []
         name = ""
         comment = ""
+        u = (username or "admin").lower().strip()
 
         if smart_id == "smart-top-played":
             name = "Top 50 Most Played"
@@ -940,9 +971,19 @@ class MusicDB:
             tracks = await cursor.to_list(50)
         elif smart_id == "smart-recently-played":
             name = "Recently Played"
-            comment = "Recently streamed tracks"
-            cursor = _db.tracks.find({"last_played_at": {"$gt": 0}}, {"_id": 0}).sort("last_played_at", -1).limit(50)
-            tracks = await cursor.to_list(50)
+            comment = f"Recently streamed tracks for {u}"
+            pipeline = [
+                {"$match": {"username": u}},
+                {"$sort": {"timestamp": -1}},
+                {"$group": {"_id": "$track_id", "last_ts": {"$first": "$timestamp"}}},
+                {"$sort": {"last_ts": -1}},
+                {"$limit": 50},
+            ]
+            recent_ids = [item["_id"] for item in await _db.playback_history.aggregate(pipeline).to_list(50) if item.get("_id")]
+            if recent_ids:
+                tracks = await MusicDB.get_tracks_by_ids(recent_ids)
+            else:
+                tracks = []
         elif smart_id == "smart-random-100":
             name = "Random 100"
             comment = "Dynamic randomized 100-track mix"
@@ -1041,33 +1082,30 @@ class MusicDB:
         last_monthly = usage.get("last_monthly_reset", 0)
 
         # Check day reset (86400s)
-        daily_bytes = usage.get("daily_bytes", 0)
         if now - last_daily > 86400:
-            daily_bytes = 0
-            last_daily = now
+            await _db.api_tokens.update_one(
+                {"token": token_str},
+                {"$set": {"usage.daily_bytes": 0, "usage.last_daily_reset": now}}
+            )
 
         # Check month reset (30 days ~ 2592000s)
-        monthly_bytes = usage.get("monthly_bytes", 0)
         if now - last_monthly > 2592000:
-            monthly_bytes = 0
-            last_monthly = now
+            await _db.api_tokens.update_one(
+                {"token": token_str},
+                {"$set": {"usage.monthly_bytes": 0, "usage.last_monthly_reset": now}}
+            )
 
-        daily_bytes += bytes_streamed
-        monthly_bytes += bytes_streamed
-        total_bytes = usage.get("total_bytes", 0) + bytes_streamed
-
+        # Atomic increment across daily, monthly, and total bandwidth counters
         await _db.api_tokens.update_one(
             {"token": token_str},
-            {"$set": {
-                "usage": {
-                    "daily_bytes": daily_bytes,
-                    "monthly_bytes": monthly_bytes,
-                    "total_bytes": total_bytes,
-                    "last_daily_reset": last_daily,
-                    "last_monthly_reset": last_monthly,
+            {
+                "$inc": {
+                    "usage.daily_bytes": bytes_streamed,
+                    "usage.monthly_bytes": bytes_streamed,
+                    "usage.total_bytes": bytes_streamed,
                 },
-                "last_active": now,
-            }}
+                "$set": {"last_active": now},
+            }
         )
 
     @staticmethod

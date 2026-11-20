@@ -118,6 +118,7 @@ class StreamMonitor:
         range_start: int = 0,
         range_end: int = 0,
         total_size: int = 0,
+        username: str = "anonymous",
     ) -> str:
         stream_id = str(uuid.uuid4())[:12]
         now = time.time()
@@ -129,6 +130,7 @@ class StreamMonitor:
         session = {
             "stream_id": stream_id,
             "track_id": track.get("id"),
+            "username": (username or "anonymous").lower().strip(),
             "title": track.get("title") or "Unknown Title",
             "artist_name": track.get("artist_name") or "Unknown Artist",
             "album_name": track.get("album_name") or "Unknown Album",
@@ -210,8 +212,10 @@ class StreamMonitor:
             f"Streamed {total_mb} MB in {round(duration_streamed, 1)}s (avg {avg_mbps} Mbps)"
         )
 
-        # Async persist to playback history if significant audio streamed (>500KB or >10s)
-        if session["bytes_streamed"] > 500 * 1024 or duration_streamed >= 10:
+        # Only persist to playback history if significant audio was streamed (>256KB and >=5s, or >512KB)
+        # to filter out browser metadata probes and aborted range requests
+        has_listened = (session["bytes_streamed"] >= 256 * 1024 and duration_streamed >= 5) or (session["bytes_streamed"] >= 512 * 1024)
+        if has_listened and session.get("track_id"):
             try:
                 loop = asyncio.get_running_loop()
                 loop.create_task(StreamMonitor._persist_history(clean_entry))

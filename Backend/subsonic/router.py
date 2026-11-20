@@ -1366,6 +1366,7 @@ async def stream_song(
         range_start=start,
         range_end=end,
         total_size=file_size,
+        username=params.get("u", "anonymous"),
     )
 
     generator = bot.streamer.stream_range(

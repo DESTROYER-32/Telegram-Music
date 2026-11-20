@@ -2,5 +2,11 @@ __pycache__/
 *.pyc
 *.pyo
 config.env
-.venv/
 .env
+.session_secret
+.pytest_cache/
+*.log
+node_modules/
+.DS_Store
+plan.md
+paln.md

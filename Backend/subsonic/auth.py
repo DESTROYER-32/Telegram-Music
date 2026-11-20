@@ -1,10 +1,12 @@
 import hashlib
 import hmac
+import ipaddress
 import time
 from collections import defaultdict
 from typing import Any, Dict, List, Optional, Tuple
 from Backend.config import Config
 from Backend.logger import LOGGER
+from Backend.streaming.utils import LRUCache
 
 # In-memory failure tracking for IP rate limiting: ip -> list of failure timestamps
 _FAILED_ATTEMPTS: Dict[str, List[float]] = defaultdict(list)
@@ -19,15 +21,18 @@ def get_effective_subsonic_creds() -> Tuple[str, str]:
     return user, pwd
 
 
-def is_local_or_private_ip(ip: str) -> bool:
+def is_exempt_ip(ip: str) -> bool:
+    """Only loopback and testclient addresses are exempt from auth rate limiting."""
     if not ip:
         return True
     ip = ip.strip()
     if ip in ("127.0.0.1", "localhost", "::1", "testclient"):
         return True
-    if ip.startswith("172.") or ip.startswith("10.") or ip.startswith("192.168."):
-        return True
-    return False
+    try:
+        addr = ipaddress.ip_address(ip)
+        return addr.is_loopback
+    except ValueError:
+        return False
 
 
 def reset_ip_rate_limit(ip: Optional[str] = None):
@@ -38,7 +43,7 @@ def reset_ip_rate_limit(ip: Optional[str] = None):
 
 
 def is_ip_rate_limited(ip: str) -> bool:
-    if not ip or is_local_or_private_ip(ip):
+    if not ip or is_exempt_ip(ip):
         return False
     now = time.time()
     attempts = [t for t in _FAILED_ATTEMPTS.get(ip, []) if now - t < _WINDOW_SECONDS]
@@ -47,7 +52,7 @@ def is_ip_rate_limited(ip: str) -> bool:
 
 
 def record_auth_failure(ip: str):
-    if ip:
+    if ip and not is_exempt_ip(ip):
         _FAILED_ATTEMPTS[ip].append(time.time())
 
 
@@ -62,7 +67,7 @@ def safe_str_compare(val1: Optional[str], val2: Optional[str]) -> bool:
     return hmac.compare_digest(val1.encode("utf-8"), val2.encode("utf-8"))
 
 
-_USERS_CACHE: Dict[str, Dict[str, Any]] = {}
+_USERS_CACHE = LRUCache(maxsize=1000, ttl=300.0)
 
 
 def cache_user(user_doc: Dict[str, Any]):

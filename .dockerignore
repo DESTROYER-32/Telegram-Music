@@ -1,4 +1,6 @@
 config.env
+.env
+.session_secret
 .git
 .gitignore
 __pycache__
@@ -8,7 +10,8 @@ __pycache__
 *.pyo
 .venv
 venv
-plan.md
-.qwen
 tests
 .pytest_cache
+node_modules
+*.log
+.DS_Store

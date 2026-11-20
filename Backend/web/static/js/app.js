@@ -53,6 +53,8 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // State Variables
   let fullLibrary = [];
+  window.fullLibrary = fullLibrary;
+  window.renderedLibraryTracks = fullLibrary;
   let queue = [];
   let currentIndex = -1;
   let isShuffle = false;
@@ -73,6 +75,29 @@ document.addEventListener("DOMContentLoaded", () => {
     return `${m}:${s < 10 ? "0" : ""}${s}`;
   }
 
+  // --- Toast Notification Helper ---
+  function showToast(msg, type = "info") {
+    let container = document.getElementById("toast-container");
+    if (!container) {
+      container = document.createElement("div");
+      container.id = "toast-container";
+      container.className = "fixed bottom-24 right-6 z-50 flex flex-col space-y-2 pointer-events-none";
+      document.body.appendChild(container);
+    }
+    const t = document.createElement("div");
+    const isErr = type === "error";
+    t.className = `px-4 py-2.5 rounded-xl shadow-xl text-xs font-medium flex items-center space-x-2 transition-all duration-300 pointer-events-auto ${
+      isErr ? "bg-rose-500/90 text-white border border-rose-400" : "bg-zinc-800/90 text-zinc-100 border border-zinc-700"
+    }`;
+    t.innerHTML = `<i class="fa-solid ${isErr ? 'fa-circle-exclamation text-white' : 'fa-circle-info text-purple-400'}"></i><span>${escapeHtml(msg)}</span>`;
+    container.appendChild(t);
+    setTimeout(() => {
+      t.style.opacity = "0";
+      setTimeout(() => t.remove(), 300);
+    }, 4000);
+  }
+  window.showToast = showToast;
+
   // --- Native ReplayGain & Volume Engine ---
   let userVolume = 1.0;
 
@@ -91,12 +116,13 @@ document.addEventListener("DOMContentLoaded", () => {
     audio.volume = Math.max(0, Math.min(1.0, baseVol * mult));
   }
 
-  // --- LocalStorage Player State Keys ---
-  const STORAGE_KEY_QUEUE = "tgmusic_queue";
-  const STORAGE_KEY_INDEX = "tgmusic_current_index";
-  const STORAGE_KEY_POS = "tgmusic_playback_pos";
-  const STORAGE_KEY_TRACK = "tgmusic_current_track";
-  const STORAGE_KEY_VOLUME = "tgmusic_volume";
+  // --- LocalStorage Player State Keys (Scoped per user profile) ---
+  const currentUser = (window.TG_CURRENT_USER || "guest").toLowerCase().trim() || "guest";
+  const STORAGE_KEY_QUEUE = `tgmusic_${currentUser}_queue`;
+  const STORAGE_KEY_INDEX = `tgmusic_${currentUser}_current_index`;
+  const STORAGE_KEY_POS = `tgmusic_${currentUser}_playback_pos`;
+  const STORAGE_KEY_TRACK = `tgmusic_${currentUser}_current_track`;
+  const STORAGE_KEY_VOLUME = `tgmusic_${currentUser}_volume`;
 
   function savePlayerState() {
     try {
@@ -657,7 +683,19 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   window.setTrackFromList = function(list, index) {
-    if (!list || index < 0 || index >= list.length) return;
+    if (typeof list === "string") {
+      list = window[list] || (list === "fullLibrary" ? window.fullLibrary : null);
+    }
+    if (!list && window.renderedLibraryTracks) {
+      list = window.renderedLibraryTracks;
+    }
+    if (!list && window.fullLibrary) {
+      list = window.fullLibrary;
+    }
+    if (!list || index < 0 || index >= list.length) {
+      console.warn("setTrackFromList: invalid list or index", list, index);
+      return;
+    }
     const clickedTrack = list[index];
 
     // If clicking on the exact track currently active in the player:
@@ -1000,6 +1038,8 @@ document.addEventListener("DOMContentLoaded", () => {
       const res = await fetch(url);
       if (res.ok) {
         fullLibrary = await res.json();
+        window.fullLibrary = fullLibrary;
+        window.renderedLibraryTracks = fullLibrary;
         renderLibraryTable(fullLibrary);
       }
     } catch (e) {
@@ -1008,6 +1048,8 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   function renderLibraryTable(tracks) {
+    window.renderedLibraryTracks = tracks || [];
+    window.fullLibrary = window.fullLibrary && window.fullLibrary.length ? window.fullLibrary : window.renderedLibraryTracks;
     const tbody = document.getElementById("library-table-body");
     if (!tbody) return;
     if (!tracks.length) {
@@ -1015,7 +1057,7 @@ document.addEventListener("DOMContentLoaded", () => {
       return;
     }
     tbody.innerHTML = tracks.map((t, idx) => `
-      <tr onclick="setTrackFromList(fullLibrary, ${idx})" class="hover:bg-zinc-800/30 transition cursor-pointer">
+      <tr onclick="setTrackFromList('renderedLibraryTracks', ${idx})" class="hover:bg-zinc-800/30 transition cursor-pointer">
         <td class="py-2.5 px-4 text-center font-mono text-zinc-500">${idx + 1}</td>
         <td class="py-2.5 px-4 font-semibold text-white truncate">${escapeHtml(t.title)}</td>
         <td class="py-2.5 px-4 text-zinc-300 truncate">${escapeHtml(t.artist_name || "Unknown")}</td>
@@ -1030,15 +1072,16 @@ document.addEventListener("DOMContentLoaded", () => {
   window.filterLibraryFormat = function(fmt) {
     const btnAll = document.getElementById("btn-flt-all");
     const btnFlac = document.getElementById("btn-flt-flac");
+    const source = window.fullLibrary || fullLibrary;
     if (fmt === "flac") {
       btnFlac.className = "px-2.5 py-1 rounded-lg bg-zinc-800 text-white font-medium";
       btnAll.className = "px-2.5 py-1 rounded-lg bg-zinc-900 text-zinc-400 hover:text-white font-medium";
-      const flacs = fullLibrary.filter((t) => (t.suffix || "").toLowerCase() === "flac");
+      const flacs = source.filter((t) => (t.suffix || "").toLowerCase() === "flac");
       renderLibraryTable(flacs);
     } else {
       btnAll.className = "px-2.5 py-1 rounded-lg bg-zinc-800 text-white font-medium";
       btnFlac.className = "px-2.5 py-1 rounded-lg bg-zinc-900 text-zinc-400 hover:text-white font-medium";
-      renderLibraryTable(fullLibrary);
+      renderLibraryTable(source);
     }
   };
 
@@ -1108,6 +1151,12 @@ document.addEventListener("DOMContentLoaded", () => {
 
   audio.addEventListener("error", (e) => {
     console.error("Audio playback error event:", e, audio.error);
+    showToast("Playback failed for this track. Verify connection or format.", "error");
+    updatePlayPauseUI(false);
+    if (vinylAssembly) {
+      vinylAssembly.classList.remove("playing");
+      vinylAssembly.classList.add("stopped");
+    }
   });
 
   // --- Controls Event Handlers ---
