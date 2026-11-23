@@ -29,8 +29,8 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css">
-  <link rel="stylesheet" href="/static/css/tailwind.min.css">
-  <link rel="stylesheet" href="/static/css/app.css">
+  <link rel="stylesheet" href="/static/css/tailwind.min.css?v=2.4.6">
+  <link rel="stylesheet" href="/static/css/app.css?v=2.4.6">
 
   <style>
     :root {
@@ -102,11 +102,6 @@
     html[data-accent] .hover\:bg-purple-500:hover,
     html[data-accent] .hover\:bg-purple-600:hover {
       background-color: var(--primary) !important;
-    }
-
-    /* Prevent theme selector swatches from being overridden by active accent */
-    html[data-accent] #nav-theme-accent-menu .bg-purple-500 {
-      background-color: #A855F7 !important;
     }
 
     html[data-accent] .border-purple-500,
@@ -386,33 +381,33 @@
 
   {% if is_authenticated %}
   <!-- Top Navigation Header -->
-  <header class="border-b border-zinc-800/80 bg-zinc-950/80 backdrop-blur-md sticky top-0 z-40 px-4 lg:px-8 py-3.5 flex items-center justify-between shrink-0">
-    <div class="flex items-center space-x-6">
-      <a href="{% if is_admin %}/{% else %}/player{% endif %}" class="flex items-center space-x-3 group">
-        <span class="w-9 h-9 rounded-xl bg-purple-600 flex items-center justify-center text-white shadow-lg shadow-purple-500/20 group-hover:scale-105 transition">
+  <header class="border-b border-zinc-800/80 bg-zinc-950/80 backdrop-blur-md sticky top-0 z-40 px-3 sm:px-4 lg:px-8 py-2.5 lg:py-3.5 flex items-center justify-between shrink-0">
+    <div class="flex items-center space-x-3 lg:space-x-6 min-w-0">
+      <a href="{% if is_admin %}/{% else %}/player{% endif %}" class="flex items-center space-x-2.5 lg:space-x-3 group min-w-0">
+        <span class="w-8 h-8 sm:w-9 sm:h-9 shrink-0 rounded-xl bg-purple-600 flex items-center justify-center text-white shadow-lg shadow-purple-500/20 group-hover:scale-105 transition">
           <i class="fa-solid fa-music text-sm"></i>
         </span>
-        <div>
-          <span class="text-base font-bold tracking-tight text-white block leading-none">TG Music</span>
-          <span class="text-[11px] text-zinc-400 font-mono leading-none">Lossless Audio Streamer</span>
+        <div class="min-w-0">
+          <span class="text-sm sm:text-base font-bold tracking-tight text-white block leading-none truncate">TG Music</span>
+          <span class="hidden sm:block text-[11px] text-zinc-400 font-mono leading-none">Lossless Audio Streamer</span>
         </div>
       </a>
 
       {% if is_admin %}
-      <nav class="hidden md:flex items-center space-x-1">
-        <a href="/" class="px-3.5 py-1.5 rounded-full text-xs font-semibold transition {% if active_page == 'dashboard' %}bg-zinc-800 text-white{% else %}text-zinc-400 hover:text-white hover:bg-zinc-900{% endif %}">
+      <nav class="hidden md:flex items-center space-x-0.5 lg:space-x-1">
+        <a href="/" class="px-2.5 lg:px-3.5 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap transition {% if active_page == 'dashboard' %}bg-zinc-800 text-white{% else %}text-zinc-400 hover:text-white hover:bg-zinc-900{% endif %}">
           <i class="fa-solid fa-chart-simple mr-1.5 text-purple-400"></i>Dashboard
         </a>
-        <a href="/player" class="px-3.5 py-1.5 rounded-full text-xs font-semibold transition {% if active_page == 'player' %}bg-zinc-800 text-white{% else %}text-zinc-400 hover:text-white hover:bg-zinc-900{% endif %}">
+        <a href="/player" class="px-2.5 lg:px-3.5 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap transition {% if active_page == 'player' %}bg-zinc-800 text-white{% else %}text-zinc-400 hover:text-white hover:bg-zinc-900{% endif %}">
           <i class="fa-solid fa-play mr-1.5 text-purple-400"></i>Web Player
         </a>
-        <a href="/media" class="px-3.5 py-1.5 rounded-full text-xs font-semibold transition {% if active_page == 'media' %}bg-zinc-800 text-white{% else %}text-zinc-400 hover:text-white hover:bg-zinc-900{% endif %}">
+        <a href="/media" class="px-2.5 lg:px-3.5 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap transition {% if active_page == 'media' %}bg-zinc-800 text-white{% else %}text-zinc-400 hover:text-white hover:bg-zinc-900{% endif %}">
           <i class="fa-solid fa-compact-disc mr-1.5 text-purple-400"></i>Media Library
         </a>
-        <a href="/access" class="px-3.5 py-1.5 rounded-full text-xs font-semibold transition {% if active_page == 'access' %}bg-zinc-800 text-white{% else %}text-zinc-400 hover:text-white hover:bg-zinc-900{% endif %}">
+        <a href="/access" class="px-2.5 lg:px-3.5 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap transition {% if active_page == 'access' %}bg-zinc-800 text-white{% else %}text-zinc-400 hover:text-white hover:bg-zinc-900{% endif %}">
           <i class="fa-solid fa-key mr-1.5 text-purple-400"></i>Access Control
         </a>
-        <a href="/settings" class="px-3.5 py-1.5 rounded-full text-xs font-semibold transition {% if active_page == 'settings' %}bg-zinc-800 text-white{% else %}text-zinc-400 hover:text-white hover:bg-zinc-900{% endif %}">
+        <a href="/settings" class="px-2.5 lg:px-3.5 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap transition {% if active_page == 'settings' %}bg-zinc-800 text-white{% else %}text-zinc-400 hover:text-white hover:bg-zinc-900{% endif %}">
           <i class="fa-solid fa-gear mr-1.5 text-purple-400"></i>Settings
         </a>
       </nav>
@@ -420,42 +415,13 @@
     </div>
 
     <div class="flex items-center space-x-2.5">
-      <!-- Theme Accent Selector Dropdown -->
-      <div class="relative" id="nav-theme-accent-container">
-        <button type="button" onclick="toggleAccentMenu(event)" id="nav-theme-accent-btn" class="btn-ghost w-8 h-8 rounded-full p-0 flex items-center justify-center text-xs text-zinc-400 hover:text-white" title="Change Theme Accent">
-          <i class="fa-solid fa-palette text-purple-400 transition"></i>
-        </button>
-        <div id="nav-theme-accent-menu" class="hidden absolute right-0 top-full mt-2 w-40 glass-panel p-2 shadow-2xl bg-zinc-900 border border-zinc-700/80 rounded-xl flex-col space-y-1 z-50 text-xs">
-          <button type="button" onclick="setThemeAccent('purple'); closeAccentMenu();" class="w-full flex items-center space-x-2.5 px-2.5 py-1.5 rounded-lg hover:bg-zinc-800 text-left transition text-zinc-200">
-            <span class="w-3 h-3 rounded-full bg-purple-500 shadow-sm shadow-purple-500/50" style="background-color: #a855f7 !important;"></span>
-            <span class="text-xs font-medium">Amethyst</span>
-          </button>
-          <button type="button" onclick="setThemeAccent('emerald'); closeAccentMenu();" class="w-full flex items-center space-x-2.5 px-2.5 py-1.5 rounded-lg hover:bg-zinc-800 text-left transition text-zinc-200">
-            <span class="w-3 h-3 rounded-full bg-emerald-500 shadow-sm shadow-emerald-500/50"></span>
-            <span class="text-xs font-medium">Emerald</span>
-          </button>
-          <button type="button" onclick="setThemeAccent('cyan'); closeAccentMenu();" class="w-full flex items-center space-x-2.5 px-2.5 py-1.5 rounded-lg hover:bg-zinc-800 text-left transition text-zinc-200">
-            <span class="w-3 h-3 rounded-full bg-cyan-500 shadow-sm shadow-cyan-500/50"></span>
-            <span class="text-xs font-medium">Electric Cyan</span>
-          </button>
-          <button type="button" onclick="setThemeAccent('rose'); closeAccentMenu();" class="w-full flex items-center space-x-2.5 px-2.5 py-1.5 rounded-lg hover:bg-zinc-800 text-left transition text-zinc-200">
-            <span class="w-3 h-3 rounded-full bg-rose-500 shadow-sm shadow-rose-500/50"></span>
-            <span class="text-xs font-medium">Sunset Rose</span>
-          </button>
-          <button type="button" onclick="setThemeAccent('amber'); closeAccentMenu();" class="w-full flex items-center space-x-2.5 px-2.5 py-1.5 rounded-lg hover:bg-zinc-800 text-left transition text-zinc-200">
-            <span class="w-3 h-3 rounded-full bg-amber-500 shadow-sm shadow-amber-500/50"></span>
-            <span class="text-xs font-medium">Solar Gold</span>
-          </button>
-        </div>
-      </div>
-
-      <!-- Light / Dark Mode Toggle -->
-      <button onclick="toggleThemeMode()" id="nav-theme-toggle-btn" class="btn-ghost w-8 h-8 rounded-full p-0 flex items-center justify-center text-xs text-zinc-400 hover:text-white" title="Toggle Light/Dark Mode">
-        <i id="nav-theme-toggle-icon" class="fa-solid fa-sun"></i>
+      <!-- Single entry point for mode + accent selection -->
+      <button type="button" onclick="openThemeSheet()" id="nav-theme-accent-btn" class="btn-ghost w-11 h-11 rounded-full p-0 flex items-center justify-center text-zinc-400 hover:text-white" title="Appearance" aria-label="Appearance">
+        <i class="fa-solid fa-palette text-purple-400 transition"></i>
       </button>
 
       {% if username %}
-      <span class="inline-flex items-center px-2.5 py-1 rounded-full text-xs bg-zinc-900 border border-zinc-800 text-zinc-300 font-medium">
+      <span class="hidden sm:inline-flex items-center px-2.5 py-1 rounded-full text-xs bg-zinc-900 border border-zinc-800 text-zinc-300 font-medium truncate max-w-[120px]">
         <i class="fa-solid fa-user text-purple-400 mr-1.5"></i>{{ username }}
         {% if is_admin %}
         <span class="text-[9px] uppercase px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-300 font-bold ml-1.5">Admin</span>
@@ -464,15 +430,15 @@
       {% endif %}
 
       {% if is_admin %}
-      <span class="hidden sm:inline-flex items-center px-2.5 py-1 rounded-full text-xs bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 font-mono">
+      <span class="hidden lg:inline-flex items-center px-2.5 py-1 rounded-full text-xs bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 font-mono">
         <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 mr-2 animate-pulse"></span>
         @HydroFlacBot
       </span>
       {% endif %}
 
-      <a href="/logout" class="btn-ghost px-3.5 py-1.5 text-xs text-zinc-400 hover:text-rose-400 hover:border-rose-500/30">
+      <a href="/logout" class="btn-ghost px-2.5 lg:px-3.5 py-1.5 text-xs text-zinc-400 hover:text-rose-400 hover:border-rose-500/30" title="Sign out">
         <i class="fa-solid fa-arrow-right-from-bracket"></i>
-        <span>Sign out</span>
+        <span class="hidden sm:inline">Sign out</span>
       </a>
     </div>
   </header>
@@ -483,70 +449,136 @@
     {% block content %}{% endblock %}
   </main>
 
+  <!-- Shared Appearance sheet (mode + accent) -->
+  <div id="theme-sheet" class="fixed inset-0 z-[100] hidden items-end justify-center bg-black/70 backdrop-blur-sm md:items-center" role="dialog" aria-modal="true" aria-label="Appearance settings" onclick="closeThemeSheet(event)">
+    <div class="theme-sheet-panel w-full md:max-w-md rounded-t-3xl md:rounded-3xl border border-zinc-700/80 bg-zinc-950 p-5 pb-[calc(1.25rem+env(safe-area-inset-bottom))] shadow-2xl" onclick="event.stopPropagation()">
+      <div class="theme-sheet-handle mx-auto mb-4 md:hidden"></div>
+
+      <div class="flex items-center justify-between gap-3">
+        <div class="min-w-0">
+          <h2 class="text-lg font-bold text-white">Appearance</h2>
+          <p class="text-xs text-zinc-400 mt-0.5">Make TG Music feel like yours.</p>
+        </div>
+        <button type="button" onclick="closeThemeSheet()" class="drawer-close w-11 h-11 rounded-full flex items-center justify-center text-zinc-400 hover:text-white hover:bg-zinc-800" aria-label="Close appearance settings">
+          <i class="fa-solid fa-xmark"></i>
+        </button>
+      </div>
+
+      <div class="mt-5 space-y-5">
+        <section>
+          <h3 class="theme-section-label">Theme</h3>
+          <div class="grid grid-cols-2 gap-2.5 mt-2">
+            <button type="button" data-theme-mode="dark" onclick="setThemeMode('dark')" class="theme-choice">
+              <span class="theme-choice-icon"><i class="fa-solid fa-moon"></i></span>
+              <span class="theme-choice-copy"><span>Dark</span><small>Low-light friendly</small></span>
+              <i class="fa-solid fa-check theme-choice-check"></i>
+            </button>
+            <button type="button" data-theme-mode="light" onclick="setThemeMode('light')" class="theme-choice">
+              <span class="theme-choice-icon"><i class="fa-solid fa-sun"></i></span>
+              <span class="theme-choice-copy"><span>Light</span><small>Clean and bright</small></span>
+              <i class="fa-solid fa-check theme-choice-check"></i>
+            </button>
+          </div>
+        </section>
+
+        <section>
+          <h3 class="theme-section-label">Accent</h3>
+          <div class="grid grid-cols-2 sm:grid-cols-3 gap-2.5 mt-2">
+            <button type="button" data-theme-accent="purple" onclick="setThemeAccent('purple')" class="theme-choice" style="--swatch:#A855F7">
+              <span class="theme-swatch-dot"></span><span class="theme-choice-copy"><span>Amethyst</span></span><i class="fa-solid fa-check theme-choice-check"></i>
+            </button>
+            <button type="button" data-theme-accent="emerald" onclick="setThemeAccent('emerald')" class="theme-choice" style="--swatch:#10B981">
+              <span class="theme-swatch-dot"></span><span class="theme-choice-copy"><span>Emerald</span></span><i class="fa-solid fa-check theme-choice-check"></i>
+            </button>
+            <button type="button" data-theme-accent="cyan" onclick="setThemeAccent('cyan')" class="theme-choice" style="--swatch:#06B6D4">
+              <span class="theme-swatch-dot"></span><span class="theme-choice-copy"><span>Electric Cyan</span></span><i class="fa-solid fa-check theme-choice-check"></i>
+            </button>
+            <button type="button" data-theme-accent="rose" onclick="setThemeAccent('rose')" class="theme-choice" style="--swatch:#F43F5E">
+              <span class="theme-swatch-dot"></span><span class="theme-choice-copy"><span>Sunset Rose</span></span><i class="fa-solid fa-check theme-choice-check"></i>
+            </button>
+            <button type="button" data-theme-accent="amber" onclick="setThemeAccent('amber')" class="theme-choice" style="--swatch:#F59E0B">
+              <span class="theme-swatch-dot"></span><span class="theme-choice-copy"><span>Solar Gold</span></span><i class="fa-solid fa-check theme-choice-check"></i>
+            </button>
+          </div>
+        </section>
+      </div>
+
+      <button type="button" onclick="closeThemeSheet()" class="btn-primary w-full mt-5 py-3 text-sm">Done</button>
+    </div>
+  </div>
+
   <script>
+    const THEME_MODES = ['dark', 'light'];
+    const THEME_ACCENTS = ['purple', 'emerald', 'cyan', 'rose', 'amber'];
+
+    function currentThemeMode() {
+      return document.documentElement.classList.contains('light') ? 'light' : 'dark';
+    }
+
+    function currentThemeAccent() {
+      return document.documentElement.getAttribute('data-accent') || 'purple';
+    }
+
+    function updateThemeSelection() {
+      const mode = currentThemeMode();
+      const accent = currentThemeAccent();
+      document.querySelectorAll('[data-theme-mode]').forEach((btn) => {
+        btn.classList.toggle('is-selected', btn.getAttribute('data-theme-mode') === mode);
+        btn.setAttribute('aria-pressed', String(btn.getAttribute('data-theme-mode') === mode));
+      });
+      document.querySelectorAll('[data-theme-accent]').forEach((btn) => {
+        btn.classList.toggle('is-selected', btn.getAttribute('data-theme-accent') === accent);
+        btn.setAttribute('aria-pressed', String(btn.getAttribute('data-theme-accent') === accent));
+      });
+    }
+
+    // Kept as a small compatibility wrapper for older inline callers.
     function updateThemeToggleUI() {
-      const isLight = document.documentElement.classList.contains('light');
-      const navIcon = document.getElementById('nav-theme-toggle-icon');
-      if (navIcon) {
-        navIcon.className = isLight ? 'fa-solid fa-moon text-amber-500' : 'fa-solid fa-sun text-yellow-300';
-      }
-      const playerIcon = document.getElementById('player-theme-toggle-icon');
-      if (playerIcon) {
-        playerIcon.className = isLight ? 'fa-solid fa-moon text-amber-500' : 'fa-solid fa-sun text-yellow-300';
-      }
+      updateThemeSelection();
+    }
+
+    function setThemeMode(mode) {
+      const next = THEME_MODES.includes(mode) ? mode : 'dark';
+      const root = document.documentElement;
+      root.classList.toggle('light', next === 'light');
+      root.classList.toggle('dark', next === 'dark');
+      localStorage.setItem('tgmusic_theme', next);
+      updateThemeSelection();
     }
 
     function toggleThemeMode() {
-      const isLight = document.documentElement.classList.contains('light');
-      const root = document.documentElement;
-      if (isLight) {
-        root.classList.remove('light');
-        root.classList.add('dark');
-        localStorage.setItem('tgmusic_theme', 'dark');
-      } else {
-        root.classList.remove('dark');
-        root.classList.add('light');
-        localStorage.setItem('tgmusic_theme', 'light');
-      }
-      updateThemeToggleUI();
+      setThemeMode(currentThemeMode() === 'light' ? 'dark' : 'light');
     }
 
     function setThemeAccent(accent) {
-      document.documentElement.setAttribute('data-accent', accent);
-      localStorage.setItem('tgmusic_accent', accent);
+      const next = THEME_ACCENTS.includes(accent) ? accent : 'purple';
+      document.documentElement.setAttribute('data-accent', next);
+      localStorage.setItem('tgmusic_accent', next);
+      updateThemeSelection();
     }
 
-    function toggleAccentMenu(e) {
-      if (e) e.stopPropagation();
-      const m = document.getElementById('nav-theme-accent-menu');
-      if (m) {
-        const isHidden = m.classList.contains('hidden');
-        if (isHidden) {
-          m.classList.remove('hidden');
-          m.classList.add('flex');
-        } else {
-          m.classList.add('hidden');
-          m.classList.remove('flex');
-        }
-      }
+    function openThemeSheet() {
+      const sheet = document.getElementById('theme-sheet');
+      if (!sheet) return;
+      updateThemeSelection();
+      sheet.classList.remove('hidden');
+      sheet.classList.add('flex');
+      const close = sheet.querySelector('[aria-label="Close appearance settings"]');
+      if (close) close.focus({ preventScroll: true });
     }
 
-    function closeAccentMenu() {
-      const m = document.getElementById('nav-theme-accent-menu');
-      if (m) {
-        m.classList.add('hidden');
-        m.classList.remove('flex');
-      }
+    function closeThemeSheet(event) {
+      if (event && event.target !== event.currentTarget) return;
+      const sheet = document.getElementById('theme-sheet');
+      if (!sheet) return;
+      sheet.classList.add('hidden');
+      sheet.classList.remove('flex');
     }
 
-    document.addEventListener('click', (e) => {
-      const container = document.getElementById('nav-theme-accent-container');
-      if (container && !container.contains(e.target)) {
-        closeAccentMenu();
-      }
+    document.addEventListener('keydown', (e) => {
+      if (e.code === 'Escape') closeThemeSheet();
     });
-
-    document.addEventListener('DOMContentLoaded', updateThemeToggleUI);
+    document.addEventListener('DOMContentLoaded', updateThemeSelection);
   </script>
 
   {% block scripts %}{% endblock %}

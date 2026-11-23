@@ -2,31 +2,11 @@
 
 {% block title %}Web Player{% endblock %}
 
-{% block body_class %}player-page h-screen overflow-hidden{% endblock %}
-{% block main_class %}overflow-hidden{% endblock %}
+{% block body_class %}player-page{% endblock %}
+{% block main_class %}player-main{% endblock %}
 
 {% block content %}
 <style>
-  @keyframes spin-vinyl {
-    from { transform: rotate(0deg); }
-    to { transform: rotate(360deg); }
-  }
-  .vinyl-disc {
-    transition: transform 0.6s cubic-bezier(0.16, 1, 0.3, 1), box-shadow 0.4s ease;
-  }
-  .playing .vinyl-disc {
-    animation: spin-vinyl 16s linear infinite;
-    transform: translateX(36px);
-  }
-  .paused .vinyl-disc {
-    animation: spin-vinyl 16s linear infinite;
-    animation-play-state: paused;
-    transform: translateX(18px);
-  }
-  .stopped .vinyl-disc {
-    transform: translateX(0);
-    animation: none;
-  }
   .glass-card {
     background: rgba(24, 24, 27, 0.65);
     backdrop-filter: blur(12px);
@@ -49,17 +29,6 @@
   }
 
   /* Player Light Mode Adaptations */
-  html.light .h-\[calc\(100vh-65px\)\] {
-    background-color: #F8FAFC !important;
-    color: #0F172A !important;
-  }
-  html.light aside {
-    background-color: #FFFFFF !important;
-    border-color: #E2E8F0 !important;
-  }
-  html.light main {
-    background-color: #F8FAFC !important;
-  }
   html.light .glass-card {
     background: #FFFFFF !important;
     border-color: #E2E8F0 !important;
@@ -84,40 +53,40 @@
   }
 </style>
 
-<div class="flex-1 min-h-0 flex overflow-hidden select-none bg-zinc-950 text-white">
+<div class="player-shell flex-1 min-h-0 flex overflow-hidden select-none bg-zinc-950 text-white">
 
-  <!-- 1. Left Sidebar Navigation -->
-  <aside class="w-64 bg-zinc-950 border-r border-zinc-800/80 flex flex-col p-4 space-y-6 shrink-0 hidden md:flex">
-    
+  <!-- 1. Left Sidebar Navigation (full on desktop, compact rail on tablet) -->
+  <aside class="w-16 lg:w-64 bg-zinc-950 border-r border-zinc-800/80 flex flex-col p-2 lg:p-4 space-y-4 lg:space-y-6 shrink-0 hidden md:flex">
+
     <!-- Primary App Navigation -->
     <nav class="space-y-1">
-      <button onclick="switchStageView('home')" id="nav-btn-home" class="w-full flex items-center space-x-3.5 px-3.5 py-2.5 rounded-xl text-xs font-semibold text-white bg-zinc-900 border border-zinc-800 transition">
+      <button onclick="switchStageView('home')" id="nav-btn-home" title="Home" class="nav-btn w-full flex items-center justify-center lg:justify-start space-x-0 lg:space-x-3.5 px-2 lg:px-3.5 py-3 lg:py-2.5 rounded-xl text-xs font-semibold text-white bg-zinc-900 border border-zinc-800 transition">
         <i class="fa-solid fa-house text-purple-400 w-4 text-center"></i>
-        <span>Home</span>
+        <span class="hidden lg:inline">Home</span>
       </button>
-      <button onclick="switchStageView('search')" id="nav-btn-search" class="w-full flex items-center space-x-3.5 px-3.5 py-2.5 rounded-xl text-xs font-semibold text-zinc-400 hover:text-white hover:bg-zinc-900/60 transition">
+      <button type="button" onclick="switchStageView('search')" id="nav-btn-search" title="Search" aria-label="Search" class="nav-btn w-full flex items-center justify-center lg:justify-start space-x-0 lg:space-x-3.5 px-2 lg:px-3.5 py-3 lg:py-2.5 rounded-xl text-xs font-semibold text-zinc-400 hover:text-white hover:bg-zinc-900/60 transition">
         <i class="fa-solid fa-magnifying-glass text-zinc-400 w-4 text-center"></i>
-        <span>Search</span>
+        <span class="hidden lg:inline">Search</span>
       </button>
-      <button onclick="switchStageView('library')" id="nav-btn-library" class="w-full flex items-center space-x-3.5 px-3.5 py-2.5 rounded-xl text-xs font-semibold text-zinc-400 hover:text-white hover:bg-zinc-900/60 transition">
+      <button onclick="switchStageView('library')" id="nav-btn-library" title="All Tracks" class="nav-btn w-full flex items-center justify-center lg:justify-start space-x-0 lg:space-x-3.5 px-2 lg:px-3.5 py-3 lg:py-2.5 rounded-xl text-xs font-semibold text-zinc-400 hover:text-white hover:bg-zinc-900/60 transition">
         <i class="fa-solid fa-music text-zinc-400 w-4 text-center"></i>
-        <span>All Tracks</span>
+        <span class="hidden lg:inline">All Tracks</span>
       </button>
-      <button onclick="switchStageView('albums')" id="nav-btn-albums" class="w-full flex items-center space-x-3.5 px-3.5 py-2.5 rounded-xl text-xs font-semibold text-zinc-400 hover:text-white hover:bg-zinc-900/60 transition">
+      <button onclick="switchStageView('albums')" id="nav-btn-albums" title="Albums" class="nav-btn w-full flex items-center justify-center lg:justify-start space-x-0 lg:space-x-3.5 px-2 lg:px-3.5 py-3 lg:py-2.5 rounded-xl text-xs font-semibold text-zinc-400 hover:text-white hover:bg-zinc-900/60 transition">
         <i class="fa-solid fa-record-vinyl text-zinc-400 w-4 text-center"></i>
-        <span>Albums</span>
+        <span class="hidden lg:inline">Albums</span>
       </button>
-      <button onclick="switchStageView('artists')" id="nav-btn-artists" class="w-full flex items-center space-x-3.5 px-3.5 py-2.5 rounded-xl text-xs font-semibold text-zinc-400 hover:text-white hover:bg-zinc-900/60 transition">
+      <button onclick="switchStageView('artists')" id="nav-btn-artists" title="Artists" class="nav-btn w-full flex items-center justify-center lg:justify-start space-x-0 lg:space-x-3.5 px-2 lg:px-3.5 py-3 lg:py-2.5 rounded-xl text-xs font-semibold text-zinc-400 hover:text-white hover:bg-zinc-900/60 transition">
         <i class="fa-solid fa-user-group text-zinc-400 w-4 text-center"></i>
-        <span>Artists</span>
+        <span class="hidden lg:inline">Artists</span>
       </button>
     </nav>
 
     <!-- Playlists Navigation Section -->
     <div class="flex-1 flex flex-col space-y-3 min-h-0 border-t border-zinc-800/80 pt-4">
-      <div class="flex items-center justify-between px-2">
-        <span class="text-[11px] font-bold uppercase tracking-wider text-zinc-400">Playlists</span>
-        <button onclick="openNewPlaylistModal()" class="text-zinc-400 hover:text-purple-400 transition text-xs p-1" title="New Playlist">
+      <div class="flex items-center justify-center lg:justify-between px-0 lg:px-2">
+        <span class="hidden lg:inline text-[11px] font-bold uppercase tracking-wider text-zinc-400">Playlists</span>
+        <button onclick="openNewPlaylistModal()" class="w-11 h-11 lg:w-auto lg:h-auto flex items-center justify-center text-zinc-400 hover:text-purple-400 transition text-xs p-1" title="New Playlist">
           <i class="fa-solid fa-plus"></i>
         </button>
       </div>
@@ -125,22 +94,22 @@
       <!-- Playlists Scroll List -->
       <div id="sidebar-playlists" class="flex-1 overflow-y-auto space-y-1 pr-1 text-xs">
         <!-- Smart Playlists -->
-        <button onclick="loadSmartPlaylist('smart-top-played')" class="w-full flex items-center space-x-2.5 px-3 py-2 rounded-lg text-zinc-300 hover:text-white hover:bg-zinc-900 transition text-left">
+        <button onclick="loadSmartPlaylist('smart-top-played')" title="Top 50 Most Played" class="w-full flex items-center justify-center lg:justify-start space-x-0 lg:space-x-2.5 px-2 lg:px-3 py-2.5 lg:py-2 rounded-lg text-zinc-300 hover:text-white hover:bg-zinc-900 transition text-left">
           <i class="fa-solid fa-fire text-amber-400 text-xs w-4 text-center"></i>
-          <span class="truncate">Top 50 Most Played</span>
+          <span class="hidden lg:inline truncate">Top 50 Most Played</span>
         </button>
-        <button onclick="loadSmartPlaylist('smart-recently-added')" class="w-full flex items-center space-x-2.5 px-3 py-2 rounded-lg text-zinc-300 hover:text-white hover:bg-zinc-900 transition text-left">
+        <button onclick="loadSmartPlaylist('smart-recently-added')" title="Recently Added" class="w-full flex items-center justify-center lg:justify-start space-x-0 lg:space-x-2.5 px-2 lg:px-3 py-2.5 lg:py-2 rounded-lg text-zinc-300 hover:text-white hover:bg-zinc-900 transition text-left">
           <i class="fa-solid fa-clock-rotate-left text-blue-400 text-xs w-4 text-center"></i>
-          <span class="truncate">Recently Added</span>
+          <span class="hidden lg:inline truncate">Recently Added</span>
         </button>
-        <button onclick="loadStarredPlaylist()" class="w-full flex items-center space-x-2.5 px-3 py-2 rounded-lg text-zinc-300 hover:text-white hover:bg-zinc-900 transition text-left">
+        <button onclick="loadStarredPlaylist()" title="Liked Songs" class="w-full flex items-center justify-center lg:justify-start space-x-0 lg:space-x-2.5 px-2 lg:px-3 py-2.5 lg:py-2 rounded-lg text-zinc-300 hover:text-white hover:bg-zinc-900 transition text-left">
           <i class="fa-solid fa-heart text-pink-500 text-xs w-4 text-center"></i>
-          <span class="truncate">Liked Songs</span>
+          <span class="hidden lg:inline truncate">Liked Songs</span>
         </button>
         <div class="border-t border-zinc-800/60 my-2"></div>
         <!-- User Playlists rendered dynamically -->
         <div id="user-playlists-container" class="space-y-1">
-          <div class="px-3 py-2 text-[11px] text-zinc-500">Loading playlists...</div>
+          <div class="px-3 py-2 text-[11px] text-zinc-500 hidden lg:block">Loading playlists...</div>
         </div>
       </div>
     </div>
@@ -148,98 +117,133 @@
   </aside>
 
   <!-- 2. Main Center Stage -->
-  <main class="flex-1 flex flex-col bg-zinc-950 overflow-hidden relative">
+  <main class="stage flex-1 min-w-0 flex flex-col bg-zinc-950 overflow-hidden relative">
 
-    <!-- Top Action Bar -->
-    <div class="h-14 border-b border-zinc-800/80 bg-zinc-950/80 backdrop-blur-md px-6 flex items-center justify-between shrink-0 z-10">
-      
-      <!-- Search Input on Center Stage -->
-      <div class="flex items-center space-x-3 w-80">
+    <!-- Top Action Bar (desktop search + compact mobile header) -->
+    <div id="stage-topbar" class="h-14 border-b border-zinc-800/80 bg-zinc-950/80 backdrop-blur-md px-3 md:px-6 flex items-center justify-between shrink-0 z-10 gap-2">
+
+      <!-- Mobile section title / branding -->
+      <div id="mobile-topbar-title" class="flex items-center space-x-2 md:hidden min-w-0">
+        <span class="w-8 h-8 shrink-0 rounded-lg bg-purple-600 flex items-center justify-center text-white shadow-lg shadow-purple-500/20">
+          <i class="fa-solid fa-music text-xs"></i>
+        </span>
+        <span id="mobile-section-title" class="text-sm font-bold tracking-tight text-white truncate">Home</span>
+      </div>
+
+      <!-- Search Input on Center Stage (becomes an overlay on mobile) -->
+      <div id="stage-search-wrap" class="hidden md:flex items-center w-full md:w-64 lg:w-80 absolute md:static inset-x-0 top-0 h-14 md:h-auto bg-zinc-950/95 md:bg-transparent px-3 md:px-0 z-20">
         <div class="relative w-full">
-          <i class="fa-solid fa-magnifying-glass absolute left-3 top-2.5 text-zinc-500 text-xs"></i>
+          <i class="fa-solid fa-magnifying-glass absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500 text-xs"></i>
           <input id="stage-search-input" type="text" placeholder="Search songs, albums, artists..."
-                 class="field pl-8 pr-3 py-1.5 text-xs bg-zinc-900/90 border-zinc-800">
+                 class="field pl-8 pr-11 py-2 md:py-1.5 text-sm md:text-xs bg-zinc-900/90 border-zinc-800">
+          <button type="button" onclick="closeMobileSearch()" class="md:hidden absolute right-0 top-1/2 -translate-y-1/2 w-10 h-10 flex items-center justify-center text-zinc-400" aria-label="Close search">
+            <i class="fa-solid fa-xmark"></i>
+          </button>
         </div>
       </div>
 
       <!-- Right Action Badges & Drawer Toggles -->
-      <div class="flex items-center space-x-2.5">
-        <button onclick="toggleQueueDrawer()" id="btn-toggle-queue" class="px-3 py-1.5 rounded-lg text-xs font-medium text-zinc-300 hover:text-white bg-zinc-900 border border-zinc-800 transition flex items-center space-x-1.5">
+      <div id="stage-topbar-actions" class="flex items-center space-x-1 md:space-x-2.5 shrink-0">
+        <button onclick="toggleQueueDrawer()" id="btn-toggle-queue" class="w-11 h-11 md:w-auto md:h-auto px-0 md:px-3 py-0 md:py-1.5 rounded-lg text-xs font-medium text-zinc-300 hover:text-white bg-zinc-900 border border-zinc-800 transition flex items-center justify-center md:space-x-1.5 relative" title="Queue">
           <i class="fa-solid fa-list-ul text-purple-400"></i>
-          <span id="queue-badge-count">Queue (0)</span>
+          <span id="queue-badge-count" class="hidden lg:inline">Queue (0)</span>
+          <span id="queue-dot" class="lg:hidden absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full bg-purple-400"></span>
         </button>
-        <button onclick="toggleVisualizerDrawer()" id="btn-toggle-viz" class="px-3 py-1.5 rounded-lg text-xs font-medium text-zinc-300 hover:text-white bg-zinc-900 border border-zinc-800 transition flex items-center space-x-1.5">
+        <button onclick="toggleVisualizerDrawer()" id="btn-toggle-viz" class="hidden md:flex w-auto h-auto px-3 py-1.5 rounded-lg text-xs font-medium text-zinc-300 hover:text-white bg-zinc-900 border border-zinc-800 transition items-center justify-center md:space-x-1.5" title="Lyrics" aria-label="Lyrics">
           <i class="fa-solid fa-microphone-lines text-pink-400"></i>
-          <span>Lyrics & Vinyl</span>
+          <span class="hidden lg:inline">Lyrics</span>
+        </button>
+        <button type="button" onclick="toggleMobileMoreMenu(event)" id="mobile-more-btn" class="md:hidden w-11 h-11 rounded-lg text-zinc-300 hover:text-white bg-zinc-900 border border-zinc-800 flex items-center justify-center" aria-label="More options" aria-expanded="false">
+          <i class="fa-solid fa-ellipsis-vertical"></i>
         </button>
       </div>
 
+      <!-- Mobile secondary actions menu -->
+      <div id="mobile-more-menu" class="hidden absolute right-3 top-12 w-56 glass-panel bg-zinc-900/98 border border-zinc-700/80 shadow-2xl rounded-2xl p-2 z-30 md:hidden flex-col space-y-1">
+        <button type="button" onclick="closeMobileMoreMenu(); openThemeSheet();" class="w-full flex items-center space-x-3 px-3 py-2.5 rounded-xl text-left text-xs text-zinc-200 hover:bg-zinc-800">
+          <i class="fa-solid fa-palette text-purple-400 w-4 text-center"></i>
+          <span class="flex-1">Appearance</span>
+          <i class="fa-solid fa-chevron-right text-zinc-500 text-[10px]"></i>
+        </button>
+        <button type="button" onclick="openNewPlaylistModal(); closeMobileMoreMenu();" class="w-full flex items-center space-x-3 px-3 py-2.5 rounded-xl text-left text-xs text-zinc-200 hover:bg-zinc-800">
+          <i class="fa-solid fa-plus text-purple-400 w-4 text-center"></i><span>New playlist</span>
+        </button>
+        {% if is_admin %}
+        <div class="border-t border-zinc-800 my-1"></div>
+        <a href="/" class="w-full flex items-center space-x-3 px-3 py-2.5 rounded-xl text-xs text-zinc-200 hover:bg-zinc-800"><i class="fa-solid fa-chart-simple text-purple-400 w-4 text-center"></i><span>Dashboard</span></a>
+        <a href="/media" class="w-full flex items-center space-x-3 px-3 py-2.5 rounded-xl text-xs text-zinc-200 hover:bg-zinc-800"><i class="fa-solid fa-compact-disc text-purple-400 w-4 text-center"></i><span>Media Library</span></a>
+        <a href="/access" class="w-full flex items-center space-x-3 px-3 py-2.5 rounded-xl text-xs text-zinc-200 hover:bg-zinc-800"><i class="fa-solid fa-key text-purple-400 w-4 text-center"></i><span>Access Control</span></a>
+        <a href="/settings" class="w-full flex items-center space-x-3 px-3 py-2.5 rounded-xl text-xs text-zinc-200 hover:bg-zinc-800"><i class="fa-solid fa-gear text-purple-400 w-4 text-center"></i><span>Settings</span></a>
+        {% endif %}
+        <div class="border-t border-zinc-800 my-1"></div>
+        <a href="/logout" class="w-full flex items-center space-x-3 px-3 py-2.5 rounded-xl text-xs text-rose-300 hover:bg-rose-500/10"><i class="fa-solid fa-arrow-right-from-bracket w-4 text-center"></i><span>Sign out</span></a>
+      </div>
     </div>
 
     <!-- Scrollable Content Area -->
-    <div id="stage-content" class="flex-1 overflow-y-auto p-6 md:p-8 space-y-8 pb-12">
+    <div id="stage-content" class="flex-1 min-h-0 overflow-y-auto p-3 sm:p-4 md:p-6 lg:p-8 space-y-6 md:space-y-8 pb-36 md:pb-12">
 
       <!-- VIEW A: HOME FEED -->
-      <div id="view-home" class="space-y-8">
-        
+      <div id="view-home" class="space-y-6 md:space-y-8">
+
         <!-- Hero Greeting & Quick-Play 6 Tiles -->
         <div class="space-y-4">
-          <h1 id="greeting-text" class="text-2xl md:text-3xl font-bold tracking-tight text-white">Good evening</h1>
-          
-          <div id="quick-play-grid" class="grid grid-cols-2 md:grid-cols-3 gap-3">
+          <h1 id="greeting-text" class="text-xl sm:text-2xl md:text-3xl font-bold tracking-tight text-white">Good evening</h1>
+
+          <div id="quick-play-grid" class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2.5 md:gap-3">
             <!-- Rendered by JS -->
           </div>
         </div>
 
         <!-- Section 1: Recently Added -->
-        <div class="space-y-4">
+        <div class="space-y-3 md:space-y-4">
           <div class="flex items-center justify-between">
-            <h2 class="text-xl font-bold text-white flex items-center space-x-2">
+            <h2 class="text-lg md:text-xl font-bold text-white flex items-center space-x-2">
               <i class="fa-solid fa-bolt text-purple-400 text-sm"></i>
               <span>Recently Added</span>
             </h2>
-            <button onclick="switchStageView('library')" class="text-xs text-zinc-400 hover:text-white">Show all</button>
+            <button onclick="switchStageView('library')" class="text-xs text-zinc-400 hover:text-white py-2">Show all</button>
           </div>
 
-          <div id="home-recent-carousel" class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
+          <div id="home-recent-carousel" class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-2.5 md:gap-4">
             <!-- Populated dynamically -->
           </div>
         </div>
 
         <!-- Section 2: Featured Albums -->
-        <div class="space-y-4">
+        <div class="space-y-3 md:space-y-4">
           <div class="flex items-center justify-between">
-            <h2 class="text-xl font-bold text-white flex items-center space-x-2">
+            <h2 class="text-lg md:text-xl font-bold text-white flex items-center space-x-2">
               <i class="fa-solid fa-record-vinyl text-pink-400 text-sm"></i>
               <span>Featured Albums</span>
             </h2>
-            <button onclick="switchStageView('albums')" class="text-xs text-zinc-400 hover:text-white">Show all</button>
+            <button onclick="switchStageView('albums')" class="text-xs text-zinc-400 hover:text-white py-2">Show all</button>
           </div>
 
-          <div id="home-albums-grid" class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4">
+          <div id="home-albums-grid" class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-2.5 md:gap-4">
             <!-- Populated dynamically -->
           </div>
         </div>
 
         <!-- Section 3: Popular Artists -->
-        <div class="space-y-4">
+        <div class="space-y-3 md:space-y-4">
           <div class="flex items-center justify-between">
-            <h2 class="text-xl font-bold text-white flex items-center space-x-2">
+            <h2 class="text-lg md:text-xl font-bold text-white flex items-center space-x-2">
               <i class="fa-solid fa-user-group text-blue-400 text-sm"></i>
               <span>Popular Artists</span>
             </h2>
-            <button onclick="switchStageView('artists')" class="text-xs text-zinc-400 hover:text-white">Show all</button>
+            <button onclick="switchStageView('artists')" class="text-xs text-zinc-400 hover:text-white py-2">Show all</button>
           </div>
 
-          <div id="home-artists-grid" class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
+          <div id="home-artists-grid" class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-2.5 md:gap-4">
             <!-- Populated dynamically -->
           </div>
         </div>
 
         <!-- Section 4: Top Tracks Showcase -->
-        <div class="space-y-4" id="section-top-tracks">
+        <div class="space-y-3 md:space-y-4" id="section-top-tracks">
           <div class="flex items-center justify-between">
-            <h2 class="text-xl font-bold text-white flex items-center space-x-2">
+            <h2 class="text-lg md:text-xl font-bold text-white flex items-center space-x-2">
               <i class="fa-solid fa-fire text-amber-400 text-sm"></i>
               <span>Top Tracks</span>
             </h2>
@@ -254,29 +258,29 @@
       </div>
 
       <!-- VIEW B: ALBUMS BROWSER -->
-      <div id="view-albums" class="hidden space-y-6">
-        <h1 class="text-2xl font-bold text-white">Discography & Albums</h1>
-        <div id="all-albums-grid" class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4"></div>
+      <div id="view-albums" class="hidden space-y-5 md:space-y-6">
+        <h1 class="text-xl md:text-2xl font-bold text-white">Discography & Albums</h1>
+        <div id="all-albums-grid" class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-2.5 md:gap-4"></div>
       </div>
 
       <!-- VIEW C: ARTISTS BROWSER -->
-      <div id="view-artists" class="hidden space-y-6">
-        <h1 class="text-2xl font-bold text-white">Artists</h1>
-        <div id="all-artists-grid" class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4"></div>
+      <div id="view-artists" class="hidden space-y-5 md:space-y-6">
+        <h1 class="text-xl md:text-2xl font-bold text-white">Artists</h1>
+        <div id="all-artists-grid" class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-2.5 md:gap-4"></div>
       </div>
 
       <!-- VIEW D: ALL TRACKS / SEARCH VIEW -->
-      <div id="view-library" class="hidden space-y-6">
-        <div class="flex items-center justify-between">
-          <h1 class="text-2xl font-bold text-white" id="library-title">Library Tracks</h1>
-          <div class="flex items-center space-x-2 text-xs font-mono">
-            <button onclick="filterLibraryFormat('all')" id="btn-flt-all" class="px-2.5 py-1 rounded-lg bg-zinc-800 text-white font-medium">All</button>
-            <button onclick="filterLibraryFormat('flac')" id="btn-flt-flac" class="px-2.5 py-1 rounded-lg bg-zinc-900 text-zinc-400 hover:text-white font-medium">FLAC Only</button>
+      <div id="view-library" class="hidden space-y-5 md:space-y-6">
+        <div class="flex items-center justify-between gap-2">
+          <h1 class="text-xl md:text-2xl font-bold text-white truncate" id="library-title">Library Tracks</h1>
+          <div class="flex items-center space-x-1.5 text-xs font-mono shrink-0">
+            <button onclick="filterLibraryFormat('all')" id="btn-flt-all" class="px-2.5 py-2 md:py-1 rounded-lg bg-zinc-800 text-white font-medium">All</button>
+            <button onclick="filterLibraryFormat('flac')" id="btn-flt-flac" class="px-2.5 py-2 md:py-1 rounded-lg bg-zinc-900 text-zinc-400 hover:text-white font-medium">FLAC Only</button>
           </div>
         </div>
 
         <div class="glass-panel overflow-hidden bg-zinc-900/40">
-          <table class="w-full text-left text-xs text-zinc-400">
+          <table class="hidden md:table w-full text-left text-xs text-zinc-400">
             <thead class="bg-zinc-900/90 uppercase text-[10px] text-zinc-500 border-b border-zinc-800">
               <tr>
                 <th class="py-3 px-4 w-12 text-center">#</th>
@@ -290,32 +294,36 @@
             </thead>
             <tbody id="library-table-body" class="divide-y divide-zinc-800/40"></tbody>
           </table>
+          <div id="library-mobile-list" class="md:hidden divide-y divide-zinc-800/40"></div>
         </div>
       </div>
 
       <!-- VIEW E: DETAIL PAGE (Album / Artist / Playlist) -->
-      <div id="view-detail" class="hidden space-y-6">
+      <div id="view-detail" class="hidden space-y-5 md:space-y-6">
         <!-- Banner Header -->
-        <div id="detail-header" class="flex flex-col sm:flex-row items-center sm:items-end space-y-4 sm:space-y-0 sm:space-x-6 p-6 rounded-3xl bg-gradient-to-b from-purple-900/40 via-zinc-900/60 to-zinc-950 border border-zinc-800">
-          <img id="detail-cover" src="/rest/getCoverArt?id=default" class="w-48 h-48 rounded-2xl bg-zinc-800 object-cover shadow-2xl border border-zinc-700/60 shrink-0">
+        <div id="detail-header" class="flex flex-col sm:flex-row items-center sm:items-end space-y-4 sm:space-y-0 sm:space-x-6 p-4 sm:p-6 rounded-3xl bg-gradient-to-b from-purple-900/40 via-zinc-900/60 to-zinc-950 border border-zinc-800 relative">
+          <button onclick="goBackFromDetail()" class="detail-back-btn absolute top-2 left-2 sm:top-3 sm:left-3 w-11 h-11 rounded-full bg-black/40 text-zinc-200 hover:text-white flex items-center justify-center z-10" title="Back" aria-label="Back">
+            <i class="fa-solid fa-arrow-left text-sm"></i>
+          </button>
+          <img id="detail-cover" src="/rest/getCoverArt?id=default" class="w-32 h-32 sm:w-48 sm:h-48 rounded-2xl bg-zinc-800 object-cover shadow-2xl border border-zinc-700/60 shrink-0">
           <div class="space-y-2 text-center sm:text-left flex-1 min-w-0">
             <span id="detail-type-tag" class="px-2.5 py-1 rounded-full text-[10px] font-mono uppercase bg-purple-500/20 text-purple-300 border border-purple-500/30 font-bold">ALBUM</span>
-            <h1 id="detail-title" class="text-3xl md:text-4xl font-extrabold text-white truncate">Album Name</h1>
-            <p id="detail-meta" class="text-xs text-zinc-400">Artist • 2024 • 12 songs, 48 min</p>
-            <div class="pt-3 flex items-center space-x-3 justify-center sm:justify-start">
-              <button id="detail-play-all-btn" class="w-12 h-12 rounded-full bg-purple-500 text-white flex items-center justify-center hover:scale-105 active:scale-95 transition shadow-lg shadow-purple-500/30">
+            <h1 id="detail-title" class="text-2xl sm:text-3xl md:text-4xl font-extrabold text-white break-words">Album Name</h1>
+            <p id="detail-meta" class="text-xs text-zinc-400 break-words">Artist • 2024 • 12 songs, 48 min</p>
+            <div class="pt-2 flex items-center space-x-3 justify-center sm:justify-start">
+              <button id="detail-play-all-btn" class="w-12 h-12 rounded-full bg-purple-500 text-white flex items-center justify-center hover:scale-105 active:scale-95 transition shadow-lg shadow-purple-500/30" aria-label="Play all">
                 <i class="fa-solid fa-play ml-0.5 text-base"></i>
               </button>
-              <button id="detail-star-btn" class="w-10 h-10 rounded-full bg-zinc-800 border border-zinc-700 text-zinc-400 hover:text-pink-400 flex items-center justify-center transition">
+              <button id="detail-star-btn" class="w-11 h-11 rounded-full bg-zinc-800 border border-zinc-700 text-zinc-400 hover:text-pink-400 flex items-center justify-center transition" aria-label="Favourite">
                 <i class="fa-regular fa-heart text-sm"></i>
               </button>
             </div>
           </div>
         </div>
 
-        <!-- Detail Tracklist Table -->
+        <!-- Detail Tracklist: table on desktop, compact rows on mobile -->
         <div class="glass-panel overflow-hidden bg-zinc-900/40">
-          <table class="w-full text-left text-xs text-zinc-400">
+          <table class="hidden md:table w-full text-left text-xs text-zinc-400">
             <thead class="bg-zinc-900/90 uppercase text-[10px] text-zinc-500 border-b border-zinc-800">
               <tr>
                 <th class="py-3 px-4 w-12 text-center">#</th>
@@ -328,58 +336,62 @@
             </thead>
             <tbody id="detail-tracks-body" class="divide-y divide-zinc-800/40"></tbody>
           </table>
+          <div id="detail-tracks-mobile" class="md:hidden divide-y divide-zinc-800/40"></div>
+        </div>
+      </div>
+
+      <!-- VIEW F: PLAYLISTS (mobile bottom-nav destination) -->
+      <div id="view-playlists" class="hidden space-y-5 md:space-y-6">
+        <div class="flex items-center justify-between gap-2">
+          <h1 class="text-xl md:text-2xl font-bold text-white truncate">Your Playlists</h1>
+          <button onclick="openNewPlaylistModal()" class="btn-ghost px-3 py-2 text-xs shrink-0"><i class="fa-solid fa-plus mr-1"></i>New</button>
+        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+          <button onclick="loadSmartPlaylist('smart-top-played')" class="glass-card p-4 rounded-2xl flex items-center space-x-3 text-left">
+            <span class="w-10 h-10 rounded-xl bg-amber-500/15 flex items-center justify-center text-amber-400"><i class="fa-solid fa-fire"></i></span>
+            <span class="min-w-0"><span class="block text-xs font-bold text-white truncate">Top 50 Most Played</span><span class="block text-[11px] text-zinc-500">Smart playlist</span></span>
+          </button>
+          <button onclick="loadSmartPlaylist('smart-recently-added')" class="glass-card p-4 rounded-2xl flex items-center space-x-3 text-left">
+            <span class="w-10 h-10 rounded-xl bg-blue-500/15 flex items-center justify-center text-blue-400"><i class="fa-solid fa-clock-rotate-left"></i></span>
+            <span class="min-w-0"><span class="block text-xs font-bold text-white truncate">Recently Added</span><span class="block text-[11px] text-zinc-500">Smart playlist</span></span>
+          </button>
+          <button onclick="loadStarredPlaylist()" class="glass-card p-4 rounded-2xl flex items-center space-x-3 text-left">
+            <span class="w-10 h-10 rounded-xl bg-pink-500/15 flex items-center justify-center text-pink-400"><i class="fa-solid fa-heart"></i></span>
+            <span class="min-w-0"><span class="block text-xs font-bold text-white truncate">Liked Songs</span><span class="block text-[11px] text-zinc-500">Your stars</span></span>
+          </button>
+        </div>
+        <div>
+          <h2 class="text-[11px] font-bold uppercase tracking-wider text-zinc-400 mb-3">Custom playlists</h2>
+          <div id="mobile-user-playlists-container" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+            <div class="text-[11px] text-zinc-500">Loading playlists...</div>
+          </div>
         </div>
       </div>
 
     </div>
 
-    <!-- 3. Drawer: Queue Sidebar (Sliding panel) -->
-    <div id="drawer-queue" class="absolute top-14 right-0 bottom-0 w-80 bg-zinc-950/95 backdrop-blur-xl border-l border-zinc-800/80 p-4 hidden flex-col z-20 space-y-3">
+    <!-- Drawer: Queue Sidebar (sliding on desktop, bottom sheet on mobile) -->
+    <div id="drawer-queue" class="absolute top-14 right-0 bottom-0 w-80 max-w-full bg-zinc-950/95 backdrop-blur-xl border-l border-zinc-800/80 p-4 hidden flex-col z-20 space-y-3">
+      <div class="mobile-drawer-handle md:hidden"></div>
       <div class="flex items-center justify-between pb-2 border-b border-zinc-800">
-        <h3 class="text-xs font-bold text-white uppercase tracking-wider">Play Queue</h3>
-        <button onclick="toggleQueueDrawer()" class="text-zinc-400 hover:text-white text-xs"><i class="fa-solid fa-xmark"></i></button>
+        <div class="min-w-0">
+          <h3 class="text-xs font-bold text-white uppercase tracking-wider">Play Queue</h3>
+          <span class="md:hidden text-[10px] text-purple-300 uppercase tracking-widest">Now playing & up next</span>
+        </div>
+        <button onclick="toggleQueueDrawer()" class="drawer-close w-11 h-11 md:w-auto md:h-auto flex items-center justify-center text-zinc-400 hover:text-white text-xs" aria-label="Close queue"><i class="fa-solid fa-xmark"></i></button>
       </div>
-      <div id="queue-container" class="flex-1 overflow-y-auto space-y-1 pr-1 pb-2"></div>
+      <div id="queue-container" class="flex-1 min-h-0 overflow-y-auto space-y-1 pr-1 pb-2"></div>
     </div>
 
-    <!-- 4. Drawer: Synced Lyrics & Vinyl Visualizer -->
-    <div id="drawer-visualizer" class="absolute inset-x-0 top-14 bottom-0 bg-zinc-950/95 backdrop-blur-2xl z-20 hidden flex-col items-center justify-center p-6 space-y-6">
-      <div class="absolute top-4 right-6">
-        <button onclick="toggleVisualizerDrawer()" class="text-zinc-400 hover:text-white text-lg"><i class="fa-solid fa-xmark"></i></button>
+    <!-- Drawer: Synced Lyrics (desktop / tablet) -->
+    <div id="drawer-visualizer" class="absolute inset-x-0 top-14 bottom-0 bg-zinc-950/95 backdrop-blur-2xl z-20 hidden flex-col items-center p-6">
+      <div class="absolute top-3 right-3 md:top-4 md:right-6">
+        <button onclick="toggleVisualizerDrawer()" class="drawer-close w-11 h-11 flex items-center justify-center text-zinc-400 hover:text-white text-lg" aria-label="Close lyrics"><i class="fa-solid fa-xmark"></i></button>
       </div>
 
-      <!-- Vinyl & Lyrics Tab Switcher -->
-      <div class="flex items-center space-x-2 bg-zinc-900 p-1 rounded-xl border border-zinc-800">
-        <button id="viz-tab-vinyl" onclick="setVizTab('vinyl')" class="px-4 py-1.5 rounded-lg text-xs font-medium text-white bg-zinc-800 shadow">Turntable</button>
-        <button id="viz-tab-lyrics" onclick="setVizTab('lyrics')" class="px-4 py-1.5 rounded-lg text-xs font-medium text-zinc-400 hover:text-white transition">Synced Lyrics</button>
-      </div>
-
-      <!-- Vinyl Assembly -->
-      <div id="viz-view-vinyl" class="flex flex-col items-center justify-center space-y-6">
-        <div id="vinyl-assembly" class="relative stopped flex items-center justify-center">
-          <div class="vinyl-disc w-56 h-56 rounded-full bg-zinc-950 border-4 border-zinc-900 shadow-2xl relative flex items-center justify-center z-0">
-            <div class="w-48 h-48 rounded-full border border-zinc-800/80 flex items-center justify-center">
-              <div class="w-36 h-36 rounded-full border border-zinc-800/60 flex items-center justify-center">
-                <div class="w-20 h-20 rounded-full overflow-hidden border-2 border-purple-500/50 relative flex items-center justify-center">
-                  <img id="vinyl-label-img" src="/rest/getCoverArt?id=default" class="w-full h-full object-cover">
-                  <div class="w-3.5 h-3.5 rounded-full bg-zinc-950 border border-zinc-700 absolute"></div>
-                </div>
-              </div>
-            </div>
-          </div>
-          <div class="relative z-10 shadow-2xl rounded-2xl overflow-hidden border border-zinc-700/60 bg-zinc-900">
-            <img id="now-cover" src="/rest/getCoverArt?id=default" class="w-56 h-56 object-cover">
-          </div>
-        </div>
-        <div class="text-center">
-          <h2 id="now-title" class="text-2xl font-bold text-white">Select a track</h2>
-          <p id="now-artist" class="text-sm text-zinc-400">Ready to play</p>
-        </div>
-      </div>
-
-      <!-- Synced Lyrics View -->
-      <div id="viz-view-lyrics" class="hidden flex-col items-center w-full max-w-xl h-full py-2 overflow-hidden">
-        <div id="lyrics-scroll-container" class="w-full flex-1 overflow-y-auto px-6 py-12 space-y-4 text-center scroll-smooth text-zinc-400">
+      <div class="w-full max-w-xl h-full min-h-0 flex flex-col pt-6">
+        <div class="text-[10px] font-bold uppercase tracking-[0.25em] text-pink-300 text-center mb-2">Synced Lyrics</div>
+        <div id="lyrics-scroll-container" class="lyrics-scroll w-full flex-1 min-h-0 overflow-y-auto px-2 md:px-6 py-8 space-y-3 md:space-y-4 text-center text-zinc-400">
           <div class="py-12 text-sm text-zinc-500">Lyrics load automatically when playing a song...</div>
         </div>
       </div>
@@ -389,39 +401,242 @@
 
 </div>
 
-<!-- 5. Persistent Bottom Player Dock (In-flow layout separation) -->
-<footer class="shrink-0 h-24 bg-zinc-950/95 backdrop-blur-2xl border-t border-zinc-800/80 px-4 md:px-8 flex items-center justify-between z-10 select-none">
-  
+<!-- 3. Mobile Bottom Navigation -->
+<nav id="mobile-bottom-nav" class="md:hidden fixed inset-x-0 bottom-0 z-40 bg-zinc-950/95 backdrop-blur-xl border-t border-zinc-800/80" aria-label="Primary">
+  <div class="grid grid-cols-4 h-16">
+    <button type="button" onclick="switchStageView('home')" id="mobile-nav-home" class="mobile-nav-item active flex flex-col items-center justify-center space-y-1 text-purple-400" aria-label="Home">
+      <i class="fa-solid fa-house text-base"></i><span class="text-[10px] font-medium">Home</span>
+    </button>
+    <button type="button" onclick="openMobileSearch()" id="mobile-nav-search" class="mobile-nav-item flex flex-col items-center justify-center space-y-1 text-zinc-500" aria-label="Search">
+      <i class="fa-solid fa-magnifying-glass text-base"></i><span class="text-[10px] font-medium">Search</span>
+    </button>
+    <button type="button" onclick="switchStageView('library')" id="mobile-nav-library" class="mobile-nav-item flex flex-col items-center justify-center space-y-1 text-zinc-500" aria-label="Library">
+      <i class="fa-solid fa-music text-base"></i><span class="text-[10px] font-medium">Library</span>
+    </button>
+    <button type="button" onclick="switchStageView('playlists')" id="mobile-nav-playlists" class="mobile-nav-item flex flex-col items-center justify-center space-y-1 text-zinc-500" aria-label="Playlists">
+      <i class="fa-solid fa-list-check text-base"></i><span class="text-[10px] font-medium">Playlists</span>
+    </button>
+  </div>
+</nav>
+
+<!-- 4. Mobile Mini Player (fixed above bottom navigation) -->
+<div id="mobile-mini-player" class="md:hidden fixed inset-x-0 z-30 bg-zinc-900/95 backdrop-blur-xl border-t border-zinc-800/80 shadow-2xl">
+  <div id="mini-progress-track" class="absolute inset-x-0 bottom-0 h-0.5 bg-zinc-800"><div id="mini-progress-fill" class="h-full bg-purple-500 transition-[width] duration-200" style="width:0%"></div></div>
+  <div class="h-16 flex items-center space-x-2 px-3">
+    <button type="button" id="mini-open-now" onclick="openNowPlaying()" class="flex items-center space-x-3 min-w-0 flex-1 text-left group" aria-label="Open now playing">
+      <img id="mini-thumb" src="/rest/getCoverArt?id=default" class="w-11 h-11 rounded-lg bg-zinc-800 object-cover border border-zinc-700/60 shrink-0">
+      <div class="min-w-0 flex-1">
+        <div id="mini-title" class="text-xs font-bold text-white truncate">No track playing</div>
+        <div id="mini-artist" class="text-[11px] text-zinc-400 truncate">Select a song to stream</div>
+      </div>
+    </button>
+    <button type="button" data-action="play-pause" class="mini-control w-11 h-11 rounded-full bg-white text-black flex items-center justify-center shrink-0" aria-label="Play or pause">
+      <i id="mini-play-icon" class="js-play-icon fa-solid fa-play ml-0.5 text-sm"></i>
+    </button>
+    <button type="button" data-action="next" class="mini-control w-11 h-11 rounded-full flex items-center justify-center text-zinc-300 hover:text-white shrink-0" aria-label="Next track">
+      <i class="fa-solid fa-forward-step text-sm"></i>
+    </button>
+  </div>
+</div>
+
+<!-- 5. Full-screen Mobile Now Playing -->
+<div id="now-playing-screen" class="np-screen md:hidden fixed inset-0 z-[60] hidden flex-col" role="dialog" aria-modal="true" aria-label="Now playing">
+  <div class="np-backdrop absolute inset-0"></div>
+  <div class="np-content relative z-10 flex-1 min-h-0 flex flex-col px-5 pt-3 pb-5">
+
+    <div class="flex items-center justify-between shrink-0">
+      <button type="button" onclick="closeNowPlaying()" class="np-icon w-11 h-11 flex items-center justify-center text-zinc-300 hover:text-white" aria-label="Close now playing">
+        <i class="fa-solid fa-chevron-down text-lg"></i>
+      </button>
+      <div class="text-center">
+        <div class="text-[9px] uppercase tracking-[0.25em] text-zinc-400">Now Playing</div>
+        <div id="np-format" class="js-format-badge text-[10px] font-mono font-bold text-purple-300">FLAC</div>
+      </div>
+      <button type="button" onclick="toggleQueueDrawer()" class="np-icon w-11 h-11 flex items-center justify-center text-zinc-300 hover:text-white" aria-label="Queue">
+        <i class="fa-solid fa-list-ul text-lg"></i>
+      </button>
+    </div>
+
+    <div class="flex-1 min-h-0 flex flex-col items-center justify-center space-y-3 py-3">
+      <div id="np-view-tabs" class="np-view-tabs flex items-center gap-1 p-1 rounded-full shrink-0" role="group" aria-label="Player view">
+        <button type="button" id="np-view-artwork" onclick="toggleNowPlayingLyrics(false)" class="np-view-tab" aria-pressed="false">
+          <i class="fa-solid fa-image"></i><span>Artwork</span>
+        </button>
+        <button type="button" id="np-view-lyrics" onclick="toggleNowPlayingLyrics(true)" class="np-view-tab is-active" aria-pressed="true">
+          <i class="fa-solid fa-microphone-lines"></i><span>Lyrics</span>
+        </button>
+      </div>
+      <div class="relative w-full max-w-[min(78vw,380px)] aspect-square">
+        <div id="np-artwork-view" class="np-artwork hidden absolute inset-0">
+          <img id="np-cover" src="/rest/getCoverArt?id=default" class="w-full h-full object-cover rounded-3xl shadow-2xl" alt="Album artwork">
+        </div>
+        <div id="np-lyrics-view" class="flex absolute inset-0 flex-col rounded-3xl border border-white/10 bg-black/40 backdrop-blur-md overflow-hidden">
+          <div class="px-4 pt-3 pb-1 shrink-0">
+            <span class="text-[10px] font-bold uppercase tracking-[0.2em] text-pink-300">Lyrics</span>
+          </div>
+          <div id="np-lyrics-container" class="lyrics-scroll flex-1 min-h-0 overflow-y-auto px-4 pb-4 space-y-3 text-center text-zinc-200">
+            <div class="py-10 text-xs text-zinc-400">Lyrics load automatically when playing a song...</div>
+          </div>
+        </div>
+      </div>
+      <div class="w-full flex items-center gap-3">
+        <div class="min-w-0 flex-1 text-left">
+          <h2 id="np-title" class="text-xl font-bold text-white truncate">No track playing</h2>
+          <p id="np-artist" class="text-sm text-zinc-400 truncate">Select a song to stream</p>
+        </div>
+        <button type="button" id="np-like" onclick="toggleCurrentStar()" class="js-like-btn w-11 h-11 rounded-full border border-white/10 bg-white/5 flex items-center justify-center text-zinc-400 shrink-0" aria-label="Favourite">
+          <i class="fa-regular fa-heart text-lg"></i>
+        </button>
+      </div>
+    </div>
+
+    <div class="space-y-3 shrink-0">
+      <div>
+        <input id="np-seek" type="range" min="0" max="0" step="1" value="0" class="np-range w-full" aria-label="Seek">
+        <div class="flex justify-between text-[11px] font-mono text-zinc-400 mt-0.5">
+          <span id="np-time-current">0:00</span><span id="np-time-total">0:00</span>
+        </div>
+      </div>
+
+      <div class="flex items-center justify-between">
+        <button type="button" data-action="shuffle" class="np-control js-shuffle-btn w-12 h-12 flex items-center justify-center text-zinc-400" aria-label="Shuffle"><i class="fa-solid fa-shuffle"></i></button>
+        <button type="button" data-action="prev" class="np-control w-12 h-12 flex items-center justify-center text-zinc-200" aria-label="Previous"><i class="fa-solid fa-backward-step text-lg"></i></button>
+        <button type="button" data-action="play-pause" class="np-play w-16 h-16 rounded-full bg-white text-black flex items-center justify-center shadow-2xl" aria-label="Play or pause">
+          <i id="np-play-icon" class="js-play-icon fa-solid fa-play ml-0.5 text-xl"></i>
+        </button>
+        <button type="button" data-action="next" class="np-control w-12 h-12 flex items-center justify-center text-zinc-200" aria-label="Next"><i class="fa-solid fa-forward-step text-lg"></i></button>
+        <button type="button" data-action="repeat" class="np-control js-repeat-btn w-12 h-12 flex items-center justify-center text-zinc-400" aria-label="Repeat"><i class="fa-solid fa-repeat"></i></button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 6. Mobile contextual track actions -->
+<div id="mobile-track-menu" class="fixed inset-0 z-[80] hidden items-end bg-black/70 backdrop-blur-sm" onclick="closeTrackMenu(event)">
+  <div class="w-full rounded-t-3xl bg-zinc-900 border-t border-zinc-700 p-4 pb-6 space-y-1 shadow-2xl" onclick="event.stopPropagation()">
+    <div class="mobile-drawer-handle mx-auto mb-3"></div>
+    <div id="mobile-track-menu-title" class="text-sm font-bold text-white truncate px-2 pb-2">Track options</div>
+    <button type="button" onclick="trackMenuAction('play')" class="w-full flex items-center space-x-3 px-3 py-3 rounded-xl text-sm text-zinc-100 hover:bg-zinc-800"><i class="fa-solid fa-play text-purple-400 w-5 text-center"></i>Play now</button>
+    <button type="button" onclick="trackMenuAction('next')" class="w-full flex items-center space-x-3 px-3 py-3 rounded-xl text-sm text-zinc-100 hover:bg-zinc-800"><i class="fa-solid fa-list-ol text-purple-400 w-5 text-center"></i>Play next</button>
+    <button type="button" onclick="trackMenuAction('queue')" class="w-full flex items-center space-x-3 px-3 py-3 rounded-xl text-sm text-zinc-100 hover:bg-zinc-800"><i class="fa-solid fa-plus text-purple-400 w-5 text-center"></i>Add to queue</button>
+    <button type="button" onclick="trackMenuAction('album')" class="w-full flex items-center space-x-3 px-3 py-3 rounded-xl text-sm text-zinc-100 hover:bg-zinc-800"><i class="fa-solid fa-record-vinyl text-purple-400 w-5 text-center"></i>Go to album</button>
+    <button type="button" onclick="closeTrackMenu()" class="w-full mt-2 py-3 rounded-xl text-sm font-semibold text-zinc-300 bg-zinc-800">Cancel</button>
+  </div>
+</div>
+
+<!-- 6b. Optional Full-screen Now Playing (desktop / tablet) -->
+<div id="desktop-now-playing-screen" class="desktop-np-screen" role="dialog" aria-modal="true" aria-label="Now playing" aria-hidden="true">
+  <div class="desktop-np-backdrop absolute inset-0 pointer-events-none"></div>
+  <div class="desktop-np-content relative z-10 h-full min-h-0 flex flex-col px-6 lg:px-12 py-5 lg:py-7">
+
+    <div class="flex items-center justify-between shrink-0">
+      <button type="button" onclick="closeDesktopNowPlaying()" class="np-icon w-11 h-11 flex items-center justify-center text-zinc-300 hover:text-white" aria-label="Close full screen player">
+        <i class="fa-solid fa-chevron-down text-lg"></i>
+      </button>
+      <div class="text-center">
+        <div class="text-[10px] font-bold uppercase tracking-[0.3em] text-zinc-500">Now Playing</div>
+        <div class="js-format-badge text-[10px] font-mono font-bold text-purple-300">FLAC</div>
+      </div>
+      <button type="button" onclick="toggleQueueDrawer()" class="np-icon w-11 h-11 flex items-center justify-center text-zinc-300 hover:text-white" aria-label="Queue">
+        <i class="fa-solid fa-list-ul text-lg"></i>
+      </button>
+    </div>
+
+    <div class="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-2 gap-10 lg:gap-16 items-center py-6 lg:py-8">
+      <div class="flex flex-col items-center min-w-0 min-h-0">
+        <div class="np-view-tabs flex items-center gap-1 p-1 rounded-full shrink-0" role="group" aria-label="Player view">
+          <button type="button" id="desktop-np-view-artwork" onclick="toggleNowPlayingLyrics(false)" class="np-view-tab" aria-pressed="false">
+            <i class="fa-solid fa-image"></i><span>Artwork</span>
+          </button>
+          <button type="button" id="desktop-np-view-lyrics" onclick="toggleNowPlayingLyrics(true)" class="np-view-tab is-active" aria-pressed="true">
+            <i class="fa-solid fa-microphone-lines"></i><span>Lyrics</span>
+          </button>
+        </div>
+
+        <div class="desktop-np-artwork relative w-full mt-5">
+          <div id="desktop-np-artwork-view" class="np-artwork hidden absolute inset-0">
+            <img id="desktop-np-cover" src="/rest/getCoverArt?id=default" class="w-full h-full object-cover rounded-3xl shadow-2xl" alt="Album artwork">
+          </div>
+          <div id="desktop-np-lyrics-view" class="flex absolute inset-0 flex-col rounded-3xl border border-white/10 bg-black/35 backdrop-blur-xl overflow-hidden">
+            <div class="px-5 pt-4 pb-2 shrink-0">
+              <span class="text-[10px] font-bold uppercase tracking-[0.2em] text-pink-300">Lyrics</span>
+            </div>
+            <div id="desktop-np-lyrics-container" class="lyrics-scroll flex-1 min-h-0 overflow-y-auto px-6 pb-6 space-y-3 text-center text-zinc-200">
+              <div class="py-12 text-xs text-zinc-400">Lyrics load automatically when playing a song...</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="w-full max-w-xl min-w-0 flex flex-col items-center lg:items-start">
+        <div class="text-center lg:text-left mb-6 min-w-0 w-full">
+          <p class="text-[10px] font-bold uppercase tracking-[0.3em] text-zinc-500">Selected track</p>
+          <h2 id="desktop-np-title" class="text-3xl lg:text-5xl font-bold text-white truncate">No track playing</h2>
+          <p id="desktop-np-artist" class="text-base lg:text-lg text-zinc-400 truncate">Select a song to stream</p>
+        </div>
+
+        <div class="w-full space-y-5">
+          <div>
+            <input id="desktop-np-seek" type="range" min="0" max="0" step="1" value="0" class="np-range w-full" aria-label="Seek">
+            <div class="flex justify-between text-[11px] font-mono text-zinc-400 mt-1">
+              <span id="desktop-np-time-current">0:00</span><span id="desktop-np-time-total">0:00</span>
+            </div>
+          </div>
+
+          <div class="flex items-center justify-between lg:justify-start lg:space-x-8">
+            <button type="button" data-action="shuffle" class="np-control js-shuffle-btn w-12 h-12 flex items-center justify-center text-zinc-400" aria-label="Shuffle"><i class="fa-solid fa-shuffle"></i></button>
+            <button type="button" data-action="prev" class="np-control w-12 h-12 flex items-center justify-center text-zinc-200" aria-label="Previous"><i class="fa-solid fa-backward-step text-lg"></i></button>
+            <button type="button" data-action="play-pause" class="np-play w-16 h-16 rounded-full bg-white text-black flex items-center justify-center shadow-2xl" aria-label="Play or pause">
+              <i class="js-play-icon fa-solid fa-play ml-0.5 text-xl"></i>
+            </button>
+            <button type="button" data-action="next" class="np-control w-12 h-12 flex items-center justify-center text-zinc-200" aria-label="Next"><i class="fa-solid fa-forward-step text-lg"></i></button>
+            <button type="button" data-action="repeat" class="np-control js-repeat-btn w-12 h-12 flex items-center justify-center text-zinc-400" aria-label="Repeat"><i class="fa-solid fa-repeat"></i></button>
+          </div>
+
+          <div class="flex items-center justify-center lg:justify-start pt-4 border-t border-white/10">
+            <button type="button" id="desktop-np-like" onclick="toggleCurrentStar()" class="js-like-btn w-11 h-11 rounded-full border border-white/10 bg-white/5 flex items-center justify-center text-zinc-400" aria-label="Favourite">
+              <i class="fa-regular fa-heart text-lg"></i>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 7. Persistent Bottom Player Dock (desktop / tablet) -->
+<footer id="player-dock" class="hidden md:flex shrink-0 h-20 lg:h-24 bg-zinc-950/95 backdrop-blur-2xl border-t border-zinc-800/80 px-3 lg:px-8 flex items-center justify-between z-10 select-none">
+
   <!-- Left: Currently Playing Track Metadata -->
-  <div class="w-1/4 flex items-center space-x-3.5 min-w-0">
-    <img id="dock-thumb" src="/rest/getCoverArt?id=default" class="w-14 h-14 rounded-xl bg-zinc-800 object-cover border border-zinc-700/60 shadow shrink-0">
-    <div class="truncate">
+  <div class="w-1/4 flex items-center space-x-2.5 lg:space-x-3.5 min-w-0">
+    <img id="dock-thumb" src="/rest/getCoverArt?id=default" class="w-12 h-12 lg:w-14 lg:h-14 rounded-xl bg-zinc-800 object-cover border border-zinc-700/60 shadow shrink-0">
+    <div class="truncate min-w-0">
       <div id="dock-title" class="text-sm font-bold text-white truncate">No track playing</div>
       <div id="dock-artist" class="text-xs text-zinc-400 truncate">Select a song to stream</div>
     </div>
-    <button id="dock-btn-like" onclick="toggleCurrentStar()" class="text-zinc-500 hover:text-pink-500 transition text-sm ml-2 shrink-0">
+    <button id="dock-btn-like" onclick="toggleCurrentStar()" class="js-like-btn text-zinc-500 hover:text-pink-500 transition text-sm ml-2 shrink-0 w-11 h-11 flex items-center justify-center" aria-label="Favourite">
       <i class="fa-regular fa-heart"></i>
     </button>
   </div>
 
   <!-- Center: Playback Controls & Waveform Scrubber -->
-  <div class="flex flex-col items-center w-full md:w-2/4 max-w-2xl space-y-2">
-    
+  <div class="flex flex-col items-center w-full md:w-2/4 max-w-2xl space-y-1.5 lg:space-y-2 min-w-0">
+
     <!-- Controls -->
-    <div class="flex items-center space-x-6">
-      <button id="btn-shuffle" class="text-zinc-500 hover:text-white transition text-xs" title="Shuffle"><i class="fa-solid fa-shuffle"></i></button>
-      <button id="btn-prev" class="text-zinc-400 hover:text-white transition text-base" title="Previous"><i class="fa-solid fa-backward-step"></i></button>
-      <button id="btn-play" class="w-12 h-12 rounded-full bg-white text-black flex items-center justify-center hover:scale-105 active:scale-95 transition shadow-lg shadow-white/10" title="Play / Pause">
-        <i id="play-icon" class="fa-solid fa-play ml-0.5 text-sm"></i>
+    <div class="flex items-center space-x-4 lg:space-x-6">
+      <button id="btn-shuffle" data-action="shuffle" class="js-shuffle-btn text-zinc-500 hover:text-white transition text-xs w-11 h-11 flex items-center justify-center" title="Shuffle"><i class="fa-solid fa-shuffle"></i></button>
+      <button id="btn-prev" data-action="prev" class="text-zinc-400 hover:text-white transition text-base w-11 h-11 flex items-center justify-center" title="Previous"><i class="fa-solid fa-backward-step"></i></button>
+      <button id="btn-play" data-action="play-pause" class="w-12 h-12 rounded-full bg-white text-black flex items-center justify-center hover:scale-105 active:scale-95 transition shadow-lg shadow-white/10" title="Play / Pause">
+        <i id="play-icon" class="js-play-icon fa-solid fa-play ml-0.5 text-sm"></i>
       </button>
-      <button id="btn-next" class="text-zinc-400 hover:text-white transition text-base" title="Next"><i class="fa-solid fa-forward-step"></i></button>
-      <button id="btn-repeat" class="text-zinc-500 hover:text-white transition text-xs" title="Repeat"><i class="fa-solid fa-repeat"></i></button>
+      <button id="btn-next" data-action="next" class="text-zinc-400 hover:text-white transition text-base w-11 h-11 flex items-center justify-center" title="Next"><i class="fa-solid fa-forward-step"></i></button>
+      <button id="btn-repeat" data-action="repeat" class="js-repeat-btn text-zinc-500 hover:text-white transition text-xs w-11 h-11 flex items-center justify-center" title="Repeat"><i class="fa-solid fa-repeat"></i></button>
     </div>
 
     <!-- Scrubber Bar -->
     <div class="w-full flex items-center space-x-3 text-xs text-zinc-400 font-mono">
       <span id="time-current" class="w-10 text-right">0:00</span>
-      <div id="waveform-container" class="relative flex-1 h-7 flex items-center cursor-pointer group">
+      <div id="waveform-container" class="relative flex-1 min-w-0 h-7 flex items-center cursor-pointer group">
         <canvas id="waveform-canvas" class="w-full h-6 rounded-lg"></canvas>
         <div id="waveform-tooltip" class="absolute -top-7 hidden px-2 py-0.5 rounded bg-zinc-800 border border-zinc-700 text-[10px] text-white font-mono pointer-events-none transform -translate-x-1/2">0:00</div>
       </div>
@@ -430,39 +645,42 @@
 
   </div>
 
-  <!-- Right: Badges, Volume & Visualizer buttons -->
-  <div class="w-1/4 hidden md:flex items-center justify-end space-x-4">
-    <span id="format-badge" class="text-[10px] font-mono text-purple-300 font-bold px-2 py-0.5 rounded bg-purple-500/10 border border-purple-500/20">
-      FLAC
-    </span>
-    <button onclick="toggleVisualizerDrawer()" class="text-zinc-400 hover:text-white text-xs" title="Synced Lyrics">
-      <i class="fa-solid fa-microphone-lines"></i>
+  <!-- Right: Expand, Badges, Volume & Lyrics buttons -->
+  <div class="w-1/4 hidden md:flex items-center justify-end space-x-3 lg:space-x-4">
+    <button type="button" onclick="openDesktopNowPlaying()" id="btn-expand-player" class="w-11 h-11 rounded-lg flex items-center justify-center text-zinc-300 hover:text-white bg-zinc-900 border border-zinc-800" aria-label="Open full screen player" title="Full screen player">
+      <i class="fa-solid fa-expand text-sm"></i>
     </button>
-    <div class="flex items-center space-x-2">
-      <button id="btn-mute" class="text-zinc-400 hover:text-white text-xs"><i id="vol-icon" class="fa-solid fa-volume-high"></i></button>
-      <input id="volume-slider" type="range" min="0" max="1" step="0.01" value="1"
-             class="w-20 h-1.5 bg-zinc-700 rounded-full appearance-none cursor-pointer accent-purple-500">
+    <div class="hidden lg:flex items-center space-x-4">
+      <span id="format-badge" class="js-format-badge text-[10px] font-mono text-purple-300 font-bold px-2 py-0.5 rounded bg-purple-500/10 border border-purple-500/20">FLAC</span>
+      <button onclick="toggleVisualizerDrawer()" class="text-zinc-400 hover:text-white text-xs w-11 h-11 flex items-center justify-center" title="Synced Lyrics">
+        <i class="fa-solid fa-microphone-lines"></i>
+      </button>
+      <div class="flex items-center space-x-2">
+        <button id="btn-mute" data-action="mute" class="text-zinc-400 hover:text-white text-xs w-11 h-11 flex items-center justify-center" aria-label="Mute"><i id="vol-icon" class="js-volume-icon fa-solid fa-volume-high"></i></button>
+        <input id="volume-slider" type="range" min="0" max="1" step="0.01" value="1"
+               class="w-20 h-1.5 bg-zinc-700 rounded-full appearance-none cursor-pointer accent-purple-500" aria-label="Volume">
+      </div>
     </div>
   </div>
 
 </footer>
 
 <!-- Modal: New Playlist -->
-<div id="modal-new-playlist" class="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 hidden flex items-center justify-center p-4">
-  <div class="bg-zinc-900 border border-zinc-800 rounded-2xl max-w-sm w-full p-6 space-y-4 shadow-2xl">
+<div id="modal-new-playlist" class="fixed inset-0 bg-black/80 backdrop-blur-sm z-[90] hidden items-center justify-center p-4">
+  <div class="bg-zinc-900 border border-zinc-800 rounded-2xl max-w-sm w-full p-5 sm:p-6 space-y-4 shadow-2xl">
     <div class="flex items-center justify-between">
       <h3 class="text-sm font-bold text-white">Create New Playlist</h3>
-      <button onclick="closeNewPlaylistModal()" class="text-zinc-400 hover:text-white"><i class="fa-solid fa-xmark"></i></button>
+      <button onclick="closeNewPlaylistModal()" class="text-zinc-400 hover:text-white w-11 h-11 flex items-center justify-center" aria-label="Close"><i class="fa-solid fa-xmark"></i></button>
     </div>
-    <input type="text" id="new-playlist-name" placeholder="Playlist title" class="field px-3 py-2 text-xs">
+    <input type="text" id="new-playlist-name" placeholder="Playlist title" class="field px-3 py-3 text-sm" enterkeyhint="done">
     <div class="flex justify-end space-x-2 pt-2">
-      <button onclick="closeNewPlaylistModal()" class="btn-ghost px-4 py-2 text-xs">Cancel</button>
-      <button onclick="submitNewPlaylist()" class="btn-primary px-5 py-2 text-xs">Create</button>
+      <button onclick="closeNewPlaylistModal()" class="btn-ghost px-4 py-2.5 text-xs">Cancel</button>
+      <button onclick="submitNewPlaylist()" class="btn-primary px-5 py-2.5 text-xs">Create</button>
     </div>
   </div>
 </div>
 
 <!-- Browser HTML5 Native Audio Engine (same-origin credentials preserved) -->
 <audio id="audio-engine" preload="auto"></audio>
-<script src="/static/js/app.js?v=2.2.0"></script>
+<script src="/static/js/app.js?v=2.4.6"></script>
 {% endblock %}
