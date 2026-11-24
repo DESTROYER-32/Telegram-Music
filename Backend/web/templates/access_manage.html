@@ -70,10 +70,14 @@
                 </td>
                 <td class="py-3.5 px-4 font-mono text-zinc-300">
                   <div class="flex items-center space-x-2">
-                    <span>{{ t.token[:8] }}...{{ t.token[-6:] }}</span>
+                    <span>{{ t.masked }}</span>
+                    {% if t.token %}
                     <button onclick="copyToClipboard('{{ t.token }}', 'Token copied!')" class="text-zinc-500 hover:text-white" title="Copy Token">
                       <i class="fa-regular fa-copy"></i>
                     </button>
+                    {% else %}
+                    <span class="text-[10px] text-zinc-600">hashed</span>
+                    {% endif %}
                   </div>
                 </td>
                 <td class="py-3.5 px-4 font-mono text-zinc-400">{{ t.username }}</td>
@@ -102,7 +106,7 @@
                   {{ ((t.usage.total_bytes|default(0)) / (1024*1024*1024))|round(2) }} GB
                 </td>
                 <td class="py-3.5 px-4 text-center">
-                  <button onclick="deleteToken('{{ t.token }}')" class="text-zinc-500 hover:text-rose-400 transition text-xs" title="Revoke Token">
+                  <button onclick="deleteToken('{{ t.id }}')" class="text-zinc-500 hover:text-rose-400 transition text-xs" title="Revoke Token">
                     <i class="fa-solid fa-trash"></i>
                   </button>
                 </td>
@@ -309,11 +313,15 @@ async function submitCreateToken(e) {
   }
 }
 
-async function deleteToken(token) {
+async function deleteToken(tokenId) {
   if (!confirm('Revoke this API token immediately? Any connected clients will be disconnected.')) return;
   try {
-    const res = await fetch(`/api/tokens/${token}`, { method: 'DELETE' });
+    const res = await fetch(`/api/tokens/id/${encodeURIComponent(tokenId)}`, { method: 'DELETE' });
     if (res.ok) window.location.reload();
+    else {
+      const err = await res.json().catch(() => ({}));
+      alert(err.detail || 'Failed to revoke token');
+    }
   } catch (err) {
     alert('Error deleting token: ' + err);
   }

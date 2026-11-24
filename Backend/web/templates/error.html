@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+
+{% block title %}{{ status_code }} · {{ error_title }} - Telegram Music Server{% endblock %}
+
+{% block content %}
+<div class="flex-1 grid place-items-center px-4 py-12 sm:py-20">
+  <div class="w-full max-w-lg text-center space-y-6">
+    <div class="text-7xl sm:text-8xl font-black leading-none text-purple-500/20 select-none">{{ status_code }}</div>
+
+    <div class="space-y-2">
+      <h1 class="text-2xl sm:text-3xl font-bold tracking-tight text-white">{{ error_title }}</h1>
+      <p class="text-sm text-zinc-400 leading-relaxed">{{ error_message }}</p>
+    </div>
+
+    <div class="flex flex-col sm:flex-row sm:justify-center gap-3">
+      <a href="{{ home_url }}" class="btn-primary h-11 px-5 text-xs inline-flex items-center justify-center">
+        <i class="fa-solid fa-house mr-2"></i>{{ home_label }}
+      </a>
+      <button type="button" onclick="if (window.history.length > 1) window.history.back(); else window.location.href = '{{ fallback_url }}';" class="btn-ghost h-11 px-5 text-xs inline-flex items-center justify-center">
+        <i class="fa-solid fa-arrow-left mr-2"></i>Go back
+      </button>
+    </div>
+
+    <p class="text-[11px] text-zinc-600">If this keeps happening, refresh the page or check the server logs.</p>
+  </div>
+</div>
+{% endblock %}

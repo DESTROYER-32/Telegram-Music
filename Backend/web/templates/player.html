@@ -80,6 +80,10 @@
         <i class="fa-solid fa-user-group text-zinc-400 w-4 text-center"></i>
         <span class="hidden lg:inline">Artists</span>
       </button>
+      <a href="/profile" id="nav-btn-profile" title="Your profile" aria-label="Your profile" class="nav-btn min-h-11 w-full flex items-center justify-center lg:justify-start space-x-0 lg:space-x-3.5 px-2 lg:px-3.5 py-3 lg:py-2.5 rounded-xl text-xs font-semibold text-zinc-400 hover:text-white hover:bg-zinc-900/60 transition">
+        <i class="fa-solid fa-user-circle text-purple-400 w-4 text-center"></i>
+        <span class="hidden lg:inline">Your Profile</span>
+      </a>
     </nav>
 
     <!-- Playlists Navigation Section -->
@@ -160,7 +164,12 @@
 
       <!-- Mobile secondary actions menu -->
       <div id="mobile-more-menu" class="hidden absolute right-3 top-12 w-56 glass-panel bg-zinc-900/98 border border-zinc-700/80 shadow-2xl rounded-2xl p-2 z-30 md:hidden flex-col space-y-1">
-        <button type="button" onclick="closeMobileMoreMenu(); openThemeSheet();" class="w-full flex items-center space-x-3 px-3 py-2.5 rounded-xl text-left text-xs text-zinc-200 hover:bg-zinc-800">
+        <a href="/profile" class="w-full min-h-11 flex items-center space-x-3 px-3 py-2.5 rounded-xl text-left text-xs text-zinc-200 hover:bg-zinc-800">
+          <i class="fa-solid fa-user-circle text-purple-400 w-4 text-center"></i>
+          <span class="flex-1">Your profile</span>
+          <i class="fa-solid fa-chevron-right text-zinc-500 text-[10px]"></i>
+        </a>
+        <button type="button" onclick="closeMobileMoreMenu(); openThemeSheet();" class="w-full min-h-11 flex items-center space-x-3 px-3 py-2.5 rounded-xl text-left text-xs text-zinc-200 hover:bg-zinc-800">
           <i class="fa-solid fa-palette text-purple-400 w-4 text-center"></i>
           <span class="flex-1">Appearance</span>
           <i class="fa-solid fa-chevron-right text-zinc-500 text-[10px]"></i>
@@ -682,5 +691,5 @@
 
 <!-- Browser HTML5 Native Audio Engine (same-origin credentials preserved) -->
 <audio id="audio-engine" preload="auto"></audio>
-<script src="/static/js/app.js?v=2.4.6"></script>
+<script src="/static/js/app.js?v=2.7.1"></script>
 {% endblock %}

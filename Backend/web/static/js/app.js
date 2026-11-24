@@ -1,4 +1,4 @@
-document.addEventListener("DOMContentLoaded", () => {
+document.addEventListener("DOMContentLoaded", async () => {
   function escapeHtml(str) {
     if (str === null || str === undefined) return "";
     return String(str)
@@ -107,6 +107,153 @@ document.addEventListener("DOMContentLoaded", () => {
     },
   ];
 
+  // A source track keeps its stream ID, but listings collapse by canonical song.
+  function trackIdentity(track) {
+    return track && (track.canonical_id || track.id) ? String(track.canonical_id || track.id) : "";
+  }
+
+  function sameTrack(a, b) {
+    const ka = trackIdentity(a);
+    const kb = trackIdentity(b);
+    return Boolean(ka && ka === kb);
+  }
+
+  function trackQualityRank(track) {
+    if (!track) return -1;
+    const suffixRanks = { flac: 10000, wav: 9800, alac: 9700, ape: 9600, ogg: 7000, opus: 6900, m4a: 6000, aac: 5900, mp3: 5000 };
+    const suffix = String(track.suffix || "").toLowerCase().replace(/^\./, "");
+    const duration = Number(track.duration || 0);
+    const kbps = duration > 0 ? Math.round((Number(track.size || 0) * 8) / duration / 1000) : 0;
+    return Number(track.quality_score || (suffixRanks[suffix] || 1000) + Math.min(kbps, 5000) * 10);
+  }
+
+  function uniqueTracks(list) {
+    const grouped = new Map();
+    const order = [];
+    (list || []).forEach((track) => {
+      if (!track) return;
+      let key = trackIdentity(track);
+      if (!key) key = `__anon_${order.length}_${Math.random()}`;
+      if (!grouped.has(key)) {
+        order.push(key);
+        grouped.set(key, track);
+      } else if (trackQualityRank(track) > trackQualityRank(grouped.get(key))) {
+        grouped.set(key, track);
+      }
+    });
+    return order.map((key) => grouped.get(key));
+  }
+
+  // Client-side streaming quality preference (owned by the shared preferences sheet).
+  const LOSSLESS_SUFFIXES = ["flac", "wav", "alac", "ape", "aiff", "aif"];
+
+  function variantBitrate(variant) {
+    const duration = Number(variant && variant.duration || 0);
+    if (duration > 0 && variant && variant.size) {
+      return Math.round((Number(variant.size) * 8) / duration / 1000);
+    }
+    return Number(variant && variant.estimated_bitrate || 0);
+  }
+
+  function variantSuffix(variant) {
+    return String((variant && variant.suffix) || "").toLowerCase().replace(/^\./, "");
+  }
+
+  function variantIsLossless(variant) {
+    return LOSSLESS_SUFFIXES.includes(variantSuffix(variant));
+  }
+
+  function balancedQualityScore(variant) {
+    const kbps = variantBitrate(variant);
+    if (!kbps) return 0;
+    if (kbps >= 256 && kbps <= 320) return 1000;
+    if (kbps > 320) return Math.max(0, 1000 - (kbps - 320));
+    return Math.max(0, 1000 - (256 - kbps) * 2);
+  }
+
+  function streamVariantFor(track) {
+    const variants = (track && Array.isArray(track.variants) && track.variants.length)
+      ? track.variants.filter((variant) => variant && variant.id)
+      : (track && track.id ? [track] : []);
+    if (!variants.length) return track;
+
+    const byQuality = (a, b) => trackQualityRank(b) - trackQualityRank(a);
+    const mode = window.getStreamQualityMode();
+
+    if (mode === "lossless") {
+      const lossless = variants.filter(variantIsLossless);
+      return (lossless.length ? lossless : variants).sort(byQuality)[0];
+    }
+
+    if (mode === "data-saver") {
+      return variants.slice().sort((a, b) => {
+        const aKbps = variantBitrate(a) || 99999;
+        const bKbps = variantBitrate(b) || 99999;
+        if (aKbps !== bKbps) return aKbps - bKbps;
+        return trackQualityRank(b) - trackQualityRank(a);
+      })[0];
+    }
+
+    if (mode === "balanced") {
+      const lossy = variants.filter((variant) => !variantIsLossless(variant));
+      const pool = lossy.length ? lossy : variants;
+      return pool.slice().sort((a, b) => (
+        balancedQualityScore(b) - balancedQualityScore(a) || trackQualityRank(b) - trackQualityRank(a)
+      ))[0];
+    }
+
+    return variants.slice().sort(byQuality)[0];
+  }
+
+  function streamUrlFor(track) {
+    const variant = streamVariantFor(track) || track;
+    return `/api/stream/${encodeURIComponent(variant.id || track.id)}`;
+  }
+
+  window.streamUrlFor = streamUrlFor;
+
+  window.applyStreamQuality = function(mode) {
+    const modes = window.STREAM_QUALITY_MODES || ["auto", "balanced", "data-saver", "lossless"];
+    if (!modes.includes(mode)) return;
+    const track = queue[currentIndex];
+    if (!track || !audio.src) return;
+
+    const wasPlaying = !audio.paused;
+    const position = audio.currentTime;
+    const restorePosition = () => {
+      try { audio.currentTime = Math.min(position, audio.duration || position); } catch (_) {}
+    };
+    audio.addEventListener("loadedmetadata", restorePosition, { once: true });
+    audio.src = streamUrlFor(track);
+    updateTrackUI(track);
+    if (wasPlaying) audio.play().catch(() => {});
+  };
+
+  document.addEventListener("tgmusic-quality-change", (event) => {
+    window.applyStreamQuality(event.detail);
+  });
+
+  document.addEventListener("tgmusic-profile-preference-change", (event) => {
+    const detail = event.detail || {};
+    if (detail.key === "replay_gain") {
+      replayGainEnabled = Boolean(detail.value);
+      updateEffectiveVolume(queue[currentIndex]);
+    } else if (detail.key === "autoplay") {
+      autoplayNext = Boolean(detail.value);
+    } else if (detail.key === "volume" && typeof window.applyVolume === "function") {
+      const value = Number(detail.value);
+      if (Number.isFinite(value)) window.applyVolume(value, { sync: false });
+    } else if (detail.key === "lyrics_default" && typeof window.toggleNowPlayingLyrics === "function") {
+      window.toggleNowPlayingLyrics(detail.value === "lyrics", { sync: false });
+    }
+  });
+
+  window.addEventListener("storage", (event) => {
+    if (event.key === window.streamQualityStorageKey() && event.newValue) {
+      window.applyStreamQuality(event.newValue);
+    }
+  });
+
   // State Variables
   let fullLibrary = [];
   window.fullLibrary = fullLibrary;
@@ -117,7 +264,15 @@ document.addEventListener("DOMContentLoaded", () => {
   let isRepeat = false;
   let currentLyrics = null;
   let activeLyricIdx = -1;
-  let npShowingLyrics = true;
+  let replayGainEnabled = typeof window.getProfilePreference === "function"
+    ? Boolean(window.getProfilePreference("replay_gain", true))
+    : true;
+  let autoplayNext = typeof window.getProfilePreference === "function"
+    ? Boolean(window.getProfilePreference("autoplay", true))
+    : true;
+  let npShowingLyrics = typeof window.getProfilePreference === "function"
+    ? window.getProfilePreference("lyrics_default", "lyrics") !== "artwork"
+    : true;
   let currentStarredIds = new Set();
   let userPlaylists = [];
 
@@ -194,10 +349,17 @@ document.addEventListener("DOMContentLoaded", () => {
     if (desktopUI.title) desktopUI.title.textContent = t.title;
     if (desktopUI.artist) desktopUI.artist.textContent = artist;
 
+    const streamVariant = streamVariantFor(t);
+    const streamSuffix = (streamVariant.suffix || t.suffix || "FLAC").toUpperCase();
+    const streamLabel = streamVariant.quality_label || streamSuffix;
     document.querySelectorAll(".js-format-badge").forEach((el) => {
-      el.textContent = (t.suffix || "FLAC").toUpperCase();
+      el.textContent = streamSuffix;
+      el.title = streamLabel;
     });
-    if (formatBadge) formatBadge.textContent = (t.suffix || "FLAC").toUpperCase();
+    if (formatBadge) {
+      formatBadge.textContent = streamSuffix;
+      formatBadge.title = streamLabel;
+    }
     updateProgressUI(0);
   }
 
@@ -241,7 +403,7 @@ document.addEventListener("DOMContentLoaded", () => {
     userVolume = baseVol;
 
     let mult = 1.0;
-    if (track && track.replaygain_track_gain != null) {
+    if (replayGainEnabled && track && track.replaygain_track_gain != null) {
       mult = Math.min(2.0, Math.max(0.2, Math.pow(10, track.replaygain_track_gain / 20)));
     }
     audio.volume = Math.max(0, Math.min(1.0, baseVol * mult));
@@ -273,7 +435,7 @@ document.addEventListener("DOMContentLoaded", () => {
     } catch (_) {}
   }
 
-  function restorePlayerState() {
+  async function restorePlayerState() {
     try {
       const savedQueue = localStorage.getItem(STORAGE_KEY_QUEUE);
       const savedIdx = localStorage.getItem(STORAGE_KEY_INDEX);
@@ -291,21 +453,50 @@ document.addEventListener("DOMContentLoaded", () => {
         }
       }
 
+      let parsedQueue = [];
       if (savedQueue) {
         try {
-          queue = JSON.parse(savedQueue) || [];
+          parsedQueue = JSON.parse(savedQueue) || [];
         } catch (_) {
-          queue = [];
+          parsedQueue = [];
         }
       }
-      if (!queue.length && savedTrack) {
+      if (!parsedQueue.length && savedTrack) {
         try {
           const t = JSON.parse(savedTrack);
-          if (t && t.id) queue = [t];
+          if (t && t.id) parsedQueue = [t];
         } catch (_) {}
       }
 
-      const idx = savedIdx !== null ? parseInt(savedIdx, 10) : 0;
+      const savedIndex = savedIdx !== null ? parseInt(savedIdx, 10) : 0;
+      let activeTrack = savedIndex >= 0 && savedIndex < parsedQueue.length
+        ? parsedQueue[savedIndex]
+        : null;
+
+      // Queues saved before canonical tracking need a one-time server-side upgrade.
+      if (parsedQueue.some((t) => t && t.id && !t.canonical_id)) {
+        try {
+          const ids = parsedQueue.map((t) => t && t.id).filter(Boolean);
+          const res = await fetch(`/api/resolve-tracks?ids=${encodeURIComponent(ids.join(","))}`);
+          if (res.ok) {
+            const resolvedMap = new Map(
+              (await res.json()).map((item) => [item.requested_id, item.track])
+            );
+            parsedQueue = parsedQueue.map((t, i) => {
+              const resolved = t && resolvedMap.get(t.id);
+              if (i === savedIndex && resolved) activeTrack = resolved;
+              return resolved || t;
+            });
+          }
+        } catch (_) {}
+      }
+
+      queue = uniqueTracks(parsedQueue);
+      let idx = activeTrack
+        ? queue.findIndex((t) => sameTrack(t, activeTrack))
+        : savedIndex;
+      if (idx < 0) idx = 0;
+
       if (queue.length > 0 && idx >= 0 && idx < queue.length) {
         // Restore last played track into player dock without autoplaying
         window.setTrack(idx, false);
@@ -416,8 +607,8 @@ document.addEventListener("DOMContentLoaded", () => {
     // Native ReplayGain volume adjustment
     updateEffectiveVolume(t);
 
-    // Direct stream endpoint
-    audio.src = `/api/stream/${encodeURIComponent(t.id)}`;
+    // Direct stream endpoint, using the quality variant chosen by this browser.
+    audio.src = streamUrlFor(t);
     const coverUrl = `/rest/getCoverArt?id=${encodeURIComponent(t.id)}`;
     if (autoPlay) {
       const playPromise = audio.play();
@@ -453,9 +644,12 @@ document.addEventListener("DOMContentLoaded", () => {
 
   window.playTrackList = function(tracks, startIndex = 0) {
     if (!tracks || !tracks.length) return;
-    queue = [...tracks];
+    const unique = uniqueTracks(tracks);
+    const start = unique[Math.min(startIndex, unique.length - 1)];
+    queue = unique;
+    const resolvedIndex = start ? queue.findIndex((t) => sameTrack(t, start)) : 0;
     renderQueue();
-    window.setTrack(startIndex, true);
+    window.setTrack(Math.max(0, resolvedIndex), true);
     savePlayerState();
   };
 
@@ -732,9 +926,12 @@ document.addEventListener("DOMContentLoaded", () => {
     if (close) close.focus({ preventScroll: true });
   };
 
-  window.toggleNowPlayingLyrics = function(force) {
+  window.toggleNowPlayingLyrics = function(force, options = {}) {
     const show = typeof force === "boolean" ? force : !npShowingLyrics;
     npShowingLyrics = show;
+    if (options.sync !== false && typeof window.setProfilePreference === "function") {
+      window.setProfilePreference("lyrics_default", show ? "lyrics" : "artwork");
+    }
     nowPlayingSurfaces.forEach((surface) => {
       if (surface.artwork) surface.artwork.classList.toggle("hidden", show);
       if (surface.lyrics) {
@@ -852,7 +1049,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   window.playNextTrack = function(track) {
     if (!track) return;
-    const existing = queue.findIndex((t) => t.id === track.id);
+    const existing = queue.findIndex((t) => sameTrack(t, track));
     if (existing !== -1) {
       if (existing === currentIndex + 1) return;
       queue.splice(existing, 1);
@@ -908,6 +1105,9 @@ document.addEventListener("DOMContentLoaded", () => {
       const res = await fetch("/api/home");
       if (!res.ok) return;
       const data = await res.json();
+      data.recently_added = uniqueTracks(data.recently_added || []);
+      data.top_tracks = uniqueTracks(data.top_tracks || []);
+      data.flac_showcase = uniqueTracks(data.flac_showcase || []);
 
       // Dynamic Greeting
       const hr = new Date().getHours();
@@ -992,7 +1192,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
       // Top Tracks Showcase
       const topTracksContainer = document.getElementById("home-top-tracks-container") || document.getElementById("home-flac-container");
-      const topTracksList = data.top_tracks || data.flac_showcase || [];
+      const topTracksList = data.top_tracks.length ? data.top_tracks : data.flac_showcase;
       if (topTracksContainer && topTracksList.length > 0) {
         window.dataTopTracks = topTracksList;
         topTracksContainer.innerHTML = `
@@ -1056,9 +1256,11 @@ document.addEventListener("DOMContentLoaded", () => {
       return;
     }
     const clickedTrack = list[index];
+    const unique = uniqueTracks(list);
+    const clickedIndex = Math.max(0, unique.findIndex((t) => sameTrack(t, clickedTrack)));
 
-    // If clicking on the exact track currently active in the player:
-    if (currentIndex >= 0 && queue[currentIndex] && queue[currentIndex].id === clickedTrack.id) {
+    // If clicking on the exact song currently active in the player:
+    if (currentIndex >= 0 && queue[currentIndex] && sameTrack(queue[currentIndex], clickedTrack)) {
       if (audio.paused) {
         audio.play().catch((e) => console.warn("Play error:", e));
       } else {
@@ -1067,28 +1269,28 @@ document.addEventListener("DOMContentLoaded", () => {
       return;
     }
 
-    // If clicked track is already in the current queue, jump to it without duplicating!
-    const existingQueueIdx = queue.findIndex((t) => t.id === clickedTrack.id);
+    // If clicked song is already in the current queue, jump to it without duplicating!
+    const existingQueueIdx = queue.findIndex((t) => sameTrack(t, clickedTrack));
     if (existingQueueIdx !== -1) {
       window.setTrack(existingQueueIdx, true);
       return;
     }
 
-    // Otherwise, replace queue with this list and play
-    queue = [...list];
+    // Otherwise, replace queue with the deduplicated list and play
+    queue = unique;
     renderQueue();
-    window.setTrack(index, true);
+    window.setTrack(clickedIndex, true);
     savePlayerState();
   };
 
   window.playSingleTrack = function(track) {
     if (!track) return;
-    if (currentIndex >= 0 && queue[currentIndex] && queue[currentIndex].id === track.id) {
+    if (currentIndex >= 0 && queue[currentIndex] && sameTrack(queue[currentIndex], track)) {
       if (audio.paused) audio.play().catch(() => {});
       else audio.pause();
       return;
     }
-    const existingIdx = queue.findIndex((t) => t.id === track.id);
+    const existingIdx = queue.findIndex((t) => sameTrack(t, track));
     if (existingIdx !== -1) {
       window.setTrack(existingIdx, true);
       return;
@@ -1101,7 +1303,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   window.addTrackToQueue = function(track) {
     if (!track) return;
-    const existingIdx = queue.findIndex((t) => t.id === track.id);
+    const existingIdx = queue.findIndex((t) => sameTrack(t, track));
     if (existingIdx !== -1) {
       return;
     }
@@ -1115,7 +1317,7 @@ document.addEventListener("DOMContentLoaded", () => {
     try {
       const res = await fetch(`/api/tracks?album_id=${encodeURIComponent(albumId)}`);
       if (!res.ok) return;
-      const tracks = await res.json();
+      const tracks = uniqueTracks(await res.json());
       if (!tracks.length) return;
 
       const first = tracks[0];
@@ -1154,7 +1356,7 @@ document.addEventListener("DOMContentLoaded", () => {
     try {
       const res = await fetch(`/api/tracks?album_id=${encodeURIComponent(albumId)}`);
       if (res.ok) {
-        const tracks = await res.json();
+        const tracks = uniqueTracks(await res.json());
         if (tracks.length) window.playTrackList(tracks, 0);
       }
     } catch (e) {
@@ -1327,7 +1529,7 @@ document.addEventListener("DOMContentLoaded", () => {
   };
 
   function displayPlaylistTracks(pl) {
-    const tracks = pl.track_list || pl.tracks || [];
+    const tracks = uniqueTracks(pl.track_list || pl.tracks || []);
     document.getElementById("detail-cover").src = "/rest/getCoverArt?id=default";
     document.getElementById("detail-type-tag").textContent = "PLAYLIST";
     document.getElementById("detail-title").textContent = pl.name;
@@ -1416,7 +1618,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const url = query ? `/api/tracks?q=${encodeURIComponent(query)}&limit=500` : "/api/tracks?limit=500";
       const res = await fetch(url);
       if (res.ok) {
-        fullLibrary = await res.json();
+        fullLibrary = uniqueTracks(await res.json());
         window.fullLibrary = fullLibrary;
         window.renderedLibraryTracks = fullLibrary;
         renderLibraryTable(fullLibrary);
@@ -1539,14 +1741,18 @@ document.addEventListener("DOMContentLoaded", () => {
     syncShuffleRepeatUI();
   }
 
-  function applyVolume(value) {
+  function applyVolume(value, options = {}) {
     const v = Math.max(0, Math.min(1, value));
     userVolume = v;
     if (volSlider) volSlider.value = String(v);
     updateEffectiveVolume(currentIndex >= 0 ? queue[currentIndex] : null);
     updateVolumeIcon(v);
     savePlayerState();
+    if (options.sync !== false && typeof window.setProfilePreference === "function") {
+      window.setProfilePreference("volume", v);
+    }
   }
+  window.applyVolume = applyVolume;
 
   let previousVolume = 1.0;
   function toggleMute() {
@@ -1648,8 +1854,11 @@ document.addEventListener("DOMContentLoaded", () => {
     if (isRepeat) {
       audio.currentTime = 0;
       audio.play().catch(() => {});
-    } else {
+    } else if (autoplayNext) {
       nextTrack();
+    } else {
+      updatePlayIcons(false);
+      document.body.classList.remove("is-playing");
     }
   });
 
@@ -1698,11 +1907,12 @@ document.addEventListener("DOMContentLoaded", () => {
   loadHomeFeed();
   loadUserPlaylists();
   loadStarredList();
-  restorePlayerState();
+  await restorePlayerState();
   syncShuffleRepeatUI();
   updateProgressUI();
   const initialVolume = parseFloat(volSlider ? volSlider.value : 1);
   updateVolumeIcon(initialVolume);
+  window.toggleNowPlayingLyrics(npShowingLyrics, { sync: false });
   updatePlayerThemeUI();
 
   // Leaving the mobile breakpoint must not leave mobile-only overlays open.

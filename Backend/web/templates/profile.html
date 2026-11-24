@@ -1,0 +1,659 @@
+{% extends "base.html" %}
+
+{% block title %}Your Profile - Telegram Music Server{% endblock %}
+
+{% block content %}
+<div class="max-w-5xl mx-auto px-4 lg:px-8 py-8 space-y-6">
+
+  <div class="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-3 pb-4 border-b border-zinc-800">
+    <div>
+      <h1 class="text-2xl font-bold tracking-tight text-white flex items-center space-x-3">
+        <i class="fa-solid fa-user-circle text-purple-400"></i>
+        <span>Your Profile</span>
+      </h1>
+      <p class="text-xs text-zinc-400 mt-1">Manage how you appear in TG Music and tune playback for this account.</p>
+    </div>
+    <a href="/player" class="btn-ghost h-11 px-4 text-xs inline-flex items-center justify-center">
+      <i class="fa-solid fa-play mr-2 text-purple-400"></i>Back to player
+    </a>
+  </div>
+
+  <div id="profile-status" role="alert" aria-live="polite" class="hidden text-xs px-4 py-3 rounded-xl border"></div>
+
+  <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+
+    <!-- Profile card -->
+    <section class="glass-panel p-6 bg-zinc-900/40 space-y-5 lg:col-span-1">
+      <div class="flex flex-col items-center text-center">
+        <div class="relative">
+          <div id="avatar-initials" class="w-24 h-24 rounded-full bg-purple-600/20 border border-purple-500/30 flex items-center justify-center text-3xl font-bold text-purple-300"></div>
+          <img id="avatar-preview" src="" alt="Profile avatar" class="hidden w-24 h-24 rounded-full object-cover border border-purple-500/30">
+        </div>
+        <h2 id="profile-display-name" class="text-lg font-bold text-white mt-4 break-words">Loading…</h2>
+        <p id="profile-username" class="text-xs text-zinc-400 font-mono mt-1">@{{ username }}</p>
+        <p id="profile-member-since" class="text-[11px] text-zinc-500 mt-2"></p>
+      </div>
+
+      <div class="pt-4 border-t border-zinc-800">
+        <p class="label-caps mb-2">About</p>
+        <p id="profile-bio" class="text-sm text-zinc-300 whitespace-pre-line leading-relaxed">No bio yet.</p>
+      </div>
+
+      <button type="button" onclick="document.getElementById('display-name').focus()" class="btn-ghost w-full h-11 text-xs">
+        <i class="fa-solid fa-pen mr-2 text-purple-400"></i>Edit profile
+      </button>
+    </section>
+
+    <div class="space-y-6 lg:col-span-2">
+
+      <!-- Identity editor -->
+      <section class="glass-panel p-6 bg-zinc-900/40 space-y-5">
+        <div>
+          <h2 class="text-sm font-bold text-white uppercase tracking-wider text-purple-400">Profile Details</h2>
+          <p class="text-xs text-zinc-400 mt-0.5">Your username stays unchanged; these details are yours to edit.</p>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div>
+            <label for="display-name" class="label-caps block mb-2">Display name</label>
+            <input id="display-name" type="text" maxlength="60" autocomplete="nickname" class="field w-full h-11 px-3 text-sm" placeholder="Your name">
+          </div>
+          <div>
+            <label for="profile-username-readonly" class="label-caps block mb-2">Username</label>
+            <input id="profile-username-readonly" type="text" value="{{ username }}" readonly class="field w-full h-11 px-3 text-sm text-zinc-500">
+          </div>
+        </div>
+
+        <div>
+          <label for="bio" class="label-caps block mb-2">Bio</label>
+          <textarea id="bio" rows="3" maxlength="280" class="field w-full p-3 text-sm resize-none" placeholder="Tell us about your listening setup…"></textarea>
+          <p class="text-[11px] text-zinc-500 mt-1">Up to 280 characters.</p>
+        </div>
+
+        <div class="pt-4 border-t border-zinc-800 space-y-3">
+          <p class="label-caps">Profile picture</p>
+          <p class="text-[11px] text-zinc-500">PNG, JPEG, or WebP up to 2 MB. Images are cropped to a square and stored privately on this server.</p>
+          <div class="flex flex-col sm:flex-row sm:items-center gap-3">
+            <input id="avatar-file" type="file" accept="image/png,image/jpeg,image/webp" class="field flex-1 min-w-0 px-3 py-2.5 text-xs">
+            <button type="button" onclick="uploadAvatar()" class="btn-primary h-11 px-4 text-xs shrink-0">
+              <i class="fa-solid fa-upload mr-2"></i>Upload
+            </button>
+            <button type="button" onclick="removeAvatar()" class="btn-ghost h-11 px-4 text-xs shrink-0">
+              <i class="fa-solid fa-trash mr-2 text-rose-400"></i>Remove
+            </button>
+          </div>
+        </div>
+
+        <div class="flex justify-end">
+          <button type="button" onclick="saveProfileDetails()" class="btn-primary h-11 px-5 text-xs">
+            <i class="fa-solid fa-check mr-2"></i>Save profile
+          </button>
+        </div>
+      </section>
+
+      <!-- Playback preferences -->
+      <section class="glass-panel p-6 bg-zinc-900/40 space-y-5">
+        <div>
+          <h2 class="text-sm font-bold text-white uppercase tracking-wider text-purple-400">Playback Preferences</h2>
+          <p class="text-xs text-zinc-400 mt-0.5">Saved to this account and synced when you sign in elsewhere. The palette menu stays available for quick changes.</p>
+        </div>
+
+        <div>
+          <label for="profile-stream-quality" class="label-caps block mb-2">Streaming quality</label>
+          <select id="profile-stream-quality" onchange="window.setStreamQuality(this.value)" class="field w-full h-11 px-3 text-sm">
+            <option value="auto">Auto — best available source</option>
+            <option value="balanced">Balanced — efficient high quality</option>
+            <option value="data-saver">Data saver — lowest bitrate</option>
+            <option value="lossless">Lossless only — FLAC / ALAC / WAV</option>
+          </select>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div>
+            <p class="label-caps mb-2">ReplayGain</p>
+            <div class="flex gap-2">
+              <button type="button" data-bool-pref="replay_gain" data-value="true" onclick="setBooleanPreference(this)" aria-pressed="true" class="pref-toggle h-11 flex-1 rounded-xl border border-zinc-700 text-xs text-zinc-400 hover:text-white">On</button>
+              <button type="button" data-bool-pref="replay_gain" data-value="false" onclick="setBooleanPreference(this)" aria-pressed="false" class="pref-toggle h-11 flex-1 rounded-xl border border-zinc-700 text-xs text-zinc-400 hover:text-white">Off</button>
+            </div>
+          </div>
+          <div>
+            <p class="label-caps mb-2">Autoplay next track</p>
+            <div class="flex gap-2">
+              <button type="button" data-bool-pref="autoplay" data-value="true" onclick="setBooleanPreference(this)" aria-pressed="true" class="pref-toggle h-11 flex-1 rounded-xl border border-zinc-700 text-xs text-zinc-400 hover:text-white">On</button>
+              <button type="button" data-bool-pref="autoplay" data-value="false" onclick="setBooleanPreference(this)" aria-pressed="false" class="pref-toggle h-11 flex-1 rounded-xl border border-zinc-700 text-xs text-zinc-400 hover:text-white">Off</button>
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <label for="profile-lyrics-default" class="label-caps block mb-2">Now playing opens with</label>
+          <select id="profile-lyrics-default" onchange="window.setProfilePreference('lyrics_default', this.value)" class="field w-full h-11 px-3 text-sm">
+            <option value="lyrics">Synced lyrics</option>
+            <option value="artwork">Artwork</option>
+          </select>
+        </div>
+
+        <div>
+          <div class="flex items-center justify-between mb-2">
+            <label for="profile-volume" class="label-caps">Default volume</label>
+            <span id="profile-volume-value" class="text-xs font-mono text-purple-300">100%</span>
+          </div>
+          <input id="profile-volume" type="range" min="0" max="1" step="0.01" value="1"
+                 oninput="window.setProfilePreference('volume', Number(this.value)); updateVolumeLabel(this.value)"
+                 class="w-full h-11 accent-purple-500">
+        </div>
+
+        <p class="text-[11px] text-zinc-500">Changes save automatically. Playback state and queue still stay on this device.</p>
+      </section>
+
+      <!-- Security -->
+      <section id="security" class="glass-panel p-6 bg-zinc-900/40 space-y-6">
+        <div>
+          <h2 class="text-sm font-bold text-white uppercase tracking-wider text-purple-400">Security</h2>
+          <p class="text-xs text-zinc-400 mt-0.5">Change your password, manage signed-in devices, and create personal streaming tokens.</p>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div>
+            <label for="current-password" class="label-caps block mb-2">Current password</label>
+            <input id="current-password" type="password" autocomplete="current-password" class="field w-full h-11 px-3 text-sm">
+          </div>
+          <div>
+            <label for="new-password" class="label-caps block mb-2">New password</label>
+            <input id="new-password" type="password" autocomplete="new-password" class="field w-full h-11 px-3 text-sm">
+          </div>
+          <div>
+            <label for="confirm-password" class="label-caps block mb-2">Confirm new password</label>
+            <input id="confirm-password" type="password" autocomplete="new-password" class="field w-full h-11 px-3 text-sm">
+          </div>
+        </div>
+        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          <p class="text-[11px] text-zinc-500">At least 8 characters. Changing it signs out your other sessions and replaces the Subsonic password for this account.</p>
+          <button type="button" onclick="changePassword()" class="btn-primary h-11 px-5 text-xs shrink-0">
+            <i class="fa-solid fa-shield-halved mr-2"></i>Change password
+          </button>
+        </div>
+
+        <div class="pt-5 border-t border-zinc-800 space-y-3">
+          <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <div>
+              <h3 class="text-xs font-bold text-white uppercase tracking-wider">Active sessions</h3>
+              <p class="text-[11px] text-zinc-500 mt-0.5">Devices currently signed in as @{{ username }}.</p>
+            </div>
+            <button type="button" onclick="revokeAllSessions()" class="btn-ghost h-11 px-4 text-xs shrink-0">
+              <i class="fa-solid fa-arrow-right-from-bracket mr-2 text-rose-400"></i>Sign out everywhere
+            </button>
+          </div>
+          <div id="sessions-list" class="space-y-2 text-xs text-zinc-500">Loading sessions…</div>
+        </div>
+
+        <div class="pt-5 border-t border-zinc-800 space-y-3">
+          <div>
+            <h3 class="text-xs font-bold text-white uppercase tracking-wider">Personal API tokens</h3>
+            <p class="text-[11px] text-zinc-500 mt-0.5">Paste this into the API key field if your app has one. Otherwise use it as the app password in Symfonium, Resonance, and other Subsonic clients. Plain and salted-token modes both work. Shown only once.</p>
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-[1fr,auto,auto] gap-3">
+            <input id="token-name" type="text" maxlength="80" placeholder="Token name (e.g. Symfonium phone)" class="field w-full h-11 px-3 text-sm">
+            <select id="token-expiry" class="field h-11 px-3 text-sm" title="Token expiry">
+              <option value="0">Never expires</option>
+              <option value="7">Expires in 7 days</option>
+              <option value="30">Expires in 30 days</option>
+              <option value="90">Expires in 90 days</option>
+            </select>
+            <button type="button" onclick="createProfileToken()" class="btn-primary h-11 px-5 text-xs shrink-0">
+              <i class="fa-solid fa-plus mr-2"></i>Create token
+            </button>
+          </div>
+
+          <div id="new-token-panel" class="hidden rounded-xl border border-emerald-500/25 bg-emerald-500/10 p-4 space-y-2">
+            <p class="text-[11px] text-emerald-300"><i class="fa-solid fa-circle-exclamation mr-1.5"></i>Copy this token now. It will not be shown again.</p>
+            <div class="flex flex-col sm:flex-row gap-2">
+              <input id="new-token-value" type="text" readonly class="field flex-1 min-w-0 h-11 px-3 text-xs font-mono">
+              <button type="button" onclick="copyNewToken()" class="btn-ghost h-11 px-4 text-xs shrink-0">
+                <i class="fa-regular fa-copy mr-2"></i>Copy
+              </button>
+            </div>
+          </div>
+
+          <div id="tokens-list" class="space-y-2 text-xs text-zinc-500">Loading tokens…</div>
+        </div>
+      </section>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  let avatarObjectUrl = null;
+
+  function setProfileStatus(message, kind = 'ok') {
+    const el = document.getElementById('profile-status');
+    if (!el) return;
+    el.textContent = message;
+    el.className = kind === 'error'
+      ? 'text-xs px-4 py-3 rounded-xl border bg-rose-500/10 border-rose-500/25 text-rose-300'
+      : 'text-xs px-4 py-3 rounded-xl border bg-emerald-500/10 border-emerald-500/25 text-emerald-300';
+    el.classList.remove('hidden');
+  }
+
+  async function responseErrorMessage(response, fallback) {
+    let detail = '';
+    try {
+      const data = await response.clone().json();
+      detail = typeof data?.detail === 'string' ? data.detail : (typeof data?.message === 'string' ? data.message : '');
+    } catch (_) {}
+    if (!detail) {
+      try {
+        detail = (await response.text()).trim();
+      } catch (_) {}
+    }
+    return detail ? `${fallback}: ${detail}` : fallback;
+  }
+
+  function fileSizeLabel(bytes) {
+    return bytes >= 1024 * 1024 ? `${(bytes / (1024 * 1024)).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  }
+
+  function updateVolumeLabel(value) {
+    const label = document.getElementById('profile-volume-value');
+    if (label) label.textContent = `${Math.round(Number(value) * 100)}%`;
+  }
+
+  function syncPreferenceControls() {
+    const quality = document.getElementById('profile-stream-quality');
+    if (quality && quality.value !== window.getStreamQualityMode()) quality.value = window.getStreamQualityMode();
+
+    const prefs = window.getStoredProfilePreferences();
+    document.querySelectorAll('[data-bool-pref]').forEach((button) => {
+      const key = button.getAttribute('data-bool-pref');
+      const active = prefs[key] === (button.getAttribute('data-value') === 'true');
+      button.setAttribute('aria-pressed', String(active));
+      button.classList.toggle('is-selected', active);
+      button.classList.toggle('bg-purple-600/20', active);
+      button.classList.toggle('border-purple-500/50', active);
+      button.classList.toggle('text-purple-200', active);
+      button.classList.toggle('text-zinc-400', !active);
+    });
+
+    const view = document.getElementById('profile-lyrics-default');
+    if (view) view.value = prefs.lyrics_default;
+    const volume = document.getElementById('profile-volume');
+    if (volume) {
+      if (document.activeElement !== volume) volume.value = String(prefs.volume);
+      updateVolumeLabel(volume.value);
+    }
+  }
+
+  function setBooleanPreference(button) {
+    const key = button.getAttribute('data-bool-pref');
+    const value = button.getAttribute('data-value') === 'true';
+    window.setProfilePreference(key, value);
+    syncPreferenceControls();
+  }
+
+  function formatMemberSince(timestamp) {
+    const date = new Date(Number(timestamp) * 1000);
+    if (Number.isNaN(date.getTime())) return '';
+    return `Member since ${date.toLocaleDateString()}`;
+  }
+
+  function initialsFor(name) {
+    return String(name || '?').trim().split(/\s+/).slice(0, 2).map((part) => part[0] || '').join('').toUpperCase() || '?';
+  }
+
+  function syncGlobalProfile(profile) {
+    if (typeof window.applyServerProfile === 'function') {
+      window.applyServerProfile(profile, { preserveOverrides: true });
+    }
+  }
+
+  function applyProfileToForm(profile) {
+    if (!profile) return;
+    const displayName = profile.display_name || profile.username;
+    const nameEl = document.getElementById('display-name');
+    const bioEl = document.getElementById('bio');
+    if (nameEl && document.activeElement !== nameEl) nameEl.value = displayName;
+    if (bioEl && document.activeElement !== bioEl) bioEl.value = profile.bio || '';
+
+    const cardName = document.getElementById('profile-display-name');
+    if (cardName) cardName.textContent = displayName;
+    const cardUser = document.getElementById('profile-username');
+    if (cardUser) cardUser.textContent = `@${profile.username}`;
+    const cardBio = document.getElementById('profile-bio');
+    if (cardBio) cardBio.textContent = profile.bio || 'No bio yet.';
+    const member = document.getElementById('profile-member-since');
+    if (member) member.textContent = formatMemberSince(profile.created_at);
+
+    const initials = document.getElementById('avatar-initials');
+    const preview = document.getElementById('avatar-preview');
+    if (!avatarObjectUrl && preview) {
+      if (profile.has_avatar && profile.avatar_url) {
+        preview.src = profile.avatar_url;
+        preview.classList.remove('hidden');
+        if (initials) initials.classList.add('hidden');
+      } else {
+        preview.classList.add('hidden');
+        if (initials) {
+          initials.textContent = initialsFor(displayName);
+          initials.classList.remove('hidden');
+        }
+      }
+    }
+
+    syncPreferenceControls();
+  }
+
+  async function saveProfileDetails() {
+    const payload = {
+      display_name: (document.getElementById('display-name') || {}).value || '',
+      bio: (document.getElementById('bio') || {}).value || '',
+    };
+    try {
+      const res = await fetch('/api/profile', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) throw new Error(await responseErrorMessage(res, 'Could not save profile details'));
+      const data = await res.json();
+      window.tgmusicProfile = data.profile;
+      syncGlobalProfile(data.profile);
+      applyProfileToForm(data.profile);
+      setProfileStatus('Profile details saved.');
+    } catch (error) {
+      setProfileStatus(error.message || 'Could not save profile details.', 'error');
+    }
+  }
+
+  function previewAvatar(input) {
+    const file = input.files && input.files[0];
+    const preview = document.getElementById('avatar-preview');
+    const initials = document.getElementById('avatar-initials');
+    if (avatarObjectUrl) URL.revokeObjectURL(avatarObjectUrl);
+    avatarObjectUrl = null;
+    if (!file || !preview) {
+      applyProfileToForm(window.tgmusicProfile);
+      return;
+    }
+    avatarObjectUrl = URL.createObjectURL(file);
+    preview.src = avatarObjectUrl;
+    preview.classList.remove('hidden');
+    if (initials) initials.classList.add('hidden');
+  }
+
+  async function uploadAvatar() {
+    const input = document.getElementById('avatar-file');
+    const file = input && input.files && input.files[0];
+    if (!file) {
+      setProfileStatus('Choose an image first.', 'error');
+      return;
+    }
+    const allowedTypes = ['image/png', 'image/jpeg', 'image/webp'];
+    if (!allowedTypes.includes(file.type)) {
+      setProfileStatus('Unsupported file type. Use a PNG, JPEG, or WebP image.', 'error');
+      return;
+    }
+    if (file.size > 2 * 1024 * 1024) {
+      setProfileStatus(`Image is ${fileSizeLabel(file.size)}. The limit is 2 MB.`, 'error');
+      return;
+    }
+    const body = new FormData();
+    body.append('file', file);
+    try {
+      const res = await fetch('/api/profile/avatar', { method: 'POST', body, credentials: 'same-origin' });
+      if (!res.ok) throw new Error(await responseErrorMessage(res, 'Upload failed'));
+      const data = await res.json();
+      if (avatarObjectUrl) URL.revokeObjectURL(avatarObjectUrl);
+      avatarObjectUrl = null;
+      if (input) input.value = '';
+      window.tgmusicProfile = data.profile;
+      syncGlobalProfile(data.profile);
+      applyProfileToForm(data.profile);
+      setProfileStatus('Profile picture updated.');
+    } catch (error) {
+      setProfileStatus(error.message || 'Could not upload that image.', 'error');
+    }
+  }
+
+  async function removeAvatar() {
+    try {
+      const res = await fetch('/api/profile/avatar', { method: 'DELETE', credentials: 'same-origin' });
+      if (!res.ok) throw new Error(await responseErrorMessage(res, 'Could not remove profile picture'));
+      const data = await res.json();
+      if (avatarObjectUrl) URL.revokeObjectURL(avatarObjectUrl);
+      avatarObjectUrl = null;
+      const input = document.getElementById('avatar-file');
+      if (input) input.value = '';
+      window.tgmusicProfile = data.profile;
+      syncGlobalProfile(data.profile);
+      applyProfileToForm(data.profile);
+      setProfileStatus('Profile picture removed.');
+    } catch (error) {
+      setProfileStatus(error.message || 'Could not remove profile picture.', 'error');
+    }
+  }
+
+  function escapeHtml(value) {
+    return String(value ?? '').replace(/[&<>"']/g, (char) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+    })[char]);
+  }
+
+  function formatTimestamp(timestamp) {
+    const date = new Date(Number(timestamp) * 1000);
+    if (!Number(timestamp) || Number.isNaN(date.getTime())) return 'never';
+    return date.toLocaleString();
+  }
+
+  function deviceLabel(userAgent) {
+    const ua = String(userAgent || '');
+    if (/iPhone|iPad|Mobile/i.test(ua)) return 'Mobile browser';
+    if (/Windows/i.test(ua)) return 'Windows device';
+    if (/Macintosh|Mac OS/i.test(ua)) return 'Mac device';
+    if (/Android/i.test(ua)) return 'Android device';
+    if (/Linux/i.test(ua)) return 'Linux device';
+    return ua ? 'Browser session' : 'Unknown device';
+  }
+
+  async function loadSessions() {
+    const list = document.getElementById('sessions-list');
+    if (!list) return;
+    try {
+      const res = await fetch('/api/profile/sessions', { credentials: 'same-origin' });
+      if (!res.ok) throw new Error(await responseErrorMessage(res, 'Could not load sessions'));
+      const data = await res.json();
+      const sessions = data.sessions || [];
+      if (!sessions.length) {
+        list.innerHTML = '<div class="px-3 py-3 rounded-xl border border-zinc-800">No active sessions.</div>';
+        return;
+      }
+      list.innerHTML = sessions.map((session) => `
+        <div class="flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl border border-zinc-800 bg-zinc-950/40">
+          <div class="min-w-0">
+            <div class="flex items-center gap-2">
+              <span class="font-semibold text-zinc-200">${escapeHtml(deviceLabel(session.user_agent))}</span>
+              ${session.is_current ? '<span class="px-1.5 py-0.5 rounded text-[9px] bg-purple-500/20 text-purple-300 font-mono uppercase">This device</span>' : ''}
+            </div>
+            <div class="text-[10px] text-zinc-500 truncate mt-0.5">
+              ${escapeHtml(session.ip || 'Unknown IP')} · last seen ${escapeHtml(formatTimestamp(session.last_seen))} · ${escapeHtml(session.auth_method || 'session')}
+            </div>
+          </div>
+          ${session.is_current ? '' : `<button type="button" onclick="revokeSession('${escapeHtml(session.session_id)}')" class="btn-ghost min-w-11 h-11 px-3 text-[11px] shrink-0 text-rose-300">Revoke</button>`}
+        </div>
+      `).join('');
+    } catch (error) {
+      list.textContent = error.message || 'Could not load sessions.';
+    }
+  }
+
+  async function revokeSession(sessionId) {
+    if (!confirm('Sign out this device immediately?')) return;
+    try {
+      const res = await fetch(`/api/profile/sessions/${encodeURIComponent(sessionId)}`, {
+        method: 'DELETE', credentials: 'same-origin',
+      });
+      if (!res.ok) throw new Error(await responseErrorMessage(res, 'Could not revoke session'));
+      setProfileStatus('Session revoked.');
+      await loadSessions();
+    } catch (error) {
+      setProfileStatus(error.message || 'Could not revoke session.', 'error');
+    }
+  }
+
+  async function revokeAllSessions() {
+    if (!confirm('Sign out every other device signed in as this account?')) return;
+    try {
+      const res = await fetch('/api/profile/sessions/revoke-all', {
+        method: 'POST', credentials: 'same-origin',
+      });
+      if (!res.ok) throw new Error(await responseErrorMessage(res, 'Could not sign out other devices'));
+      const data = await res.json();
+      setProfileStatus(`Signed out ${data.revoked || 0} other session(s).`);
+      await loadSessions();
+    } catch (error) {
+      setProfileStatus(error.message || 'Could not sign out other devices.', 'error');
+    }
+  }
+
+  async function changePassword() {
+    const current = (document.getElementById('current-password') || {}).value || '';
+    const next = (document.getElementById('new-password') || {}).value || '';
+    const confirm = (document.getElementById('confirm-password') || {}).value || '';
+    if (!current || !next) {
+      setProfileStatus('Enter your current and new password.', 'error');
+      return;
+    }
+    if (next.length < 8) {
+      setProfileStatus('New password must be at least 8 characters.', 'error');
+      return;
+    }
+    if (next !== confirm) {
+      setProfileStatus('New passwords do not match.', 'error');
+      return;
+    }
+    try {
+      const res = await fetch('/api/profile/password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify({
+          current_password: current, new_password: next, confirm_password: confirm,
+        }),
+      });
+      if (!res.ok) throw new Error(await responseErrorMessage(res, 'Could not change password'));
+      const data = await res.json();
+      ['current-password', 'new-password', 'confirm-password'].forEach((id) => {
+        const el = document.getElementById(id);
+        if (el) el.value = '';
+      });
+      setProfileStatus(data.message || 'Password changed.');
+      await loadSessions();
+    } catch (error) {
+      setProfileStatus(error.message || 'Could not change password.', 'error');
+    }
+  }
+
+  async function loadProfileTokens() {
+    const list = document.getElementById('tokens-list');
+    if (!list) return;
+    try {
+      const res = await fetch('/api/profile/tokens', { credentials: 'same-origin' });
+      if (!res.ok) throw new Error(await responseErrorMessage(res, 'Could not load tokens'));
+      const data = await res.json();
+      const tokens = data.tokens || [];
+      if (!tokens.length) {
+        list.innerHTML = '<div class="px-3 py-3 rounded-xl border border-zinc-800">No personal tokens yet.</div>';
+        return;
+      }
+      list.innerHTML = tokens.map((token) => `
+        <div class="flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl border border-zinc-800 bg-zinc-950/40">
+          <div class="min-w-0">
+            <div class="flex items-center gap-2">
+              <span class="font-semibold text-zinc-200">${escapeHtml(token.name)}</span>
+              <span class="font-mono text-[10px] text-zinc-500">${escapeHtml(token.masked)}</span>
+              ${token.salt_auth_ready ? '' : '<span class="px-1.5 py-0.5 rounded text-[9px] bg-amber-500/15 text-amber-300 font-mono uppercase">Recreate for apps</span>'}
+            </div>
+            <div class="text-[10px] text-zinc-500 truncate mt-0.5">
+              Created ${escapeHtml(formatTimestamp(token.created_at))} · last used ${escapeHtml(formatTimestamp(token.usage && token.usage.last_used_at))} · ${token.expires_at ? `expires ${escapeHtml(formatTimestamp(token.expires_at))}` : 'never expires'}
+            </div>
+          </div>
+          <button type="button" onclick="revokeProfileToken('${escapeHtml(token.id)}')" class="btn-ghost min-w-11 h-11 px-3 text-[11px] shrink-0 text-rose-300">Revoke</button>
+        </div>
+      `).join('');
+    } catch (error) {
+      list.textContent = error.message || 'Could not load tokens.';
+    }
+  }
+
+  async function createProfileToken() {
+    const nameInput = document.getElementById('token-name');
+    const expiryInput = document.getElementById('token-expiry');
+    const name = (nameInput && nameInput.value || '').trim();
+    if (!name) {
+      setProfileStatus('Give the token a name first.', 'error');
+      return;
+    }
+    try {
+      const res = await fetch('/api/profile/tokens', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify({ name, expires_days: Number(expiryInput && expiryInput.value || 0) }),
+      });
+      if (!res.ok) throw new Error(await responseErrorMessage(res, 'Could not create token'));
+      const data = await res.json();
+      const panel = document.getElementById('new-token-panel');
+      const value = document.getElementById('new-token-value');
+      if (panel && value) {
+        value.value = data.token || '';
+        panel.classList.remove('hidden');
+      }
+      if (nameInput) nameInput.value = '';
+      setProfileStatus('Token created. Use it as the app password in plain or token mode.');
+      await loadProfileTokens();
+    } catch (error) {
+      setProfileStatus(error.message || 'Could not create token.', 'error');
+    }
+  }
+
+  async function copyNewToken() {
+    const value = document.getElementById('new-token-value');
+    if (!value || !value.value) return;
+    try {
+      await navigator.clipboard.writeText(value.value);
+      setProfileStatus('Token copied.');
+    } catch (_) {
+      value.select();
+      document.execCommand('copy');
+      setProfileStatus('Token selected and copied.');
+    }
+  }
+
+  async function revokeProfileToken(tokenId) {
+    if (!confirm('Revoke this token immediately? Connected apps will stop working.')) return;
+    try {
+      const res = await fetch(`/api/profile/tokens/${encodeURIComponent(tokenId)}`, {
+        method: 'DELETE', credentials: 'same-origin',
+      });
+      if (!res.ok) throw new Error(await responseErrorMessage(res, 'Could not revoke token'));
+      setProfileStatus('Token revoked.');
+      await loadProfileTokens();
+    } catch (error) {
+      setProfileStatus(error.message || 'Could not revoke token.', 'error');
+    }
+  }
+
+  document.addEventListener('tgmusic-profile-preference-change', syncPreferenceControls);
+  document.addEventListener('tgmusic-quality-change', syncPreferenceControls);
+
+  document.addEventListener('DOMContentLoaded', async () => {
+    syncPreferenceControls();
+    const profile = window.tgmusicProfile || await window.tgmusicProfilePromise;
+    applyProfileToForm(profile);
+    await Promise.all([loadSessions(), loadProfileTokens()]);
+  });
+</script>
+{% endblock %}

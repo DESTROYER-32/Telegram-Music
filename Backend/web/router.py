@@ -1,14 +1,19 @@
+import io
 import os
-from typing import Optional
-from fastapi import APIRouter, Depends, Form, Header, HTTPException, Query, Request, Response
+import time
+from typing import Any, Dict, Optional
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, StreamingResponse
 from fastapi.templating import Jinja2Templates
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 from Backend.config import Config
 from Backend.database.db import MusicDB
 from Backend.metadata.enricher import LyricsEngine, MetadataEngine
 from Backend.telegram import bot
+from Backend.security import verify_password
 from Backend.subsonic.auth import (
+    cache_user,
     get_effective_subsonic_creds,
     is_ip_rate_limited,
     record_auth_failure,
@@ -42,25 +47,79 @@ def is_admin(request: Request) -> bool:
     return bool(request.session.get("authenticated") and request.session.get("is_admin"))
 
 
-def require_session(request: Request):
+def session_username(request: Request) -> str:
+    return (request.session.get("username") or "guest").lower().strip() or "guest"
+
+
+def current_session_id(request: Request) -> str:
+    return str(request.session.get("session_id") or "")
+
+
+async def session_is_valid(request: Request) -> bool:
+    if not is_authenticated(request):
+        return False
+    return await MusicDB.is_session_valid(current_session_id(request), session_username(request))
+
+
+async def require_session(request: Request):
     if not is_authenticated(request):
         raise HTTPException(status_code=401, detail="Authentication required")
+    if not await session_is_valid(request):
+        request.session.clear()
+        raise HTTPException(status_code=401, detail="Session expired. Please sign in again.")
     return True
+
+
+async def _start_web_session(
+    request: Request,
+    username: str,
+    *,
+    is_admin_user: bool,
+    auth_method: str = "password",
+):
+    session = await MusicDB.create_session(
+        username,
+        is_admin=is_admin_user,
+        auth_method=auth_method,
+        ip=request.client.host if request.client else "",
+        user_agent=request.headers.get("user-agent", ""),
+    )
+    request.session["authenticated"] = True
+    request.session["username"] = username
+    request.session["is_admin"] = bool(is_admin_user)
+    request.session["session_id"] = session["session_id"]
+    return session
+
+
+async def _display_subsonic_password(username: str, fallback: str) -> str:
+    """Hide the environment password once an account uses a local password."""
+    doc = await MusicDB.get_user(username)
+    if doc and (doc.get("password_hash") or doc.get("password_source") == "db"):
+        return ""
+    return fallback
 
 
 async def require_stream_access(request: Request):
     if request.method == "OPTIONS":
         return True
 
-    if is_authenticated(request):
+    if is_authenticated(request) and await session_is_valid(request):
         return True
+    if is_authenticated(request):
+        request.session.clear()
 
-    # 1. API Token Check
-    token = request.query_params.get("token") or request.headers.get("X-API-Token")
+    # 1. API Token / OpenSubsonic API Key Check
+    token = (
+        request.query_params.get("apiKey")
+        or request.query_params.get("token")
+        or request.headers.get("X-API-Key")
+        or request.headers.get("X-API-Token")
+    )
     if token:
         res = await MusicDB.verify_token_access(token)
         if res.get("valid"):
             request.state.token = res.get("token")
+            request.state.token_value = token
             return True
         reason = res.get("reason", "unauthorized")
         if reason == "expired":
@@ -85,7 +144,7 @@ async def require_stream_access(request: Request):
 
 async def is_admin_request(request: Request) -> bool:
     # 1. Session admin check
-    if is_admin(request):
+    if is_admin(request) and await session_is_valid(request):
         return True
 
     # 2. Check X-API-Token or Bearer Authorization token with admin privilege
@@ -136,8 +195,10 @@ async def favicon_svg():
 @web_router.get("/login", response_class=HTMLResponse)
 async def login_get(request: Request):
     if is_authenticated(request):
-        target = "/" if is_admin(request) else "/player"
-        return RedirectResponse(url=target, status_code=302)
+        if await session_is_valid(request):
+            target = "/" if is_admin(request) else "/player"
+            return RedirectResponse(url=target, status_code=302)
+        request.session.clear()
     return templates.TemplateResponse(
         request=request,
         name="login.html",
@@ -161,37 +222,55 @@ async def login_post(
         )
 
     expected_user, expected_pass = get_effective_subsonic_creds()
-    valid_admin_user = safe_str_compare(username.strip().lower(), expected_user.lower())
-    valid_admin_pass = safe_str_compare(password.strip(), expected_pass)
+    clean_username = username.strip()
+    clean_password = password.strip()
+    env_user_match = safe_str_compare(clean_username.lower(), expected_user.lower())
 
-    if valid_admin_user and valid_admin_pass:
+    # Local accounts take priority once a password has been set in the app.
+    db_user = await MusicDB.get_user(clean_username)
+    db_auth, needs_upgrade = await MusicDB.authenticate_user(clean_username, clean_password)
+    if db_auth:
+        if needs_upgrade:
+            await MusicDB.migrate_user_password(db_auth["username"], clean_password)
+        fresh_user = await MusicDB.get_user(db_auth["username"]) or db_auth
+        cache_user(fresh_user)
         record_auth_success(client_ip)
-        request.session["authenticated"] = True
-        request.session["username"] = username.strip()
-        request.session["is_admin"] = True
+        user_is_admin = bool(fresh_user.get("adminRole", False))
+        await _start_web_session(
+            request,
+            fresh_user["username"],
+            is_admin_user=user_is_admin,
+            auth_method="local",
+        )
+        return RedirectResponse(url="/" if user_is_admin else "/player", status_code=302)
+
+    local_password_claimed = bool(
+        db_user and (db_user.get("password_hash") or db_user.get("password_source") == "db")
+    )
+
+    # Environment administrator (until a local password is explicitly set).
+    if env_user_match and not local_password_claimed and safe_str_compare(clean_password, expected_pass):
+        if db_user and db_user.get("password"):
+            await MusicDB.migrate_user_password(db_user["username"], clean_password)
+            fresh_user = await MusicDB.get_user(db_user["username"])
+            if fresh_user:
+                cache_user(fresh_user)
+        record_auth_success(client_ip)
+        await _start_web_session(request, clean_username, is_admin_user=True, auth_method="environment")
         return RedirectResponse(url="/", status_code=302)
 
-    # Check MongoDB Subsonic Users created via Access Management
-    db_user = await MusicDB.get_user(username.strip())
-    if db_user and safe_str_compare(password.strip(), db_user.get("password", "")):
-        record_auth_success(client_ip)
-        user_is_admin = bool(db_user.get("adminRole", False))
-        request.session["authenticated"] = True
-        request.session["username"] = db_user["username"]
-        request.session["is_admin"] = user_is_admin
-        target = "/" if user_is_admin else "/player"
-        return RedirectResponse(url=target, status_code=302)
-
-    # Check API Tokens
-    tok = await MusicDB.get_api_token(password.strip() or username.strip())
+    # API tokens can also be used as a one-factor web login password.
+    tok = await MusicDB.get_api_token(clean_password or clean_username)
     if tok and tok.get("is_active", True):
         record_auth_success(client_ip)
         token_is_admin = bool(tok.get("is_admin", False))
-        request.session["authenticated"] = True
-        request.session["username"] = tok.get("username", tok.get("name", "token_user"))
-        request.session["is_admin"] = token_is_admin
-        target = "/" if token_is_admin else "/player"
-        return RedirectResponse(url=target, status_code=302)
+        await _start_web_session(
+            request,
+            tok.get("username", tok.get("name", "token_user")),
+            is_admin_user=token_is_admin,
+            auth_method="token",
+        )
+        return RedirectResponse(url="/" if token_is_admin else "/player", status_code=302)
 
     record_auth_failure(client_ip)
     return templates.TemplateResponse(
@@ -204,13 +283,15 @@ async def login_post(
 
 @web_router.get("/logout")
 async def logout(request: Request):
+    await MusicDB.delete_session(current_session_id(request))
     request.session.clear()
     return RedirectResponse(url="/login", status_code=302)
 
 
 @web_router.get("/", response_class=HTMLResponse)
 async def dashboard_page(request: Request):
-    if not is_authenticated(request):
+    if not is_authenticated(request) or not await session_is_valid(request):
+        request.session.clear()
         return RedirectResponse(url="/login", status_code=302)
     if not is_admin(request):
         return RedirectResponse(url="/player", status_code=302)
@@ -228,7 +309,7 @@ async def dashboard_page(request: Request):
             "active_page": "dashboard",
             "stats": stats,
             "subsonic_user": expected_user,
-            "subsonic_pass": expected_pass,
+            "subsonic_pass": await _display_subsonic_password(session_username(request), expected_pass),
             "music_channels": [ch["channel_id"] for ch in channels] if channels else Config.MUSIC_CHANNELS,
         },
     )
@@ -236,7 +317,8 @@ async def dashboard_page(request: Request):
 
 @web_router.get("/player", response_class=HTMLResponse)
 async def player_page(request: Request):
-    if not is_authenticated(request):
+    if not is_authenticated(request) or not await session_is_valid(request):
+        request.session.clear()
         return RedirectResponse(url="/login", status_code=302)
 
     admin_status = is_admin(request)
@@ -252,15 +334,37 @@ async def player_page(request: Request):
             "active_page": "player",
             "stats": stats,
             "subsonic_user": expected_user,
-            "subsonic_pass": expected_pass,
+            "subsonic_pass": await _display_subsonic_password(session_username(request), expected_pass),
             "music_channels": Config.MUSIC_CHANNELS,
+        },
+    )
+
+
+@web_router.get("/profile", response_class=HTMLResponse)
+async def profile_page(request: Request):
+    if not is_authenticated(request) or not await session_is_valid(request):
+        request.session.clear()
+        return RedirectResponse(url="/login", status_code=302)
+
+    username = session_username(request)
+    profile = await MusicDB.get_user_profile(username)
+    return templates.TemplateResponse(
+        request=request,
+        name="profile.html",
+        context={
+            "is_authenticated": True,
+            "is_admin": is_admin(request),
+            "username": request.session.get("username", username),
+            "active_page": "profile",
+            "profile": profile,
         },
     )
 
 
 @web_router.get("/media", response_class=HTMLResponse)
 async def media_page(request: Request):
-    if not is_authenticated(request):
+    if not is_authenticated(request) or not await session_is_valid(request):
+        request.session.clear()
         return RedirectResponse(url="/login", status_code=302)
     if not is_admin(request):
         return RedirectResponse(url="/player", status_code=302)
@@ -280,7 +384,8 @@ async def media_page(request: Request):
 
 @web_router.get("/settings", response_class=HTMLResponse)
 async def settings_page(request: Request):
-    if not is_authenticated(request):
+    if not is_authenticated(request) or not await session_is_valid(request):
+        request.session.clear()
         return RedirectResponse(url="/login", status_code=302)
     if not is_admin(request):
         return RedirectResponse(url="/player", status_code=302)
@@ -300,7 +405,8 @@ async def settings_page(request: Request):
 
 @web_router.get("/access", response_class=HTMLResponse)
 async def access_page(request: Request):
-    if not is_authenticated(request):
+    if not is_authenticated(request) or not await session_is_valid(request):
+        request.session.clear()
         return RedirectResponse(url="/login", status_code=302)
     if not is_admin(request):
         return RedirectResponse(url="/player", status_code=302)
@@ -319,7 +425,7 @@ async def access_page(request: Request):
             "tokens": tokens,
             "users": users,
             "subsonic_user": expected_user,
-            "subsonic_pass": expected_pass,
+            "subsonic_pass": await _display_subsonic_password(session_username(request), expected_pass),
             "config": Config,
         },
     )
@@ -340,6 +446,236 @@ async def api_get_tracks(
         res = await MusicDB.search(q.strip(), song_limit=limit, song_offset=offset)
         return res["tracks"]
     return await MusicDB.get_tracks(limit=limit, offset=offset)
+
+
+@api_router.get("/api/resolve-tracks")
+async def api_resolve_tracks(
+    ids: str = Query("", description="Comma-separated source track IDs"),
+):
+    """Resolve legacy source IDs to the best variant of each canonical song."""
+    track_ids = [item.strip() for item in ids.split(",") if item.strip()][:200]
+    resolved = await MusicDB.resolve_track_ids(track_ids)
+    return [
+        {"requested_id": track_id, "track": resolved[track_id]}
+        for track_id in track_ids
+        if track_id in resolved
+    ]
+
+
+# --- Authenticated User Profile ---
+
+AVATAR_MAX_BYTES = 2 * 1024 * 1024
+AVATAR_ALLOWED_FORMATS = {"PNG", "JPEG", "WEBP"}
+
+
+def _size_label(size: int) -> str:
+    if size >= 1024 * 1024:
+        return f"{size / (1024 * 1024):.1f} MB"
+    return f"{max(1, round(size / 1024))} KB"
+
+
+def _prepare_avatar(raw: bytes) -> bytes:
+    """Validate an uploaded image and return a square 256px PNG."""
+    if not raw:
+        raise HTTPException(status_code=400, detail="Avatar file is empty")
+    if len(raw) > AVATAR_MAX_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Image is {_size_label(len(raw))}. The limit is 2 MB.",
+        )
+
+    try:
+        with Image.open(io.BytesIO(raw)) as source:
+            image_format = (source.format or "").upper()
+            if image_format not in AVATAR_ALLOWED_FORMATS:
+                raise HTTPException(status_code=400, detail="Use a PNG, JPEG, or WebP image")
+            if getattr(source, "n_frames", 1) > 1:
+                raise HTTPException(status_code=400, detail="Animated avatars are not supported")
+
+            image = ImageOps.exif_transpose(source)
+            if image.mode in ("RGBA", "LA") or (image.mode == "P" and "transparency" in image.info):
+                rgba = image.convert("RGBA")
+                background = Image.new("RGB", rgba.size, (20, 20, 24))
+                background.paste(rgba, mask=rgba.getchannel("A"))
+                image = background
+            else:
+                image = image.convert("RGB")
+
+            image = ImageOps.fit(image, (256, 256), method=Image.Resampling.LANCZOS)
+            output = io.BytesIO()
+            image.save(output, format="PNG", optimize=True)
+            return output.getvalue()
+    except (UnidentifiedImageError, OSError, ValueError):
+        raise HTTPException(status_code=400, detail="The uploaded file is not a valid image")
+
+
+@api_router.get("/api/profile")
+async def api_get_profile(request: Request):
+    return {"profile": await MusicDB.get_user_profile(session_username(request))}
+
+
+@api_router.patch("/api/profile")
+async def api_update_profile(request: Request):
+    try:
+        data = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON")
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="Invalid profile payload")
+
+    try:
+        profile = await MusicDB.update_user_profile(session_username(request), data)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"status": "ok", "profile": profile}
+
+
+@api_router.get("/api/profile/avatar")
+async def api_get_profile_avatar(request: Request):
+    avatar = await MusicDB.get_user_avatar(session_username(request))
+    if not avatar or not avatar.get("content"):
+        raise HTTPException(status_code=404, detail="No profile avatar")
+    return Response(
+        content=avatar["content"],
+        media_type=avatar.get("content_type") or "image/png",
+        headers={"Cache-Control": "private, max-age=0, must-revalidate"},
+    )
+
+
+@api_router.post("/api/profile/avatar")
+async def api_upload_profile_avatar(request: Request, file: UploadFile = File(...)):
+    raw = await file.read(AVATAR_MAX_BYTES + 1)
+    content = _prepare_avatar(raw)
+    profile = await MusicDB.save_user_avatar(
+        session_username(request), content, content_type="image/png"
+    )
+    return {"status": "ok", "profile": profile}
+
+
+@api_router.delete("/api/profile/avatar")
+async def api_delete_profile_avatar(request: Request):
+    profile = await MusicDB.delete_user_avatar(session_username(request))
+    return {"status": "ok", "profile": profile}
+
+
+# --- Self-service security: password, sessions, and personal tokens ---
+
+def _validate_new_password(new_password: str, confirm_password: str) -> None:
+    if len(new_password) < 8:
+        raise HTTPException(status_code=400, detail="New password must be at least 8 characters")
+    if new_password != confirm_password:
+        raise HTTPException(status_code=400, detail="New passwords do not match")
+
+
+async def _verify_current_password(username: str, current_password: str) -> None:
+    doc = await MusicDB.get_user(username)
+    if doc and (doc.get("password_hash") or doc.get("password_source") == "db"):
+        stored = str(doc.get("password_hash") or doc.get("password") or "")
+        if verify_password(current_password, stored):
+            return
+        raise HTTPException(status_code=400, detail="Current password is incorrect")
+
+    expected_user, expected_pass = get_effective_subsonic_creds()
+    if safe_str_compare(username, expected_user.lower()) and safe_str_compare(current_password, expected_pass):
+        return
+    raise HTTPException(status_code=400, detail="Current password is incorrect")
+
+
+@api_router.post("/api/profile/password")
+async def api_change_profile_password(request: Request):
+    try:
+        data = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON")
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="Invalid password payload")
+
+    current_password = str(data.get("current_password") or "")
+    new_password = str(data.get("new_password") or "")
+    confirm_password = str(data.get("confirm_password") or new_password)
+    _validate_new_password(new_password, confirm_password)
+
+    username = session_username(request)
+    await _verify_current_password(username, current_password)
+    if verify_password(new_password, current_password):
+        raise HTTPException(status_code=400, detail="Choose a password different from the current one")
+
+    await MusicDB.set_user_password(
+        username,
+        new_password,
+        is_admin=is_admin(request),
+        create_if_missing=True,
+    )
+    await MusicDB.delete_user_sessions(username, except_session_id=current_session_id(request))
+    fresh_user = await MusicDB.get_user(username)
+    if fresh_user:
+        cache_user(fresh_user)
+    return {"status": "ok", "message": "Password changed. Other sessions were signed out."}
+
+
+@api_router.get("/api/profile/sessions")
+async def api_list_profile_sessions(request: Request):
+    current = current_session_id(request)
+    sessions = await MusicDB.list_user_sessions(session_username(request))
+    for session in sessions:
+        session["is_current"] = session.get("session_id") == current
+    return {"sessions": sessions}
+
+
+@api_router.delete("/api/profile/sessions/{session_id}")
+async def api_revoke_profile_session(request: Request, session_id: str):
+    session = await MusicDB.get_session(session_id)
+    if not session or session.get("username") != session_username(request):
+        raise HTTPException(status_code=404, detail="Session not found")
+    await MusicDB.delete_session(session_id)
+    return {"status": "ok"}
+
+
+@api_router.post("/api/profile/sessions/revoke-all")
+async def api_revoke_all_profile_sessions(request: Request):
+    revoked = await MusicDB.delete_user_sessions(
+        session_username(request), except_session_id=current_session_id(request)
+    )
+    return {"status": "ok", "revoked": revoked}
+
+
+@api_router.get("/api/profile/tokens")
+async def api_list_profile_tokens(request: Request):
+    tokens = await MusicDB.get_api_tokens(session_username(request))
+    return {"tokens": [token for token in tokens if token.get("is_personal")]}
+
+
+@api_router.post("/api/profile/tokens")
+async def api_create_profile_token(request: Request):
+    try:
+        data = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON")
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="Invalid token payload")
+
+    name = str(data.get("name") or "").strip()[:80]
+    if not name:
+        raise HTTPException(status_code=400, detail="Token name is required")
+    try:
+        expires_days = float(data.get("expires_days") or 0)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Invalid expiration")
+    if expires_days < 0 or expires_days > 3650:
+        raise HTTPException(status_code=400, detail="Expiration must be between 0 and 3650 days")
+
+    token_info, raw_token = await MusicDB.create_personal_token(
+        session_username(request), name, expires_days=expires_days
+    )
+    return {"status": "ok", "token": raw_token, "token_info": token_info}
+
+
+@api_router.delete("/api/profile/tokens/{token_id}")
+async def api_revoke_profile_token(request: Request, token_id: str):
+    ok = await MusicDB.delete_api_token_by_id(token_id, session_username(request))
+    if not ok:
+        raise HTTPException(status_code=404, detail="Token not found")
+    return {"status": "ok"}
 
 
 @api_router.get("/api/artists")
@@ -488,7 +824,18 @@ async def api_get_clients():
 
 @admin_api_router.get("/api/settings")
 async def api_get_settings():
-    return await MusicDB.get_settings()
+    settings = await MusicDB.get_settings()
+    # Never expose stored credentials or the encryption key through the console.
+    return {
+        key: settings.get(key, "")
+        for key in (
+            "subsonic_user",
+            "base_url",
+            "streaming_chunk_size_kb",
+            "prefetch_chunks",
+            "multi_tokens",
+        )
+    }
 
 
 @admin_api_router.post("/api/settings")
@@ -633,9 +980,10 @@ async def api_stream_audio(
 
     # Record token usage asynchronously if streaming via access token
     token_obj = getattr(request.state, "token", None)
-    if token_obj and req_len:
+    token_value = getattr(request.state, "token_value", "") or (token_obj or {}).get("token", "")
+    if token_obj and token_value and req_len:
         import asyncio
-        asyncio.create_task(MusicDB.record_token_usage(token_obj["token"], req_len))
+        asyncio.create_task(MusicDB.record_token_usage(token_value, req_len))
 
     status_code = 206 if has_range else 200
     return StreamingResponse(generator, status_code=status_code, headers=headers, media_type=mime)
@@ -902,6 +1250,14 @@ async def api_create_token(request: Request):
     return {"status": "ok", "token": token_doc}
 
 
+@admin_api_router.delete("/api/tokens/id/{token_id}")
+async def api_delete_token_by_id(token_id: str):
+    ok = await MusicDB.delete_api_token_by_id(token_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Token not found")
+    return {"status": "ok"}
+
+
 @admin_api_router.delete("/api/tokens/{token_str}")
 async def api_delete_token(token_str: str):
     ok = await MusicDB.delete_api_token(token_str)
@@ -947,7 +1303,8 @@ async def api_update_user(username: str, request: Request):
     ok = await MusicDB.update_user(username, data)
     if not ok:
         raise HTTPException(status_code=404, detail="User not found")
-    from Backend.subsonic.auth import cache_user
+    if "password" in data:
+        await MusicDB.delete_user_sessions(username, except_session_id=current_session_id(request))
     user_doc = await MusicDB.get_user(username)
     if user_doc:
         cache_user(user_doc)

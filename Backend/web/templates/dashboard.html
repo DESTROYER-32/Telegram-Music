@@ -237,9 +237,13 @@
         <span class="label-caps block mb-1">Password</span>
         <div class="flex items-center justify-between">
           <code class="text-xs font-mono text-zinc-200">••••••••</code>
+          {% if subsonic_pass %}
           <button onclick="copyToClipboard('{{ subsonic_pass }}')" class="text-zinc-400 hover:text-white p-1" title="Copy password">
             <i class="fa-solid fa-copy text-xs"></i>
           </button>
+          {% else %}
+          <a href="/profile#security" class="text-[10px] text-purple-300 hover:text-purple-200">Manage</a>
+          {% endif %}
         </div>
       </div>
     </div>

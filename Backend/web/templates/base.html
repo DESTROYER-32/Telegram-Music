@@ -7,6 +7,7 @@
 
   <script>
     window.TG_CURRENT_USER = {{ (username or "") | tojson }};
+    window.TG_AUTHENTICATED = {{ 'true' if is_authenticated else 'false' }};
     // Apply theme immediately to prevent FOUT
     (function() {
       const mode = localStorage.getItem('tgmusic_theme') || 'dark';
@@ -29,8 +30,8 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css">
-  <link rel="stylesheet" href="/static/css/tailwind.min.css?v=2.4.6">
-  <link rel="stylesheet" href="/static/css/app.css?v=2.4.6">
+  <link rel="stylesheet" href="/static/css/tailwind.min.css?v=2.7.1">
+  <link rel="stylesheet" href="/static/css/app.css?v=2.7.1">
 
   <style>
     :root {
@@ -421,12 +422,16 @@
       </button>
 
       {% if username %}
-      <span class="hidden sm:inline-flex items-center px-2.5 py-1 rounded-full text-xs bg-zinc-900 border border-zinc-800 text-zinc-300 font-medium truncate max-w-[120px]">
-        <i class="fa-solid fa-user text-purple-400 mr-1.5"></i>{{ username }}
+      <a href="/profile" {% if active_page == 'profile' %}aria-current="page"{% endif %} class="h-11 min-w-11 px-2 sm:px-2.5 inline-flex items-center justify-center rounded-full text-xs font-medium transition hover:text-white hover:border-purple-500/50 {% if active_page == 'profile' %}bg-purple-500/15 border border-purple-500/50 text-white{% else %}bg-zinc-900 border border-zinc-800 text-zinc-300{% endif %}" title="Your profile" aria-label="Your profile">
+        <span id="nav-avatar-fallback" class="w-8 h-8 sm:w-9 sm:h-9 shrink-0 rounded-full bg-purple-500/20 flex items-center justify-center text-purple-300">
+          <i class="fa-solid fa-user text-sm"></i>
+        </span>
+        <img id="nav-avatar-image" src="" alt="" class="hidden w-8 h-8 sm:w-9 sm:h-9 shrink-0 rounded-full object-cover">
+        <span class="hidden sm:inline truncate max-w-[120px] ml-1.5">{{ username }}</span>
         {% if is_admin %}
-        <span class="text-[9px] uppercase px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-300 font-bold ml-1.5">Admin</span>
+        <span class="hidden sm:inline text-[9px] uppercase px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-300 font-bold ml-1.5">Admin</span>
         {% endif %}
-      </span>
+      </a>
       {% endif %}
 
       {% if is_admin %}
@@ -456,8 +461,8 @@
 
       <div class="flex items-center justify-between gap-3">
         <div class="min-w-0">
-          <h2 class="text-lg font-bold text-white">Appearance</h2>
-          <p class="text-xs text-zinc-400 mt-0.5">Make TG Music feel like yours.</p>
+          <h2 class="text-lg font-bold text-white">Preferences</h2>
+          <p class="text-xs text-zinc-400 mt-0.5">Playback and appearance for this profile.</p>
         </div>
         <button type="button" onclick="closeThemeSheet()" class="drawer-close w-11 h-11 rounded-full flex items-center justify-center text-zinc-400 hover:text-white hover:bg-zinc-800" aria-label="Close appearance settings">
           <i class="fa-solid fa-xmark"></i>
@@ -501,6 +506,33 @@
             </button>
           </div>
         </section>
+
+        <section>
+          <h3 class="theme-section-label">Streaming Quality</h3>
+          <p class="text-[11px] text-zinc-500 mt-1">Choose which uploaded quality this profile streams. The library still shows one song per track.</p>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 mt-2">
+            <button type="button" data-stream-quality="auto" onclick="setStreamQuality('auto')" class="theme-choice">
+              <span class="theme-choice-icon"><i class="fa-solid fa-wand-magic-sparkles"></i></span>
+              <span class="theme-choice-copy"><span>Auto</span><small>Best available</small></span>
+              <i class="fa-solid fa-check theme-choice-check"></i>
+            </button>
+            <button type="button" data-stream-quality="balanced" onclick="setStreamQuality('balanced')" class="theme-choice">
+              <span class="theme-choice-icon"><i class="fa-solid fa-sliders"></i></span>
+              <span class="theme-choice-copy"><span>Balanced</span><small>~256 kbps lossy</small></span>
+              <i class="fa-solid fa-check theme-choice-check"></i>
+            </button>
+            <button type="button" data-stream-quality="data-saver" onclick="setStreamQuality('data-saver')" class="theme-choice">
+              <span class="theme-choice-icon"><i class="fa-solid fa-leaf"></i></span>
+              <span class="theme-choice-copy"><span>Data saver</span><small>Lowest bitrate</small></span>
+              <i class="fa-solid fa-check theme-choice-check"></i>
+            </button>
+            <button type="button" data-stream-quality="lossless" onclick="setStreamQuality('lossless')" class="theme-choice">
+              <span class="theme-choice-icon"><i class="fa-solid fa-compact-disc"></i></span>
+              <span class="theme-choice-copy"><span>Lossless only</span><small>FLAC / ALAC / WAV</small></span>
+              <i class="fa-solid fa-check theme-choice-check"></i>
+            </button>
+          </div>
+        </section>
       </div>
 
       <button type="button" onclick="closeThemeSheet()" class="btn-primary w-full mt-5 py-3 text-sm">Done</button>
@@ -510,6 +542,190 @@
   <script>
     const THEME_MODES = ['dark', 'light'];
     const THEME_ACCENTS = ['purple', 'emerald', 'cyan', 'rose', 'amber'];
+
+    window.STREAM_QUALITY_MODES = ['auto', 'balanced', 'data-saver', 'lossless'];
+    const LEGACY_STREAM_QUALITY_KEY = 'tgmusic_stream_quality';
+    const PROFILE_PREFERENCE_DEFAULTS = {
+      replay_gain: true,
+      autoplay: true,
+      lyrics_default: 'lyrics',
+      volume: 1,
+    };
+    const profileOverrides = new Set();
+    let pendingProfilePatch = {};
+    let profileSaveTimer = null;
+
+    window.streamQualityStorageKey = function () {
+      const profile = (window.TG_CURRENT_USER || 'guest').toLowerCase().trim() || 'guest';
+      return `tgmusic_${profile}_stream_quality`;
+    };
+
+    window.getStreamQualityMode = function () {
+      try {
+        const mode = localStorage.getItem(window.streamQualityStorageKey())
+          || localStorage.getItem(LEGACY_STREAM_QUALITY_KEY)
+          || 'auto';
+        return window.STREAM_QUALITY_MODES.includes(mode) ? mode : 'auto';
+      } catch (_) {
+        return 'auto';
+      }
+    };
+
+    window.profilePrefStorageKey = function () {
+      const profile = (window.TG_CURRENT_USER || 'guest').toLowerCase().trim() || 'guest';
+      return `tgmusic_${profile}_preferences`;
+    };
+
+    window.getStoredProfilePreferences = function () {
+      const prefs = { ...PROFILE_PREFERENCE_DEFAULTS };
+      try {
+        const raw = JSON.parse(localStorage.getItem(window.profilePrefStorageKey()) || '{}') || {};
+        for (const key of Object.keys(PROFILE_PREFERENCE_DEFAULTS)) {
+          if (Object.prototype.hasOwnProperty.call(raw, key)) prefs[key] = raw[key];
+        }
+      } catch (_) {}
+      prefs.replay_gain = Boolean(prefs.replay_gain);
+      prefs.autoplay = Boolean(prefs.autoplay);
+      prefs.lyrics_default = prefs.lyrics_default === 'artwork' ? 'artwork' : 'lyrics';
+      const vol = Number(prefs.volume);
+      prefs.volume = Number.isFinite(vol) ? Math.min(1, Math.max(0, vol)) : 1;
+      return prefs;
+    };
+
+    window.getProfilePreference = function (key, fallback) {
+      if (key === 'streaming_quality') return window.getStreamQualityMode();
+      const prefs = window.getStoredProfilePreferences();
+      return Object.prototype.hasOwnProperty.call(prefs, key) ? prefs[key] : fallback;
+    };
+
+    window.saveProfilePreferences = function (patch) {
+      if (!window.TG_AUTHENTICATED || !patch) return;
+      Object.keys(patch).forEach((key) => profileOverrides.add(key));
+      pendingProfilePatch = { ...pendingProfilePatch, ...patch };
+      if (profileSaveTimer) clearTimeout(profileSaveTimer);
+      profileSaveTimer = setTimeout(async () => {
+        const payload = { preferences: { ...pendingProfilePatch } };
+        pendingProfilePatch = {};
+        profileSaveTimer = null;
+        try {
+          const res = await fetch('/api/profile', {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'same-origin',
+            body: JSON.stringify(payload),
+          });
+          if (!res.ok) return;
+          const data = await res.json().catch(() => ({}));
+          if (data && data.profile) window.applyServerProfile(data.profile, { preserveOverrides: true });
+        } catch (_) {}
+      }, 150);
+    };
+
+    window.setProfilePreference = function (key, value, options = {}) {
+      if (key === 'streaming_quality') {
+        window.setStreamQuality(value, options);
+        return;
+      }
+      if (!Object.prototype.hasOwnProperty.call(PROFILE_PREFERENCE_DEFAULTS, key)) return;
+      const prefs = window.getStoredProfilePreferences();
+      prefs[key] = value;
+      try {
+        localStorage.setItem(window.profilePrefStorageKey(), JSON.stringify(prefs));
+      } catch (_) {}
+      document.dispatchEvent(new CustomEvent('tgmusic-profile-preference-change', {
+        detail: { key, value },
+      }));
+      if (options.sync !== false) window.saveProfilePreferences({ [key]: value });
+    };
+
+    window.applyServerProfile = function (profile, options = {}) {
+      if (!profile) return;
+      window.tgmusicProfile = profile;
+
+      const navImage = document.getElementById('nav-avatar-image');
+      const navFallback = document.getElementById('nav-avatar-fallback');
+      if (navImage && navFallback) {
+        if (profile.has_avatar && profile.avatar_url) {
+          navImage.src = profile.avatar_url;
+          navImage.classList.remove('hidden');
+          navFallback.classList.add('hidden');
+        } else {
+          navImage.classList.add('hidden');
+          navFallback.classList.remove('hidden');
+        }
+      }
+
+      const prefs = profile.preferences || {};
+      if (typeof prefs.streaming_quality === 'string'
+        && window.STREAM_QUALITY_MODES.includes(prefs.streaming_quality)
+        && !profileOverrides.has('streaming_quality')
+        && !Object.prototype.hasOwnProperty.call(pendingProfilePatch, 'streaming_quality')) {
+        if (prefs.streaming_quality !== window.getStreamQualityMode()) {
+          window.setStreamQuality(prefs.streaming_quality, { sync: false });
+        } else {
+          updateStreamQualitySelection();
+        }
+      }
+
+      const stored = window.getStoredProfilePreferences();
+      let changed = false;
+      for (const key of Object.keys(PROFILE_PREFERENCE_DEFAULTS)) {
+        if (!Object.prototype.hasOwnProperty.call(prefs, key)) continue;
+        if (options.preserveOverrides && profileOverrides.has(key)) continue;
+        if (profileOverrides.has(key) || Object.prototype.hasOwnProperty.call(pendingProfilePatch, key)) continue;
+        if (stored[key] !== prefs[key]) {
+          stored[key] = prefs[key];
+          changed = true;
+          document.dispatchEvent(new CustomEvent('tgmusic-profile-preference-change', {
+            detail: { key, value: prefs[key] },
+          }));
+        }
+      }
+      if (changed) {
+        try {
+          localStorage.setItem(window.profilePrefStorageKey(), JSON.stringify(stored));
+        } catch (_) {}
+      }
+    };
+
+    window.loadProfile = async function () {
+      if (!window.TG_AUTHENTICATED) return null;
+      try {
+        const res = await fetch('/api/profile', { credentials: 'same-origin' });
+        if (!res.ok) return null;
+        const data = await res.json().catch(() => ({}));
+        const profile = data && data.profile ? data.profile : null;
+        window.applyServerProfile(profile);
+        return profile;
+      } catch (_) {
+        return null;
+      }
+    };
+
+    window.refreshProfile = function () {
+      window.tgmusicProfilePromise = window.loadProfile();
+      return window.tgmusicProfilePromise;
+    };
+
+    window.setStreamQuality = function (mode, options = {}) {
+      const next = window.STREAM_QUALITY_MODES.includes(mode) ? mode : 'auto';
+      try {
+        localStorage.setItem(window.streamQualityStorageKey(), next);
+        localStorage.removeItem(LEGACY_STREAM_QUALITY_KEY);
+      } catch (_) {}
+      updateStreamQualitySelection();
+      document.dispatchEvent(new CustomEvent('tgmusic-quality-change', { detail: next }));
+      if (options.sync !== false) window.saveProfilePreferences({ streaming_quality: next });
+    };
+
+    function updateStreamQualitySelection() {
+      const mode = window.getStreamQualityMode();
+      document.querySelectorAll('[data-stream-quality]').forEach((btn) => {
+        const selected = btn.getAttribute('data-stream-quality') === mode;
+        btn.classList.toggle('is-selected', selected);
+        btn.setAttribute('aria-pressed', String(selected));
+      });
+    }
 
     function currentThemeMode() {
       return document.documentElement.classList.contains('light') ? 'light' : 'dark';
@@ -578,7 +794,11 @@
     document.addEventListener('keydown', (e) => {
       if (e.code === 'Escape') closeThemeSheet();
     });
-    document.addEventListener('DOMContentLoaded', updateThemeSelection);
+    document.addEventListener('DOMContentLoaded', () => {
+      updateThemeSelection();
+      updateStreamQualitySelection();
+      if (window.TG_AUTHENTICATED) window.refreshProfile();
+    });
   </script>
 
   {% block scripts %}{% endblock %}

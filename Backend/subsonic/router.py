@@ -19,7 +19,6 @@ from Backend.streaming.utils import (
     parse_range_header,
     safe_content_disposition,
 )
-from Backend.subsonic.auth import verify_subsonic_auth
 
 router = APIRouter(tags=["Subsonic API"])
 
@@ -76,8 +75,12 @@ def subsonic_error(code: int, message: str) -> JSONResponse:
     )
 
 
-def check_auth(params: dict, client_ip: Optional[str] = None) -> bool:
-    return verify_subsonic_auth(
+async def check_auth(params: dict, client_ip: Optional[str] = None) -> bool:
+    from Backend.subsonic.auth import verify_api_key, verify_subsonic_auth_async
+    api_key = params.get("apiKey")
+    if api_key:
+        return await verify_api_key(api_key, client_ip=client_ip)
+    return await verify_subsonic_auth_async(
         u=params.get("u"),
         p=params.get("p"),
         t=params.get("t"),
@@ -115,6 +118,8 @@ def _format_song(tr: dict) -> dict:
         "isVideo": False,
         "coverArt": f"tr-{tr['id']}",
     }
+    if tr.get("estimated_bitrate"):
+        res["bitRate"] = int(tr["estimated_bitrate"])
     if tr.get("year"):
         res["year"] = tr["year"]
     if tr.get("genre"):
@@ -156,7 +161,7 @@ async def ping(request: Request):
     if request.method == "HEAD":
         return Response(status_code=200)
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     return subsonic_response({})
 
@@ -181,10 +186,11 @@ async def get_license(request: Request):
 @router.api_route("/rest/rest/getOpenSubsonicExtensions.view", methods=["GET", "POST", "HEAD"])
 async def get_open_subsonic_extensions(request: Request):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     return subsonic_response({
         "openSubsonicExtensions": [
+            {"name": "apiKey", "versions": [1]},
             {"name": "transcoding", "versions": [1]},
             {"name": "songLyrics", "versions": [1]},
             {"name": "replayGain", "versions": [1]},
@@ -198,7 +204,7 @@ async def get_open_subsonic_extensions(request: Request):
 @router.api_route("/rest/rest/getUser.view", methods=["GET", "POST", "HEAD"])
 async def get_user(request: Request):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     target_username = params.get("username") or params.get("u") or Config.SUBSONIC_USER
     u_clean = target_username.lower().strip()
@@ -227,7 +233,7 @@ async def get_user(request: Request):
 @router.api_route("/rest/rest/getUsers.view", methods=["GET", "POST", "HEAD"])
 async def get_users(request: Request):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     db_users = await MusicDB.get_users()
     user_map = {u["username"]: _format_user(u) for u in db_users}
@@ -253,7 +259,7 @@ async def get_users(request: Request):
 @router.api_route("/rest/rest/createUser.view", methods=["GET", "POST", "HEAD"])
 async def create_user(request: Request):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     username = params.get("username")
     password = params.get("password")
@@ -275,7 +281,9 @@ async def create_user(request: Request):
     }
     await MusicDB.create_user(user_data)
     from Backend.subsonic.auth import cache_user
-    cache_user(user_data)
+    created = await MusicDB.get_user(username)
+    if created:
+        cache_user(created)
     return subsonic_response({})
 
 
@@ -285,7 +293,7 @@ async def create_user(request: Request):
 @router.api_route("/rest/rest/updateUser.view", methods=["GET", "POST", "HEAD"])
 async def update_user(request: Request):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     username = params.get("username")
     if not username:
@@ -313,7 +321,7 @@ async def update_user(request: Request):
 @router.api_route("/rest/rest/deleteUser.view", methods=["GET", "POST", "HEAD"])
 async def delete_user(request: Request):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     username = params.get("username")
     if not username:
@@ -330,7 +338,7 @@ async def delete_user(request: Request):
 @router.api_route("/rest/rest/changePassword.view", methods=["GET", "POST", "HEAD"])
 async def change_password(request: Request):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     username = params.get("username") or params.get("u")
     new_password = params.get("password")
@@ -350,7 +358,7 @@ async def change_password(request: Request):
 @router.api_route("/rest/rest/getMusicFolders.view", methods=["GET", "POST", "HEAD"])
 async def get_music_folders(request: Request):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     return subsonic_response({
         "musicFolders": {
@@ -367,7 +375,7 @@ async def get_music_folders(request: Request):
 @router.api_route("/rest/rest/getScanStatus.view", methods=["GET", "POST", "HEAD"])
 async def get_scan_status(request: Request):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     stats = await MusicDB.get_stats()
     return subsonic_response({
@@ -388,7 +396,7 @@ async def get_scan_status(request: Request):
 @router.api_route("/rest/rest/getArtists.view", methods=["GET", "POST", "HEAD"])
 async def get_artists(request: Request):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
 
     artists_list = await MusicDB.get_artists()
@@ -424,7 +432,7 @@ async def get_artists(request: Request):
 @router.api_route("/rest/rest/getArtist.view", methods=["GET", "POST", "HEAD"])
 async def get_artist(request: Request):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
 
     artist_id = params.get("id")
@@ -465,7 +473,7 @@ async def get_artist(request: Request):
 @router.api_route("/rest/rest/getAlbum.view", methods=["GET", "POST", "HEAD"])
 async def get_album(request: Request):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
 
     album_id = params.get("id")
@@ -500,7 +508,7 @@ async def get_album(request: Request):
 @router.api_route("/rest/rest/getAlbumList2.view", methods=["GET", "POST", "HEAD"])
 async def get_album_list(request: Request):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
 
     size = safe_int(params.get("size", 500), 500)
@@ -551,7 +559,7 @@ async def get_album_list(request: Request):
 @router.api_route("/rest/rest/getStarred2.view", methods=["GET", "POST", "HEAD"])
 async def get_starred(request: Request):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     u = params.get("u", "admin")
     data = await MusicDB.get_starred(u)
@@ -592,7 +600,7 @@ async def get_starred(request: Request):
 @router.api_route("/rest/rest/star.view", methods=["GET", "POST", "HEAD"])
 async def star(request: Request):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     u = params.get("u", "admin")
     song_ids = get_param_list(params, request, "id")
@@ -608,7 +616,7 @@ async def star(request: Request):
 @router.api_route("/rest/rest/unstar.view", methods=["GET", "POST", "HEAD"])
 async def unstar(request: Request):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     u = params.get("u", "admin")
     song_ids = get_param_list(params, request, "id")
@@ -626,7 +634,7 @@ async def unstar(request: Request):
 @router.api_route("/rest/rest/getArtistInfo2.view", methods=["GET", "POST", "HEAD"])
 async def get_artist_info2(request: Request):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
 
     artist_id = params.get("id")
@@ -648,7 +656,7 @@ async def get_artist_info2(request: Request):
 @router.api_route("/rest/rest/getAlbumInfo2.view", methods=["GET", "POST", "HEAD"])
 async def get_album_info2(request: Request):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
 
     album_id = params.get("id")
@@ -670,7 +678,7 @@ async def get_album_info2(request: Request):
 @router.api_route("/rest/rest/getSimilarSongs2.view", methods=["GET", "POST", "HEAD"])
 async def get_similar_songs2(request: Request):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     track_id = params.get("id")
     count = safe_int(params.get("count", 50), 50)
@@ -686,9 +694,10 @@ async def get_similar_songs2(request: Request):
                 or_conditions.append({"genre": track["genre"]})
             if or_conditions:
                 query = {"id": {"$ne": track["id"]}, "$or": or_conditions}
-                cursor = _db.tracks.find(query, {"_id": 0}).limit(count)
-                res_tracks = await cursor.to_list(count)
-                songs = [_format_song(t) for t in res_tracks]
+                cursor = _db.tracks.find(query, {"_id": 0}).limit(count * 5)
+                candidates = [t["id"] for t in await cursor.to_list(count * 5) if t.get("id")]
+                res_tracks = await MusicDB.get_tracks_by_ids(candidates)
+                songs = [_format_song(t) for t in res_tracks[:count]]
 
     return subsonic_response({
         "similarSongs2": {"song": songs},
@@ -702,7 +711,7 @@ async def get_similar_songs2(request: Request):
 @router.api_route("/rest/rest/getLyrics.view", methods=["GET", "POST", "HEAD"])
 async def get_lyrics(request: Request):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
 
     artist = params.get("artist", "")
@@ -732,7 +741,7 @@ async def get_lyrics(request: Request):
 @router.api_route("/rest/rest/getLyricsBySongId.view", methods=["GET", "POST", "HEAD"])
 async def get_lyrics_by_song_id(request: Request):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
 
     track_id = params.get("id")
@@ -780,7 +789,7 @@ async def get_lyrics_by_song_id(request: Request):
 @router.api_route("/rest/rest/getBookmarks.view", methods=["GET", "POST", "HEAD"])
 async def get_bookmarks(request: Request):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     return subsonic_response({"bookmarks": {"bookmark": []}})
 
@@ -791,7 +800,7 @@ async def get_bookmarks(request: Request):
 @router.api_route("/rest/rest/createBookmark.view", methods=["GET", "POST", "HEAD"])
 async def create_bookmark(request: Request):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     return subsonic_response({})
 
@@ -802,7 +811,7 @@ async def create_bookmark(request: Request):
 @router.api_route("/rest/rest/deleteBookmark.view", methods=["GET", "POST", "HEAD"])
 async def delete_bookmark(request: Request):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     return subsonic_response({})
 
@@ -815,7 +824,7 @@ async def delete_bookmark(request: Request):
 @router.api_route("/rest/rest/getPodcasts.view", methods=["GET", "POST", "HEAD"])
 async def get_podcasts(request: Request):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     return subsonic_response({"podcasts": {"channel": []}})
 
@@ -826,7 +835,7 @@ async def get_podcasts(request: Request):
 @router.api_route("/rest/rest/getNewestPodcasts.view", methods=["GET", "POST", "HEAD"])
 async def get_newest_podcasts(request: Request):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     return subsonic_response({"newestPodcasts": {"episode": []}})
 
@@ -837,7 +846,7 @@ async def get_newest_podcasts(request: Request):
 @router.api_route("/rest/rest/refreshPodcasts.view", methods=["GET", "POST", "HEAD"])
 async def refresh_podcasts(request: Request):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     return subsonic_response({})
 
@@ -848,7 +857,7 @@ async def refresh_podcasts(request: Request):
 @router.api_route("/rest/rest/createPodcastChannel.view", methods=["GET", "POST", "HEAD"])
 async def create_podcast_channel(request: Request):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     return subsonic_response({})
 
@@ -859,7 +868,7 @@ async def create_podcast_channel(request: Request):
 @router.api_route("/rest/rest/deletePodcastChannel.view", methods=["GET", "POST", "HEAD"])
 async def delete_podcast_channel(request: Request):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     return subsonic_response({})
 
@@ -870,7 +879,7 @@ async def delete_podcast_channel(request: Request):
 @router.api_route("/rest/rest/deletePodcastEpisode.view", methods=["GET", "POST", "HEAD"])
 async def delete_podcast_episode(request: Request):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     return subsonic_response({})
 
@@ -881,7 +890,7 @@ async def delete_podcast_episode(request: Request):
 @router.api_route("/rest/rest/downloadPodcastEpisode.view", methods=["GET", "POST", "HEAD"])
 async def download_podcast_episode(request: Request):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     return subsonic_response({})
 
@@ -892,7 +901,7 @@ async def download_podcast_episode(request: Request):
 @router.api_route("/rest/rest/getNowPlaying.view", methods=["GET", "POST", "HEAD"])
 async def get_now_playing(request: Request):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
 
     active = StreamMonitor.get_active_streams()
@@ -919,7 +928,7 @@ async def get_now_playing(request: Request):
 @router.api_route("/rest/rest/getSong.view", methods=["GET", "POST", "HEAD"])
 async def get_song(request: Request):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
 
     song_id = params.get("id")
@@ -941,7 +950,7 @@ async def get_song(request: Request):
 @router.api_route("/rest/rest/search3.view", methods=["GET", "POST", "HEAD"])
 async def search(request: Request):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
 
     q = params.get("query", "")
@@ -981,7 +990,7 @@ async def search(request: Request):
 @router.api_route("/rest/rest/getGenres.view", methods=["GET", "POST", "HEAD"])
 async def get_genres(request: Request):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     genres = await MusicDB.get_genres()
     sub_genres = [
@@ -997,7 +1006,7 @@ async def get_genres(request: Request):
 @router.api_route("/rest/rest/getRandomSongs.view", methods=["GET", "POST", "HEAD"])
 async def get_random_songs(request: Request):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     size = safe_int(params.get("size", 10), 10)
     genre = params.get("genre")
@@ -1013,7 +1022,7 @@ async def get_random_songs(request: Request):
 @router.api_route("/rest/rest/getSongsByGenre.view", methods=["GET", "POST", "HEAD"])
 async def get_songs_by_genre(request: Request):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     genre = params.get("genre", "")
     count = safe_int(params.get("count", 10), 10)
@@ -1028,7 +1037,7 @@ async def get_songs_by_genre(request: Request):
 @router.api_route("/rest/rest/getTopSongs.view", methods=["GET", "POST", "HEAD"])
 async def get_top_songs(request: Request):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     artist = params.get("artist", "")
     count = safe_int(params.get("count", 50), 50)
@@ -1042,7 +1051,7 @@ async def get_top_songs(request: Request):
 @router.api_route("/rest/rest/getPlaylists.view", methods=["GET", "POST", "HEAD"])
 async def get_playlists(request: Request):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     u = params.get("u", "admin")
     playlists = await MusicDB.get_playlists(owner=u)
@@ -1121,7 +1130,7 @@ async def get_playlists(request: Request):
 @router.api_route("/rest/rest/getPlaylist.view", methods=["GET", "POST", "HEAD"])
 async def get_playlist(request: Request):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     pl_id = params.get("id")
     if not pl_id:
@@ -1177,7 +1186,7 @@ async def get_playlist(request: Request):
 @router.api_route("/rest/rest/createPlaylist.view", methods=["GET", "POST", "HEAD"])
 async def create_playlist(request: Request):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     u = params.get("u", "admin")
     name = params.get("name")
@@ -1216,7 +1225,7 @@ async def create_playlist(request: Request):
 @router.api_route("/rest/rest/updatePlaylist.view", methods=["GET", "POST", "HEAD"])
 async def update_playlist(request: Request):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     playlist_id = params.get("playlistId")
     if not playlist_id:
@@ -1247,7 +1256,7 @@ async def update_playlist(request: Request):
 @router.api_route("/rest/rest/deletePlaylist.view", methods=["GET", "POST", "HEAD"])
 async def delete_playlist(request: Request):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     playlist_id = params.get("id")
     if not playlist_id:
@@ -1262,7 +1271,7 @@ async def delete_playlist(request: Request):
 @router.api_route("/rest/rest/getTranscodeDecision.view", methods=["GET", "POST", "HEAD"])
 async def get_transcode_decision(request: Request):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     return subsonic_response({
         "transcodeDecision": {
@@ -1277,7 +1286,7 @@ async def get_transcode_decision(request: Request):
 @router.api_route("/rest/rest/scrobble.view", methods=["GET", "POST", "HEAD"])
 async def scrobble(request: Request):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     track_id = params.get("id")
     submission = params.get("submission") in ("true", "1", True)
@@ -1310,7 +1319,7 @@ async def stream_song(
     range_header: Optional[str] = Header(None, alias="Range"),
 ):
     params = await get_params(request)
-    if not check_auth(params):
+    if not await check_auth(params):
         raise HTTPException(status_code=403, detail="Authentication failed")
 
     track_id = params.get("id")

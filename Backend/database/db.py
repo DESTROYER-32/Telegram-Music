@@ -1,11 +1,30 @@
 import asyncio
 import hashlib
 import re
+import secrets
 import time
-from typing import Any, Dict, List, Optional
-from motor.motor_asyncio import AsyncIOMotorClient
+import uuid
+from typing import Any, Dict, List, Optional, Tuple
+from bson.errors import InvalidId
+from bson.objectid import ObjectId
+from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorGridFSBucket
 from Backend.config import Config
 from Backend.logger import LOGGER
+from Backend.security import (
+    decrypt_secret,
+    encrypt_secret,
+    hash_password,
+    hash_token,
+    password_needs_upgrade,
+    verify_password,
+)
+from Backend.metadata.dedupe import (
+    canonical_song_id,
+    dedupe_key,
+    is_better_candidate,
+    quality_info,
+    variant_summary,
+)
 
 _client: Optional[AsyncIOMotorClient] = None
 _db = None
@@ -21,6 +40,9 @@ async def init_db():
 
         # Create indexes
         await _db.tracks.create_index([("channel_id", 1), ("message_id", 1)], unique=True)
+        await _db.tracks.create_index([("canonical_id", 1)])
+        await _db.tracks.create_index([("canonical_id", 1), ("quality_score", -1)])
+        await _db.tracks.create_index([("is_best", 1)])
         await _db.tracks.create_index([("artist_id", 1)])
         await _db.tracks.create_index([("album_id", 1)])
         await _db.tracks.create_index([("title", "text"), ("artist_name", "text"), ("album_name", "text")])
@@ -34,7 +56,17 @@ async def init_db():
         await _db.stars.create_index([("username", 1), ("item_id", 1), ("type", 1)], unique=True)
         await _db.tracks.create_index([("genre", 1)])
         await _db.users.create_index([("username", 1)], unique=True)
-        await _db.api_tokens.create_index([("token", 1)], unique=True)
+        # Legacy index was non-sparse, which blocked hashed personal tokens that
+        # intentionally omit the raw ``token`` field.
+        try:
+            await _db.api_tokens.drop_index("token_1")
+        except Exception:
+            pass
+        await _db.api_tokens.create_index([("token", 1)], unique=True, sparse=True)
+        await _db.api_tokens.create_index([("id", 1)], unique=True, sparse=True)
+        await _db.api_tokens.create_index([("token_hash", 1)], unique=True, sparse=True)
+        await _db.sessions.create_index([("session_id", 1)], unique=True)
+        await _db.sessions.create_index([("username", 1)])
         await _db.scan_state.create_index([("channel_id", 1)], unique=True)
 
         # Seed initial channels from Config if collection is empty
@@ -58,12 +90,31 @@ async def init_db():
                 )
 
         await MusicDB.get_settings()
+        await MusicDB.migrate_canonical_tracks()
+        await MusicDB.migrate_auth_records()
         LOGGER.info("Database initialized successfully.")
 
 
 def make_id(text: str) -> str:
     """Generate a clean deterministic hash ID from a string."""
     return hashlib.md5(text.lower().strip().encode("utf-8")).hexdigest()[:16]
+
+
+PROFILE_STREAM_QUALITY_MODES = ("auto", "balanced", "data-saver", "lossless")
+PROFILE_PREFERENCE_DEFAULTS: Dict[str, Any] = {
+    "streaming_quality": "auto",
+    "replay_gain": True,
+    "autoplay": True,
+    "lyrics_default": "lyrics",
+    "volume": 1.0,
+}
+PROFILE_FORBIDDEN_FIELDS = frozenset({
+    "_id", "user_id", "username", "password", "password_hash", "password_source",
+    "password_changed_at", "subsonic_secret_enc", "email", "sessions", "tokens",
+    "adminRole", "settingsRole", "downloadRole", "uploadRole", "playlistRole",
+    "coverArtRole", "commentRole", "podcastRole", "streamRole", "jukeboxRole",
+    "shareRole", "scrobblingEnabled", "created_at", "updated_at", "profile",
+})
 
 
 class MusicDB:
@@ -76,9 +127,159 @@ class MusicDB:
             if val is not None and val != "":
                 return val
         return default
+
+    @classmethod
+    def get_auth_master_secret(cls) -> str:
+        """Stable server-side key used to encrypt Subsonic token secrets."""
+        return str(
+            cls.get_cached_setting("auth_secret", "")
+            or Config.SESSION_SECRET
+        )
+
+    @classmethod
+    def encrypt_subsonic_secret(cls, password: str) -> str:
+        return encrypt_secret(password, cls.get_auth_master_secret())
+    @staticmethod
+    def _quality_rank(doc: Dict[str, Any]) -> Tuple[int, float, str]:
+        return (
+            int(doc.get("quality_score") or 0),
+            float(doc.get("updated_at") or doc.get("created_at") or 0),
+            str(doc.get("id") or ""),
+        )
+
+    @staticmethod
+    def _dedupe_docs(docs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Collapse source variants by canonical song, keeping the best quality."""
+        grouped: Dict[str, Dict[str, Any]] = {}
+        variants: Dict[str, List[Dict[str, Any]]] = {}
+        order: List[str] = []
+        for doc in docs:
+            key = dedupe_key(doc) or f"_id_{id(doc)}"
+            variants.setdefault(key, []).append(variant_summary(doc))
+            if key not in grouped:
+                order.append(key)
+                grouped[key] = doc
+            elif MusicDB._quality_rank(doc) > MusicDB._quality_rank(grouped[key]):
+                grouped[key] = doc
+
+        result: List[Dict[str, Any]] = []
+        for key in order:
+            item = dict(grouped[key])
+            item["variants"] = sorted(
+                variants.get(key, []),
+                key=lambda variant: int(variant.get("quality_score") or 0),
+                reverse=True,
+            )
+            result.append(item)
+        return result
+
+    @staticmethod
+    async def _best_docs_for(docs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Upgrade resolved IDs to the current best variant of each song."""
+        deduped = MusicDB._dedupe_docs(docs)
+        canonical_ids = list({
+            dedupe_key(doc)
+            for doc in deduped
+            if dedupe_key(doc)
+        })
+        if not canonical_ids:
+            return deduped
+        best_cursor = _db.tracks.find(
+            {"canonical_id": {"$in": canonical_ids}, "is_best": True},
+            {"_id": 0},
+        )
+        best_docs = await best_cursor.to_list(length=len(canonical_ids))
+        best_map = {dedupe_key(doc): doc for doc in best_docs}
+        return [best_map.get(dedupe_key(doc), doc) for doc in deduped]
+
+    @staticmethod
+    async def _unique_track_count(match: Optional[Dict[str, Any]] = None) -> int:
+        pipeline: List[Dict[str, Any]] = []
+        if match:
+            pipeline.append({"$match": match})
+        pipeline.extend([
+            {"$group": {"_id": {"$ifNull": ["$canonical_id", "$id"]}}},
+            {"$count": "count"},
+        ])
+        result = await _db.tracks.aggregate(pipeline).to_list(1)
+        return int(result[0]["count"]) if result else 0
+
+    @staticmethod
+    async def _unique_album_counts(album_ids: Optional[List[str]] = None) -> Dict[str, int]:
+        pipeline: List[Dict[str, Any]] = []
+        if album_ids:
+            pipeline.append({"$match": {"album_id": {"$in": album_ids}}})
+        pipeline.extend([
+            {"$group": {"_id": {
+                "album_id": "$album_id",
+                "song": {"$ifNull": ["$canonical_id", "$id"]},
+            }}},
+            {"$group": {"_id": "$_id.album_id", "count": {"$sum": 1}}},
+        ])
+        result = await _db.tracks.aggregate(pipeline).to_list(2000)
+        return {item["_id"]: int(item["count"]) for item in result if item.get("_id")}
+
+    @staticmethod
+    async def refresh_canonical_best(canonical_id: str) -> Optional[Dict[str, Any]]:
+        """Recalculate the best quality source for one canonical song."""
+        if not canonical_id:
+            return None
+        cursor = _db.tracks.find(
+            {"canonical_id": canonical_id},
+            {"_id": 0, "id": 1, "quality_score": 1, "updated_at": 1, "created_at": 1},
+        )
+        docs = await cursor.to_list(length=1000)
+        if not docs:
+            return None
+        best = docs[0]
+        for doc in docs[1:]:
+            if is_better_candidate(doc, best):
+                best = doc
+        variant_count = len(docs)
+        await asyncio.gather(*[
+            _db.tracks.update_one(
+                {"id": doc["id"]},
+                {"$set": {
+                    "is_best": doc["id"] == best["id"],
+                    "variant_count": variant_count,
+                }},
+            )
+            for doc in docs
+        ])
+        return best
+
+    @staticmethod
+    async def migrate_canonical_tracks() -> None:
+        """Backfill canonical identity/quality fields for existing libraries."""
+        settings = await _db.settings.find_one({"_id": "app_settings"}) or {}
+        if int(settings.get("dedupe_schema_version") or 0) >= 1:
+            return
+
+        now = time.time()
+        cursor = _db.tracks.find({}, {"_id": 0})
+        docs = await cursor.to_list(length=None)
+        for doc in docs:
+            info = quality_info(doc)
+            update = {"$set": dict(info)}
+            if not doc.get("created_at"):
+                update["$set"]["created_at"] = doc.get("updated_at") or now
+            await _db.tracks.update_one({"id": doc["id"]}, update)
+
+        canonical_ids = await _db.tracks.distinct("canonical_id")
+        for canonical_id in [cid for cid in canonical_ids if cid]:
+            await MusicDB.refresh_canonical_best(canonical_id)
+
+        await _db.settings.update_one(
+            {"_id": "app_settings"},
+            {"$set": {"dedupe_schema_version": 1}},
+            upsert=True,
+        )
+        LOGGER.info(f"Canonical dedupe metadata ready for {len(canonical_ids)} songs.")
+
     async def upsert_track(data: Dict[str, Any]) -> str:
         """
-        Upsert a track, and automatically maintain Artist and Album records.
+        Upsert a track and automatically maintain Artist and Album records.
+        Source variants stay in MongoDB; only the best quality is surfaced.
         """
         title = data.get("title", "Unknown Title").strip() or "Unknown Title"
         artist_name = data.get("artist_name", "Unknown Artist").strip() or "Unknown Artist"
@@ -95,13 +296,22 @@ class MusicDB:
         data["album_id"] = album_id
         data["album_name"] = album_name
         data["updated_at"] = time.time()
+        data.setdefault(
+            "canonical_id",
+            canonical_song_id(title, artist_name, data.get("duration"), data.get("file_name")),
+        )
+        data.update(quality_info(data))
 
         # 1. Upsert Track
+        track_update: Dict[str, Any] = {"$set": data}
+        if "created_at" not in data:
+            track_update["$setOnInsert"] = {"created_at": data["updated_at"]}
         await _db.tracks.update_one(
             {"channel_id": data["channel_id"], "message_id": data["message_id"]},
-            {"$set": data},
+            track_update,
             upsert=True,
         )
+        await MusicDB.refresh_canonical_best(data["canonical_id"])
 
         # 2. Upsert Artist
         await _db.artists.update_one(
@@ -153,8 +363,10 @@ class MusicDB:
 
     @staticmethod
     async def get_tracks(limit: int = 500, offset: int = 0) -> List[Dict[str, Any]]:
-        cursor = _db.tracks.find({}, {"_id": 0}).sort("updated_at", -1).skip(offset).limit(limit)
-        return await cursor.to_list(length=limit)
+        scan_limit = min(max(limit * 5 + offset, 100), 10000)
+        cursor = _db.tracks.find({}, {"_id": 0}).sort("updated_at", -1).skip(offset).limit(scan_limit)
+        docs = await cursor.to_list(length=scan_limit)
+        return MusicDB._dedupe_docs(docs)[:limit]
 
     @staticmethod
     async def get_last_modified() -> int:
@@ -165,8 +377,9 @@ class MusicDB:
 
     @staticmethod
     async def get_tracks_by_album(album_id: str) -> List[Dict[str, Any]]:
-        cursor = _db.tracks.find({"album_id": album_id}, {"_id": 0}).sort("track_number", 1)
-        return await cursor.to_list(length=500)
+        cursor = _db.tracks.find({"album_id": album_id}, {"_id": 0}).sort("track_number", 1).limit(2000)
+        docs = await cursor.to_list(length=2000)
+        return MusicDB._dedupe_docs(docs)
 
     @staticmethod
     async def get_artists() -> List[Dict[str, Any]]:
@@ -186,15 +399,18 @@ class MusicDB:
         query = {"artist_id": artist_id} if artist_id else {}
         cursor = _db.albums.find(query, {"_id": 0}).sort("title", 1)
         albums = await cursor.to_list(length=2000)
-        for alb in albums:
-            alb["song_count"] = len(alb.get("tracks", []))
+        if albums:
+            counts = await MusicDB._unique_album_counts([alb["id"] for alb in albums])
+            for alb in albums:
+                alb["song_count"] = counts.get(alb["id"], 0)
         return albums
 
     @staticmethod
     async def get_album(album_id: str) -> Optional[Dict[str, Any]]:
         album = await _db.albums.find_one({"id": album_id}, {"_id": 0})
         if album:
-            album["song_count"] = len(album.get("tracks", []))
+            counts = await MusicDB._unique_album_counts([album_id])
+            album["song_count"] = counts.get(album_id, 0)
         return album
 
     @staticmethod
@@ -228,13 +444,15 @@ class MusicDB:
 
         artists_cursor = _db.artists.find(art_q, {"_id": 0}).skip(artist_offset).limit(artist_limit)
         albums_cursor = _db.albums.find(alb_q, {"_id": 0}).skip(album_offset).limit(album_limit)
-        tracks_cursor = _db.tracks.find(trk_q, {"_id": 0}).sort("updated_at", -1).skip(song_offset).limit(song_limit)
+        song_scan = min(max(song_limit * 5 + song_offset, 100), 10000)
+        tracks_cursor = _db.tracks.find(trk_q, {"_id": 0}).sort("updated_at", -1).skip(song_offset).limit(song_scan)
 
-        artists, albums, tracks = await asyncio.gather(
+        artists, albums, track_docs = await asyncio.gather(
             artists_cursor.to_list(length=artist_limit),
             albums_cursor.to_list(length=album_limit),
-            tracks_cursor.to_list(length=song_limit),
+            tracks_cursor.to_list(length=song_scan),
         )
+        tracks = MusicDB._dedupe_docs(track_docs)[:song_limit]
 
         return {
             "artists": artists,
@@ -245,7 +463,7 @@ class MusicDB:
     @staticmethod
     async def get_stats() -> Dict[str, int]:
         tracks_count, artists_count, albums_count, channels_count = await asyncio.gather(
-            _db.tracks.count_documents({}),
+            MusicDB._unique_track_count(),
             _db.artists.count_documents({}),
             _db.albums.count_documents({}),
             _db.channels.count_documents({}),
@@ -267,7 +485,11 @@ class MusicDB:
             return []
 
         pipeline = [
-            {"$group": {"_id": "$channel_id", "total": {"$sum": 1}}}
+            {"$group": {"_id": {
+                "channel_id": "$channel_id",
+                "song": {"$ifNull": ["$canonical_id", "$id"]},
+            }}},
+            {"$group": {"_id": "$_id.channel_id", "total": {"$sum": 1}}},
         ]
         counts = await _db.tracks.aggregate(pipeline).to_list(length=1000)
         counts_map = {item["_id"]: item["total"] for item in counts}
@@ -436,12 +658,19 @@ class MusicDB:
                 "prefetch_chunks": 4,
             }
             await _db.settings.update_one({"_id": "app_settings"}, {"$set": doc}, upsert=True)
+        if not doc.get("auth_secret"):
+            doc["auth_secret"] = secrets.token_hex(32)
+            await _db.settings.update_one(
+                {"_id": "app_settings"},
+                {"$set": {"auth_secret": doc["auth_secret"]}},
+                upsert=True,
+            )
         cls._settings_cache = doc
         return doc
 
     @classmethod
     async def update_settings(cls, new_settings: Dict[str, Any]) -> Dict[str, Any]:
-        clean = {k: v for k, v in new_settings.items() if k != "_id"}
+        clean = {k: v for k, v in new_settings.items() if k not in ("_id", "auth_secret")}
         clean["updated_at"] = time.time()
         await _db.settings.update_one({"_id": "app_settings"}, {"$set": clean}, upsert=True)
         doc = await _db.settings.find_one({"_id": "app_settings"}, {"_id": 0})
@@ -543,19 +772,26 @@ class MusicDB:
         total_bytes = bw_res[0]["total_bytes"] if bw_res else 0
         today_bytes = bw_res[0]["today_bytes"] if bw_res else 0
 
-        # Top 5 tracks by play_count
+        # Top 5 tracks by play_count (one canonical song per entry)
         top_tracks_cursor = _db.tracks.find(
             {"play_count": {"$gt": 0}},
-            {"_id": 0, "id": 1, "title": 1, "artist_name": 1, "album_name": 1, "suffix": 1, "play_count": 1}
-        ).sort("play_count", -1).limit(5)
-        top_tracks = await top_tracks_cursor.to_list(5)
+            {"_id": 0, "id": 1, "canonical_id": 1, "title": 1, "artist_name": 1, "album_name": 1, "suffix": 1, "play_count": 1}
+        ).sort("play_count", -1).limit(25)
+        top_tracks = MusicDB._dedupe_docs(await top_tracks_cursor.to_list(25))[:5]
 
-        # Top 5 artists by aggregated play_count
+        # Top 5 artists by deduplicated play_count
         top_artists_pipeline = [
             {"$match": {"play_count": {"$gt": 0}}},
             {"$group": {
-                "_id": "$artist_name",
-                "total_plays": {"$sum": "$play_count"},
+                "_id": {
+                    "artist": "$artist_name",
+                    "song": {"$ifNull": ["$canonical_id", "$id"]},
+                },
+                "plays": {"$max": "$play_count"},
+            }},
+            {"$group": {
+                "_id": "$_id.artist",
+                "total_plays": {"$sum": "$plays"},
                 "track_count": {"$sum": 1}
             }},
             {"$sort": {"total_plays": -1}},
@@ -690,8 +926,27 @@ class MusicDB:
             return []
         cursor = _db.tracks.find({"id": {"$in": track_ids}}, {"_id": 0})
         docs = await cursor.to_list(len(track_ids))
-        doc_map = {d["id"]: d for d in docs}
-        return [doc_map[tid] for tid in track_ids if tid in doc_map]
+        return await MusicDB._best_docs_for(docs)
+
+    @staticmethod
+    async def resolve_track_ids(track_ids: List[str]) -> Dict[str, Dict[str, Any]]:
+        """Map legacy/source IDs to the best variant of their canonical song."""
+        if not track_ids:
+            return {}
+        cursor = _db.tracks.find(
+            {"id": {"$in": track_ids}},
+            {"_id": 0, "id": 1, "canonical_id": 1},
+        )
+        source_docs = await cursor.to_list(len(track_ids))
+        canonical_by_id = {doc["id"]: dedupe_key(doc) for doc in source_docs}
+        best_docs = await MusicDB._best_docs_for(source_docs)
+        best_by_canonical = {dedupe_key(doc): doc for doc in best_docs}
+        return {
+            source_id: best_by_canonical.get(canonical_by_id.get(source_id, source_id))
+            for source_id in track_ids
+            if source_id in canonical_by_id
+            and best_by_canonical.get(canonical_by_id.get(source_id, source_id))
+        }
 
     # --- Stars ---
 
@@ -758,10 +1013,19 @@ class MusicDB:
 
         songs = []
         if song_ids:
-            s_docs = await _db.tracks.find({"id": {"$in": song_ids}}, {"_id": 0}).to_list(len(song_ids))
-            for s in s_docs:
-                s["starred"] = star_map.get(s["id"], 0)
-                songs.append(s)
+            starred_source_cursor = _db.tracks.find(
+                {"id": {"$in": song_ids}},
+                {"_id": 0, "id": 1, "canonical_id": 1},
+            )
+            starred_sources = await starred_source_cursor.to_list(len(song_ids))
+            canonical_by_id = {doc["id"]: dedupe_key(doc) for doc in starred_sources}
+            canonical_stars: Dict[str, float] = {}
+            for song_id in song_ids:
+                key = canonical_by_id.get(song_id, song_id)
+                canonical_stars[key] = max(canonical_stars.get(key, 0), star_map.get(song_id, 0))
+            songs = await MusicDB.get_tracks_by_ids(song_ids)
+            for s in songs:
+                s["starred"] = canonical_stars.get(dedupe_key(s), 0)
 
         albums = []
         if album_ids:
@@ -803,24 +1067,28 @@ class MusicDB:
         pipeline = []
         if match:
             pipeline.append({"$match": match})
-        pipeline.append({"$sample": {"size": size}})
+        pipeline.append({"$sample": {"size": min(size * 5, 1000)}})
         pipeline.append({"$project": {"_id": 0}})
 
-        return await _db.tracks.aggregate(pipeline).to_list(size)
+        docs = await _db.tracks.aggregate(pipeline).to_list(min(size * 5, 1000))
+        return MusicDB._dedupe_docs(docs)[:size]
 
     @staticmethod
     async def get_songs_by_genre(genre: str, count: int = 10, offset: int = 0) -> List[Dict[str, Any]]:
         count = min(max(1, count), 500)
         query = {"genre": {"$regex": f"^{re.escape(genre)}$", "$options": "i"}}
-        cursor = _db.tracks.find(query, {"_id": 0}).skip(offset).limit(count)
-        return await cursor.to_list(count)
+        scan = min(count * 5 + offset, 2500)
+        cursor = _db.tracks.find(query, {"_id": 0}).skip(offset).limit(scan)
+        docs = await cursor.to_list(scan)
+        return MusicDB._dedupe_docs(docs)[:count]
 
     @staticmethod
     async def get_top_songs(artist_name: str, count: int = 50) -> List[Dict[str, Any]]:
         count = min(max(1, count), 500)
         query = {"artist_name": {"$regex": f"^{re.escape(artist_name)}$", "$options": "i"}}
-        cursor = _db.tracks.find(query, {"_id": 0}).sort("play_count", -1).limit(count)
-        return await cursor.to_list(count)
+        cursor = _db.tracks.find(query, {"_id": 0}).sort("play_count", -1).limit(count * 5)
+        docs = await cursor.to_list(count * 5)
+        return MusicDB._dedupe_docs(docs)[:count]
 
     @staticmethod
     async def get_genres() -> List[Dict[str, Any]]:
@@ -913,12 +1181,55 @@ class MusicDB:
         return await cursor.to_list(100)
 
     @staticmethod
+    async def migrate_auth_records() -> None:
+        """Backfill stable IDs and recoverable Subsonic token secrets."""
+        if _db is None:
+            return
+        async for doc in _db.users.find({"user_id": {"$exists": False}}, {"username": 1}):
+            await _db.users.update_one(
+                {"_id": doc["_id"]},
+                {"$set": {"user_id": str(uuid.uuid4())}},
+            )
+
+        # Accounts hashed before encrypted token secrets were introduced cannot
+        # support salted Subsonic auth until their password is known again.
+        # The configured server password is the one safe candidate we have.
+        known_password = str(
+            MusicDB.get_cached_setting("subsonic_pass", Config.SUBSONIC_PASS) or ""
+        )
+        missing_secret = {
+            "password_hash": {"$exists": True, "$ne": ""},
+            "$or": [
+                {"subsonic_secret_enc": {"$exists": False}},
+                {"subsonic_secret_enc": ""},
+            ],
+        }
+        if known_password:
+            async for doc in _db.users.find(missing_secret, {"username": 1, "password_hash": 1}):
+                if verify_password(known_password, str(doc.get("password_hash") or "")):
+                    await _db.users.update_one(
+                        {"_id": doc["_id"]},
+                        {"$set": {"subsonic_secret_enc": MusicDB.encrypt_subsonic_secret(known_password)}},
+                    )
+
+        async for doc in _db.api_tokens.find({"id": {"$exists": False}}, {"_id": 1}):
+            await _db.api_tokens.update_one(
+                {"_id": doc["_id"]},
+                {"$set": {"id": str(uuid.uuid4())}},
+            )
+
+    @staticmethod
     async def create_user(user_data: Dict[str, Any]) -> str:
         username = user_data["username"].lower().strip()
         now = time.time()
+        password = str(user_data.get("password") or "")
         doc = {
+            "user_id": str(uuid.uuid4()),
             "username": username,
-            "password": user_data.get("password", ""),
+            "password_hash": hash_password(password) if password else "",
+            "subsonic_secret_enc": MusicDB.encrypt_subsonic_secret(password) if password else "",
+            "password_source": "db",
+            "password_changed_at": now if password else 0,
             "email": user_data.get("email", f"{username}@local"),
             "scrobblingEnabled": bool(user_data.get("scrobblingEnabled", True)),
             "adminRole": bool(user_data.get("adminRole", False)),
@@ -935,20 +1246,398 @@ class MusicDB:
             "created_at": now,
             "updated_at": now,
         }
-        await _db.users.update_one({"username": username}, {"$set": doc}, upsert=True)
+        await _db.users.update_one(
+            {"username": username},
+            {"$set": doc, "$unset": {"password": ""}},
+            upsert=True,
+        )
         return username
+
+    @staticmethod
+    async def authenticate_user(username: str, password: str) -> Tuple[Optional[Dict[str, Any]], bool]:
+        """Return (user document, needs_password_upgrade) for valid credentials."""
+        doc = await MusicDB.get_user(username)
+        if not doc or not password:
+            return None, False
+
+        stored_hash = str(doc.get("password_hash") or "")
+        if stored_hash:
+            if verify_password(password, stored_hash):
+                return doc, False
+            return None, False
+
+        legacy = str(doc.get("password") or "")
+        if legacy and verify_password(password, legacy):
+            return doc, True
+        return None, False
+
+    @staticmethod
+    async def migrate_user_password(username: str, password: str) -> None:
+        """Replace a legacy plaintext password with a PBKDF2 hash."""
+        if not password:
+            return
+        await _db.users.update_one(
+            {"username": username.lower().strip()},
+            {
+                "$set": {
+                    "password_hash": hash_password(password),
+                    "subsonic_secret_enc": MusicDB.encrypt_subsonic_secret(password),
+                    "password_source": "db",
+                    "password_changed_at": time.time(),
+                    "updated_at": time.time(),
+                },
+                "$unset": {"password": ""},
+            },
+        )
+
+    @staticmethod
+    async def set_user_password(
+        username: str,
+        password: str,
+        *,
+        is_admin: bool = False,
+        create_if_missing: bool = False,
+    ) -> None:
+        """Set a local password, creating a minimal user document if needed."""
+        u = (username or "").lower().strip()
+        if not u or not password:
+            raise ValueError("A username and password are required")
+        now = time.time()
+        await _db.users.update_one(
+            {"username": u},
+            {
+                "$set": {
+                    "password_hash": hash_password(password),
+                    "subsonic_secret_enc": MusicDB.encrypt_subsonic_secret(password),
+                    "password_source": "db",
+                    "password_changed_at": now,
+                    "updated_at": now,
+                    "display_name": u,
+                    "adminRole": bool(is_admin),
+                },
+                "$setOnInsert": {
+                    "user_id": str(uuid.uuid4()),
+                    "username": u,
+                    "created_at": now,
+                    "email": f"{u}@local",
+                    "streamRole": True,
+                },
+                "$unset": {"password": ""},
+            },
+            upsert=True if create_if_missing else False,
+        )
 
     @staticmethod
     async def update_user(username: str, updates: Dict[str, Any]) -> bool:
         clean = {k: v for k, v in updates.items() if k not in ("_id", "username")}
+        password = clean.pop("password", None)
+        if password is not None:
+            clean["password_hash"] = hash_password(str(password))
+            clean["subsonic_secret_enc"] = MusicDB.encrypt_subsonic_secret(str(password))
+            clean["password_source"] = "db"
+            clean["password_changed_at"] = time.time()
         clean["updated_at"] = time.time()
-        res = await _db.users.update_one({"username": username.lower().strip()}, {"$set": clean})
+        unset = {"password": ""} if password is not None else {}
+        res = await _db.users.update_one(
+            {"username": username.lower().strip()},
+            {"$set": clean, **({"$unset": unset} if unset else {})},
+        )
         return res.matched_count > 0
 
     @staticmethod
     async def delete_user(username: str) -> bool:
-        res = await _db.users.delete_one({"username": username.lower().strip()})
+        u = username.lower().strip()
+        res = await _db.users.delete_one({"username": u})
+        if res.deleted_count:
+            await _db.sessions.delete_many({"username": u})
+            await _db.api_tokens.delete_many({"username": u})
         return res.deleted_count > 0
+
+    # --- Browser Sessions ---
+
+    @staticmethod
+    async def create_session(
+        username: str,
+        *,
+        is_admin: bool = False,
+        auth_method: str = "password",
+        ip: str = "",
+        user_agent: str = "",
+    ) -> Dict[str, Any]:
+        now = time.time()
+        doc = {
+            "session_id": str(uuid.uuid4()),
+            "username": (username or "guest").lower().strip(),
+            "is_admin": bool(is_admin),
+            "auth_method": auth_method,
+            "ip": ip or "",
+            "user_agent": (user_agent or "")[:400],
+            "created_at": now,
+            "last_seen": now,
+        }
+        await _db.sessions.insert_one(doc)
+        doc.pop("_id", None)
+        return doc
+
+    @staticmethod
+    async def get_session(session_id: str) -> Optional[Dict[str, Any]]:
+        if not session_id:
+            return None
+        return await _db.sessions.find_one({"session_id": session_id}, {"_id": 0})
+
+    @staticmethod
+    async def is_session_valid(session_id: str, username: str, *, touch: bool = True) -> bool:
+        # Unit tests and offline helpers may not initialize MongoDB.
+        if _db is None:
+            return True
+        doc = await MusicDB.get_session(session_id)
+        if not doc or doc.get("username") != (username or "").lower().strip():
+            return False
+        if touch and time.time() - float(doc.get("last_seen") or 0) > 60:
+            await MusicDB.touch_session(session_id, username)
+        return True
+
+    @staticmethod
+    async def touch_session(session_id: str, username: str) -> None:
+        if not session_id:
+            return
+        now = time.time()
+        await _db.sessions.update_one(
+            {"session_id": session_id, "username": username.lower().strip()},
+            {"$set": {"last_seen": now}},
+        )
+
+    @staticmethod
+    async def delete_session(session_id: str) -> bool:
+        if not session_id:
+            return False
+        res = await _db.sessions.delete_one({"session_id": session_id})
+        return res.deleted_count > 0
+
+    @staticmethod
+    async def delete_user_sessions(username: str, *, except_session_id: str = "") -> int:
+        query: Dict[str, Any] = {"username": (username or "").lower().strip()}
+        if except_session_id:
+            query["session_id"] = {"$ne": except_session_id}
+        res = await _db.sessions.delete_many(query)
+        return int(res.deleted_count)
+
+    @staticmethod
+    async def list_user_sessions(username: str) -> List[Dict[str, Any]]:
+        cursor = _db.sessions.find(
+            {"username": (username or "").lower().strip()},
+            {"_id": 0},
+        ).sort("last_seen", -1)
+        return await cursor.to_list(100)
+
+    # --- User Profiles (web account preferences, avatars, identity) ---
+
+    @staticmethod
+    def _avatar_bucket() -> AsyncIOMotorGridFSBucket:
+        if _db is None:
+            raise RuntimeError("Database is not initialized")
+        return AsyncIOMotorGridFSBucket(_db, bucket_name="user_avatars")
+
+    @staticmethod
+    async def _delete_avatar_file(file_id: Optional[str]) -> None:
+        if not file_id:
+            return
+        try:
+            oid = ObjectId(str(file_id))
+        except (InvalidId, TypeError, ValueError):
+            return
+        try:
+            await MusicDB._avatar_bucket().delete(oid)
+        except Exception as exc:
+            LOGGER.debug(f"Could not remove old avatar {file_id}: {exc}")
+
+    @staticmethod
+    async def get_user_profile(username: str) -> Dict[str, Any]:
+        u = (username or "guest").lower().strip() or "guest"
+        doc = await _db.users.find_one({"username": u}, {"_id": 0}) or {}
+
+        # Backfill a stable identity for accounts created before profiles existed.
+        if doc and not doc.get("user_id"):
+            user_id = str(uuid.uuid4())
+            await _db.users.update_one({"username": u}, {"$set": {"user_id": user_id}})
+            doc["user_id"] = user_id
+
+        profile_doc = doc.get("profile") or {}
+        prefs_doc = doc.get("preferences") or {}
+        prefs: Dict[str, Any] = {}
+        for key, default in PROFILE_PREFERENCE_DEFAULTS.items():
+            value = prefs_doc.get(key, default)
+            if key == "streaming_quality" and value not in PROFILE_STREAM_QUALITY_MODES:
+                value = default
+            elif key == "replay_gain" or key == "autoplay":
+                value = bool(value)
+            elif key == "lyrics_default" and value not in ("artwork", "lyrics"):
+                value = default
+            elif key == "volume":
+                try:
+                    value = max(0.0, min(1.0, float(value)))
+                except (TypeError, ValueError):
+                    value = default
+            prefs[key] = value
+
+        avatar_id = str(profile_doc.get("avatar_file_id") or "")
+        avatar_ts = float(profile_doc.get("avatar_updated_at") or 0)
+        created_at = float(doc.get("created_at") or time.time())
+
+        return {
+            "user_id": str(doc.get("user_id") or ""),
+            "username": u,
+            "display_name": str(doc.get("display_name") or u),
+            "bio": str(profile_doc.get("bio") or ""),
+            "has_avatar": bool(avatar_id),
+            "avatar_file_id": avatar_id,
+            "avatar_updated_at": avatar_ts,
+            "avatar_url": f"/api/profile/avatar?v={avatar_id}" if avatar_id else "",
+            "created_at": created_at,
+            "preferences": prefs,
+        }
+
+    @staticmethod
+    async def update_user_profile(username: str, data: Dict[str, Any]) -> Dict[str, Any]:
+        u = (username or "guest").lower().strip() or "guest"
+        unexpected = PROFILE_FORBIDDEN_FIELDS.intersection(data.keys())
+        if unexpected:
+            raise ValueError(f"Profile fields cannot be updated: {', '.join(sorted(unexpected))}")
+
+        now = time.time()
+        changes: Dict[str, Any] = {}
+        if "display_name" in data:
+            name = str(data.get("display_name") or "").strip()[:60]
+            changes["display_name"] = name or u
+        if "bio" in data:
+            changes["profile.bio"] = str(data.get("bio") or "").strip()[:280]
+
+        raw_prefs = data.get("preferences")
+        if raw_prefs is not None:
+            if not isinstance(raw_prefs, dict):
+                raise ValueError("preferences must be an object")
+            for key, default in PROFILE_PREFERENCE_DEFAULTS.items():
+                if key not in raw_prefs:
+                    continue
+                value = raw_prefs[key]
+                if key == "streaming_quality":
+                    value = value if value in PROFILE_STREAM_QUALITY_MODES else default
+                elif key == "replay_gain" or key == "autoplay":
+                    value = bool(value)
+                elif key == "lyrics_default":
+                    value = value if value in ("artwork", "lyrics") else default
+                elif key == "volume":
+                    try:
+                        value = max(0.0, min(1.0, float(value)))
+                    except (TypeError, ValueError):
+                        value = default
+                changes[f"preferences.{key}"] = value
+
+        if not changes:
+            return await MusicDB.get_user_profile(u)
+
+        changes["updated_at"] = now
+        await _db.users.update_one(
+            {"username": u},
+            {
+                "$set": changes,
+                "$setOnInsert": {
+                    "user_id": str(uuid.uuid4()),
+                    "username": u,
+                    "created_at": now,
+                },
+            },
+            upsert=True,
+        )
+        return await MusicDB.get_user_profile(u)
+
+    @staticmethod
+    async def save_user_avatar(username: str, content: bytes, content_type: str = "image/png") -> Dict[str, Any]:
+        u = (username or "guest").lower().strip() or "guest"
+        previous = await MusicDB.get_user_profile(u)
+        now = time.time()
+        file_id = await MusicDB._avatar_bucket().upload_from_stream(
+            f"avatar-{u}-{int(now)}",
+            content,
+            metadata={
+                "username": u,
+                "kind": "profile_avatar",
+                "content_type": content_type,
+                "uploaded_at": now,
+            },
+        )
+        await _db.users.update_one(
+            {"username": u},
+            {
+                "$set": {
+                    "profile.avatar_file_id": str(file_id),
+                    "profile.avatar_content_type": content_type,
+                    "profile.avatar_updated_at": now,
+                    "updated_at": now,
+                },
+                "$setOnInsert": {
+                    "user_id": str(uuid.uuid4()),
+                    "username": u,
+                    "created_at": now,
+                },
+            },
+            upsert=True,
+        )
+        if previous.get("avatar_file_id") and previous["avatar_file_id"] != str(file_id):
+            await MusicDB._delete_avatar_file(previous["avatar_file_id"])
+        return await MusicDB.get_user_profile(u)
+
+    @staticmethod
+    async def delete_user_avatar(username: str) -> Dict[str, Any]:
+        u = (username or "guest").lower().strip() or "guest"
+        previous = await MusicDB.get_user_profile(u)
+        now = time.time()
+        await _db.users.update_one(
+            {"username": u},
+            {
+                "$set": {
+                    "profile.avatar_updated_at": now,
+                    "updated_at": now,
+                },
+                "$unset": {
+                    "profile.avatar_file_id": "",
+                    "profile.avatar_content_type": "",
+                },
+                "$setOnInsert": {
+                    "user_id": str(uuid.uuid4()),
+                    "username": u,
+                    "created_at": now,
+                },
+            },
+            upsert=True,
+        )
+        await MusicDB._delete_avatar_file(previous.get("avatar_file_id"))
+        return await MusicDB.get_user_profile(u)
+
+    @staticmethod
+    async def get_user_avatar(username: str) -> Optional[Dict[str, Any]]:
+        u = (username or "guest").lower().strip() or "guest"
+        profile = await MusicDB.get_user_profile(u)
+        file_id = profile.get("avatar_file_id")
+        if not file_id:
+            return None
+        try:
+            oid = ObjectId(str(file_id))
+        except (InvalidId, TypeError, ValueError):
+            return None
+        bucket = MusicDB._avatar_bucket()
+        files = await bucket.find({"_id": oid}).to_list(1)
+        if not files:
+            return None
+        grid_out = files[0]
+        stream = await bucket.open_download_stream(oid)
+        content = await stream.read()
+        metadata = grid_out.get("metadata") or {} if isinstance(grid_out, dict) else {}
+        return {
+            "content": content,
+            "content_type": str(metadata.get("content_type") or "image/png"),
+            "updated_at": profile.get("avatar_updated_at") or 0,
+        }
 
     # --- Smart Playlists ---
 
@@ -962,13 +1651,13 @@ class MusicDB:
         if smart_id == "smart-top-played":
             name = "Top 50 Most Played"
             comment = "Most streamed tracks across the library"
-            cursor = _db.tracks.find({"play_count": {"$gt": 0}}, {"_id": 0}).sort("play_count", -1).limit(50)
-            tracks = await cursor.to_list(50)
+            cursor = _db.tracks.find({"play_count": {"$gt": 0}}, {"_id": 0}).sort("play_count", -1).limit(250)
+            tracks = MusicDB._dedupe_docs(await cursor.to_list(250))[:50]
         elif smart_id == "smart-recently-added":
             name = "Recently Added"
-            comment = "Latest 50 tracks indexed into library"
-            cursor = _db.tracks.find({}, {"_id": 0}).sort("created_at", -1).limit(50)
-            tracks = await cursor.to_list(50)
+            comment = "Latest 50 songs added to library"
+            cursor = _db.tracks.find({}, {"_id": 0}).sort("created_at", -1).limit(250)
+            tracks = MusicDB._dedupe_docs(await cursor.to_list(250))[:50]
         elif smart_id == "smart-recently-played":
             name = "Recently Played"
             comment = f"Recently streamed tracks for {u}"
@@ -987,8 +1676,8 @@ class MusicDB:
         elif smart_id == "smart-random-100":
             name = "Random 100"
             comment = "Dynamic randomized 100-track mix"
-            pipeline = [{"$sample": {"size": 100}}, {"$project": {"_id": 0}}]
-            tracks = await _db.tracks.aggregate(pipeline).to_list(100)
+            pipeline = [{"$sample": {"size": 500}}, {"$project": {"_id": 0}}]
+            tracks = MusicDB._dedupe_docs(await _db.tracks.aggregate(pipeline).to_list(500))[:100]
         else:
             return None
 
@@ -1011,6 +1700,34 @@ class MusicDB:
     # --- API Tokens & Per-User Quotas ---
 
     @staticmethod
+    def _token_query(token_str: str) -> Dict[str, Any]:
+        clean = (token_str or "").strip()
+        return {"$or": [{"token": clean}, {"token_hash": hash_token(clean)}]}
+
+    @staticmethod
+    def _public_token(doc: Dict[str, Any]) -> Dict[str, Any]:
+        result = {
+            k: v for k, v in doc.items()
+            if k not in ("_id", "token_hash", "token_secret_enc")
+        }
+        raw = result.get("token") or ""
+        prefix = str(result.get("token_prefix") or (raw[:8] if raw else ""))
+        suffix = str(result.get("token_suffix") or (raw[-6:] if raw else ""))
+        result["id"] = str(result.get("id") or "")
+        result["token_prefix"] = prefix
+        result["masked"] = f"{prefix}...{suffix}" if suffix else f"{prefix}..."
+        result["is_personal"] = bool(result.get("is_personal", False))
+        result["salt_auth_ready"] = bool(
+            raw or doc.get("token_secret_enc")
+        )
+        if raw:
+            result["has_secret"] = True
+        else:
+            result.pop("token", None)
+            result["has_secret"] = False
+        return result
+
+    @staticmethod
     async def create_api_token(
         name: str,
         username: str = "admin",
@@ -1018,18 +1735,27 @@ class MusicDB:
         monthly_limit_gb: float = 0.0,
         expires_at: Optional[float] = None,
         is_admin: bool = False,
+        *,
+        personal: bool = False,
+        user_id: str = "",
     ) -> Dict[str, Any]:
         import secrets
         token_str = secrets.token_hex(16)
         now = time.time()
-        doc = {
-            "token": token_str,
+        doc: Dict[str, Any] = {
+            "id": str(uuid.uuid4()),
+            "token_hash": hash_token(token_str),
+            "token_prefix": token_str[:8],
+            "token_suffix": token_str[-6:],
+            "token_secret_enc": MusicDB.encrypt_subsonic_secret(token_str),
             "name": name.strip() or f"User-{token_str[:6]}",
             "username": username.lower().strip(),
+            "user_id": user_id or "",
             "daily_limit_gb": float(daily_limit_gb or 0.0),
             "monthly_limit_gb": float(monthly_limit_gb or 0.0),
             "expires_at": float(expires_at) if expires_at else None,
             "is_admin": bool(is_admin),
+            "is_personal": bool(personal),
             "is_active": True,
             "created_at": now,
             "updated_at": now,
@@ -1039,72 +1765,163 @@ class MusicDB:
                 "total_bytes": 0,
                 "last_daily_reset": now,
                 "last_monthly_reset": now,
+                "last_used_at": 0,
             },
         }
+        if not personal:
+            # Admin-created tokens remain visible/copyable in the access console.
+            doc["token"] = token_str
         await _db.api_tokens.insert_one(doc)
         doc.pop("_id", None)
         return doc
 
     @staticmethod
-    async def get_api_tokens() -> List[Dict[str, Any]]:
-        cursor = _db.api_tokens.find({}, {"_id": 0}).sort("created_at", -1)
-        return await cursor.to_list(200)
+    async def create_personal_token(
+        username: str,
+        name: str,
+        *,
+        expires_days: float = 0,
+        user_id: str = "",
+    ) -> Tuple[Dict[str, Any], str]:
+        import secrets
+        token_str = secrets.token_hex(24)
+        doc: Dict[str, Any] = {
+            "id": str(uuid.uuid4()),
+            "token_hash": hash_token(token_str),
+            "token_prefix": token_str[:8],
+            "token_suffix": token_str[-6:],
+            "token_secret_enc": MusicDB.encrypt_subsonic_secret(token_str),
+            "name": (name or "").strip() or f"Personal-{token_str[:6]}",
+            "username": (username or "").lower().strip(),
+            "user_id": user_id or "",
+            "daily_limit_gb": 0.0,
+            "monthly_limit_gb": 0.0,
+            "expires_at": time.time() + float(expires_days) * 86400 if expires_days and float(expires_days) > 0 else None,
+            "is_admin": False,
+            "is_personal": True,
+            "is_active": True,
+            "created_at": time.time(),
+            "updated_at": time.time(),
+            "usage": {
+                "daily_bytes": 0,
+                "monthly_bytes": 0,
+                "total_bytes": 0,
+                "last_daily_reset": time.time(),
+                "last_monthly_reset": time.time(),
+                "last_used_at": 0,
+            },
+        }
+        await _db.api_tokens.insert_one(doc)
+        doc.pop("_id", None)
+        return MusicDB._public_token(doc), token_str
+
+    @staticmethod
+    async def get_api_tokens(username: Optional[str] = None) -> List[Dict[str, Any]]:
+        query: Dict[str, Any] = {}
+        if username:
+            query["username"] = username.lower().strip()
+        cursor = _db.api_tokens.find(query, {"_id": 0, "token_hash": 0}).sort("created_at", -1)
+        docs = await cursor.to_list(200)
+        return [MusicDB._public_token(doc) for doc in docs]
 
     @staticmethod
     async def get_api_token(token_str: str) -> Optional[Dict[str, Any]]:
-        if not token_str:
+        if not token_str or not token_str.strip():
             return None
-        return await _db.api_tokens.find_one({"token": token_str.strip()}, {"_id": 0})
+        doc = await _db.api_tokens.find_one(
+            MusicDB._token_query(token_str), {"_id": 0, "token_hash": 0}
+        )
+        return MusicDB._public_token(doc) if doc else None
+
+    @staticmethod
+    async def get_token_auth_secrets(username: str) -> List[Dict[str, Any]]:
+        """Return usable Subsonic secrets for a user's active API tokens."""
+        cursor = _db.api_tokens.find(
+            {"username": username.lower().strip(), "is_active": True},
+            {"_id": 0, "token": 1, "token_secret_enc": 1, "expires_at": 1},
+        ).sort("created_at", -1)
+        docs = await cursor.to_list(100)
+        master = MusicDB.get_auth_master_secret()
+        now = time.time()
+        result: List[Dict[str, Any]] = []
+        for doc in docs:
+            expires_at = float(doc.get("expires_at") or 0)
+            if expires_at and expires_at <= now:
+                continue
+            candidates: List[str] = []
+            raw = str(doc.get("token") or "")
+            if raw:
+                candidates.append(raw)
+            encrypted = str(doc.get("token_secret_enc") or "")
+            if encrypted:
+                decrypted = decrypt_secret(encrypted, master)
+                if decrypted:
+                    candidates.append(decrypted)
+            for secret in dict.fromkeys(candidates):
+                result.append({"secret": secret, "expires_at": expires_at or None})
+        return result
 
     @staticmethod
     async def delete_api_token(token_str: str) -> bool:
-        res = await _db.api_tokens.delete_one({"token": token_str.strip()})
+        if not token_str or not token_str.strip():
+            return False
+        res = await _db.api_tokens.delete_one(MusicDB._token_query(token_str))
+        return res.deleted_count > 0
+
+    @staticmethod
+    async def delete_api_token_by_id(token_id: str, username: Optional[str] = None) -> bool:
+        if not token_id:
+            return False
+        query: Dict[str, Any] = {"id": token_id}
+        if username:
+            query["username"] = username.lower().strip()
+        res = await _db.api_tokens.delete_one(query)
         return res.deleted_count > 0
 
     @staticmethod
     async def update_api_token(token_str: str, updates: Dict[str, Any]) -> bool:
-        clean = {k: v for k, v in updates.items() if k not in ("_id", "token")}
+        clean = {k: v for k, v in updates.items() if k not in ("_id", "token", "token_hash", "id")}
         clean["updated_at"] = time.time()
-        res = await _db.api_tokens.update_one({"token": token_str.strip()}, {"$set": clean})
+        res = await _db.api_tokens.update_one(MusicDB._token_query(token_str), {"$set": clean})
         return res.matched_count > 0
 
     @staticmethod
     async def record_token_usage(token_str: str, bytes_streamed: int) -> None:
         if not token_str or bytes_streamed <= 0:
             return
-        now = time.time()
-        tok = await _db.api_tokens.find_one({"token": token_str})
+        tok = await MusicDB.get_api_token(token_str)
         if not tok:
             return
-
+        now = time.time()
         usage = tok.get("usage", {})
         last_daily = usage.get("last_daily_reset", 0)
         last_monthly = usage.get("last_monthly_reset", 0)
+        query = {"id": tok["id"]} if tok.get("id") else MusicDB._token_query(token_str)
 
         # Check day reset (86400s)
         if now - last_daily > 86400:
             await _db.api_tokens.update_one(
-                {"token": token_str},
+                query,
                 {"$set": {"usage.daily_bytes": 0, "usage.last_daily_reset": now}}
             )
 
         # Check month reset (30 days ~ 2592000s)
         if now - last_monthly > 2592000:
             await _db.api_tokens.update_one(
-                {"token": token_str},
+                query,
                 {"$set": {"usage.monthly_bytes": 0, "usage.last_monthly_reset": now}}
             )
 
         # Atomic increment across daily, monthly, and total bandwidth counters
         await _db.api_tokens.update_one(
-            {"token": token_str},
+            query,
             {
                 "$inc": {
                     "usage.daily_bytes": bytes_streamed,
                     "usage.monthly_bytes": bytes_streamed,
                     "usage.total_bytes": bytes_streamed,
                 },
-                "$set": {"last_active": now},
+                "$set": {"last_active": now, "usage.last_used_at": now},
             }
         )
 
@@ -1142,23 +1959,29 @@ class MusicDB:
     @staticmethod
     async def get_home_feed() -> Dict[str, Any]:
         """Aggregate data for the modern homepage."""
-        recently_added = await _db.tracks.find({}, {"_id": 0}).sort("created_at", -1).limit(12).to_list(12)
+        recently_added_docs = await _db.tracks.find({}, {"_id": 0}).sort("created_at", -1).limit(60).to_list(60)
+        recently_added = MusicDB._dedupe_docs(recently_added_docs)[:12]
         top_albums = await _db.albums.find({}, {"_id": 0}).sort("created_at", -1).limit(8).to_list(8)
-        for alb in top_albums:
-            alb["song_count"] = len(alb.get("tracks", []))
+        if top_albums:
+            album_counts = await MusicDB._unique_album_counts([alb["id"] for alb in top_albums])
+            for alb in top_albums:
+                alb["song_count"] = album_counts.get(alb["id"], 0)
 
         popular_artists = await _db.artists.find({}, {"_id": 0}).limit(8).to_list(8)
         for art in popular_artists:
             art["album_count"] = len(art.get("albums", []))
 
-        top_tracks = await _db.tracks.find({"play_count": {"$gt": 0}}, {"_id": 0}).sort("play_count", -1).limit(10).to_list(10)
+        top_track_docs = await _db.tracks.find({"play_count": {"$gt": 0}}, {"_id": 0}).sort("play_count", -1).limit(50).to_list(50)
+        top_tracks = MusicDB._dedupe_docs(top_track_docs)[:10]
         if not top_tracks:
-            top_tracks = await _db.tracks.find({}, {"_id": 0}).limit(10).to_list(10)
+            fallback_docs = await _db.tracks.find({}, {"_id": 0}).limit(50).to_list(50)
+            top_tracks = MusicDB._dedupe_docs(fallback_docs)[:10]
 
-        flac_showcase = await _db.tracks.find(
+        flac_docs = await _db.tracks.find(
             {"suffix": {"$regex": "^flac$", "$options": "i"}},
             {"_id": 0}
-        ).sort("updated_at", -1).limit(10).to_list(10)
+        ).sort("quality_score", -1).limit(50).to_list(50)
+        flac_showcase = MusicDB._dedupe_docs(flac_docs)[:10]
 
         stats = await MusicDB.get_stats()
 

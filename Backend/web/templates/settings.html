@@ -85,7 +85,8 @@
 
       <div>
         <label class="label-caps block mb-1.5">Subsonic Password</label>
-        <input type="password" id="setting-subsonic-pass" class="field px-3.5 py-2 text-xs" value="admin">
+        <input type="password" id="setting-subsonic-pass" class="field px-3.5 py-2 text-xs" placeholder="Leave blank to keep current">
+        <p class="text-[10px] text-zinc-500 mt-1">For personal accounts, use <a href="/profile#security" class="text-purple-300 hover:text-purple-200">Profile → Security</a> instead.</p>
       </div>
 
       <div>
@@ -108,6 +109,29 @@
         <i class="fa-solid fa-floppy-disk text-[10px]"></i>
         <span>Save Server Settings</span>
       </button>
+    </div>
+  </div>
+
+  <!-- Client Playback Preferences -->
+  <div class="glass-panel p-6 bg-zinc-900/40 space-y-4">
+    <div>
+      <h2 class="text-sm font-bold text-white uppercase tracking-wider text-purple-400">Playback Preferences</h2>
+      <p class="text-xs text-zinc-400 mt-0.5">Choose which uploaded quality this browser streams. The library still shows one entry per song.</p>
+    </div>
+
+    <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+      <div>
+        <label for="setting-stream-quality" class="label-caps block mb-1.5">Streaming Quality</label>
+        <select id="setting-stream-quality" class="field px-3.5 py-2 text-xs" onchange="saveStreamQuality()">
+          <option value="auto">Auto — best available (recommended)</option>
+          <option value="balanced">Balanced — around 256 kbps lossy</option>
+          <option value="data-saver">Data saver — lowest bitrate</option>
+          <option value="lossless">Lossless only — FLAC/ALAC/WAV</option>
+        </select>
+      </div>
+      <div class="flex items-end">
+        <p id="stream-quality-status" class="text-[11px] text-zinc-500">Saved for this profile. Open player tabs switch automatically.</p>
+      </div>
     </div>
   </div>
 
@@ -303,6 +327,21 @@ async function loadClients() {
   }
 }
 
+function loadStreamQuality() {
+  document.getElementById('setting-stream-quality').value = window.getStreamQualityMode();
+}
+
+function saveStreamQuality() {
+  window.setStreamQuality(document.getElementById('setting-stream-quality').value);
+  const status = document.getElementById('stream-quality-status');
+  if (status) status.textContent = 'Saved to your profile. Open player tabs switched automatically.';
+}
+
+document.addEventListener('tgmusic-quality-change', (event) => {
+  const select = document.getElementById('setting-stream-quality');
+  if (select) select.value = event.detail;
+});
+
 async function loadSettings() {
   try {
     const res = await fetch("/api/settings");
@@ -338,17 +377,18 @@ async function saveServerSettings() {
   const pass = document.getElementById("setting-subsonic-pass").value.trim();
   const base_url = document.getElementById("setting-base-url").value.trim();
   const chunk_size = parseInt(document.getElementById("setting-chunk-size").value);
+  const payload = {
+    subsonic_user: user,
+    base_url: base_url,
+    streaming_chunk_size_kb: chunk_size,
+  };
+  if (pass) payload.subsonic_pass = pass;
 
   try {
     await fetch("/api/settings", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        subsonic_user: user,
-        subsonic_pass: pass,
-        base_url: base_url,
-        streaming_chunk_size_kb: chunk_size,
-      }),
+      body: JSON.stringify(payload),
     });
     alert("Settings saved successfully!");
   } catch (e) {
@@ -459,6 +499,7 @@ document.addEventListener("DOMContentLoaded", () => {
   loadChannels();
   loadClients();
   loadSettings();
+  loadStreamQuality();
   pollScanStatus();
 });
 </script>

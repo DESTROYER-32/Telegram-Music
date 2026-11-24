@@ -593,6 +593,11 @@ html.light .lyric-line:hover {
   }
 }
 
+body.player-page .play-overlay-btn {
+  min-width: 45px;
+  min-height: 45px;
+}
+
 /* Touch devices: never hide playback affordances behind hover */
 @media (hover: none) {
   .play-overlay-btn {
