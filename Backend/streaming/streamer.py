@@ -2,13 +2,98 @@ import asyncio
 import math
 import random
 import re
-from typing import AsyncGenerator, Optional
+from typing import AsyncGenerator, Optional, Tuple
 from pyrogram import Client, raw
-from pyrogram.errors import AuthBytesInvalid, FloodWait
+from pyrogram.errors import (
+    AuthBytesInvalid,
+    AuthKeyDuplicated,
+    AuthKeyInvalid,
+    AuthKeyPermEmpty,
+    AuthKeyUnregistered,
+    AuthKeyUnsynchronized,
+    FileReferenceEmpty,
+    FileReferenceExpired,
+    FileReferenceInvalid,
+    FloodWait,
+    SessionExpired,
+    SessionRevoked,
+)
 from pyrogram.file_id import FileId
 from pyrogram.session import Auth, Session
 from Backend.logger import LOGGER
 from Backend.streaming.utils import LRUCache, repair_flac_metadata
+
+
+_AUTH_KEY_ERRORS = (
+    AuthKeyUnregistered,
+    AuthKeyInvalid,
+    AuthKeyDuplicated,
+    AuthKeyPermEmpty,
+    AuthKeyUnsynchronized,
+    SessionExpired,
+    SessionRevoked,
+)
+_FILE_REFERENCE_ERRORS = (FileReferenceExpired, FileReferenceEmpty, FileReferenceInvalid)
+_AUTH_ERROR_NAMES = {
+    "AUTH_KEY_UNREGISTERED", "AUTH_KEY_INVALID", "AUTH_KEY_DUPLICATED",
+    "AUTH_KEY_PERM_EMPTY", "AUTH_KEY_UNSYNCHRONIZED", "SESSION_EXPIRED", "SESSION_REVOKED",
+}
+_FILE_REFERENCE_NAMES = {"FILE_REFERENCE_EXPIRED", "FILE_REFERENCE_EMPTY", "FILE_REFERENCE_INVALID"}
+
+
+def _is_auth_key_error(exc: BaseException) -> bool:
+    """Typed RPC-name check; never treat an unrelated error containing "401" as auth failure."""
+    if isinstance(exc, _AUTH_KEY_ERRORS):
+        return True
+    name = str(getattr(exc, "NAME", "") or "").upper()
+    if name in _AUTH_ERROR_NAMES:
+        return True
+    code = getattr(exc, "CODE", None)
+    if code is None:
+        code = getattr(type(exc), "CODE", None)
+    return code == 401 and ("AUTH_KEY" in name or "SESSION" in name)
+
+
+def _is_file_reference_error(exc: BaseException) -> bool:
+    if isinstance(exc, _FILE_REFERENCE_ERRORS):
+        return True
+    return str(getattr(exc, "NAME", "") or "").upper() in _FILE_REFERENCE_NAMES
+
+
+def _int_setting(MusicDB, key: str, default: int, low: int, high: int) -> int:
+    """Read a cached setting defensively; malformed values fall back and stay clamped."""
+    try:
+        value = int(MusicDB.get_cached_setting(key, default))
+    except (TypeError, ValueError, OverflowError):
+        value = default
+    return max(low, min(high, value))
+
+
+async def _next_produced_chunk(q: asyncio.Queue, producer_done: asyncio.Event) -> Optional[bytes]:
+    """Never block forever: wake up when the producer finishes, even if the sentinel was lost."""
+    while True:
+        try:
+            return q.get_nowait()
+        except asyncio.QueueEmpty:
+            pass
+        if producer_done.is_set():
+            return None
+
+        getter = asyncio.ensure_future(q.get())
+        done_waiter = asyncio.ensure_future(producer_done.wait())
+        try:
+            done, _ = await asyncio.wait({getter, done_waiter}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in (getter, done_waiter):
+                if not task.done():
+                    task.cancel()
+        if getter in done:
+            return getter.result()
+        # Producer is done; drain anything that raced with its completion.
+        try:
+            return q.get_nowait()
+        except asyncio.QueueEmpty:
+            return None
 
 
 class AudioStreamer:
@@ -16,7 +101,7 @@ class AudioStreamer:
 
     def __init__(self, client: Client):
         self.client = client
-        self._file_cache = LRUCache(maxsize=5000, ttl=3600.0)
+        self._file_cache: LRUCache[Tuple[str, int, int], FileId] = LRUCache(maxsize=5000, ttl=3600.0)
         self._session_lock = asyncio.Lock()
 
     async def get_file_properties(
@@ -60,15 +145,17 @@ class AudioStreamer:
             test_mode = await active_client.storage.test_mode()
             current_dc = await active_client.storage.dc_id()
 
+            # Kurigram accepts these call shapes/attributes at runtime,
+            # but its shipped stubs describe an older Auth/Session API.
             if dc_id != current_dc:
-                auth_key = await Auth(active_client, dc_id, test_mode).create()
+                auth_key = await Auth(active_client, dc_id, test_mode).create()  # type: ignore[call-arg,arg-type]
             else:
                 auth_key = await active_client.storage.auth_key()
 
-            session = Session(active_client, dc_id, auth_key, test_mode, is_media=True)
-            session.no_updates = True
-            session.timeout = 30
-            session.sleep_threshold = 60
+            session = Session(active_client, dc_id, auth_key, test_mode, is_media=True)  # type: ignore[call-arg]
+            session.no_updates = True  # type: ignore[attr-defined]
+            session.timeout = 30  # type: ignore[attr-defined]
+            session.sleep_threshold = 60  # type: ignore[attr-defined]
             await session.start()
 
             if dc_id != current_dc:
@@ -117,8 +204,10 @@ class AudioStreamer:
             file_id = await self.get_file_properties(chat_id, message_id, client=self.client)
             session = await self._get_media_session(file_id.dc_id, client=self.client)
             location = self._get_location(file_id)
-            res = await asyncio.wait_for(
-                session.send(raw.functions.upload.GetFile(location=location, offset=0, limit=size)),
+            # Pass the timeout to Kurigram itself: cancelling an outer wait_for
+            # would abandon a pending result entry in session.results.
+            res = await session.send(
+                raw.functions.upload.GetFile(location=location, offset=0, limit=size),
                 timeout=12.0,
             )
             return getattr(res, "bytes", None)
@@ -151,6 +240,7 @@ class AudioStreamer:
 
         producer_task = None
         stop_event = asyncio.Event()
+        producer_done = asyncio.Event()
         bytes_sent = 0
         total_req_bytes = max(1, end_byte - start_byte + 1)
         dc_id = primary_fid.dc_id
@@ -174,12 +264,11 @@ class AudioStreamer:
             session = await self._get_media_session(file_id.dc_id, client=c_client)
             location = self._get_location(file_id)
 
-            chunk_size_kb = MusicDB.get_cached_setting("streaming_chunk_size_kb", 512)
-            clamped_kb = min(512, max(64, chunk_size_kb))
+            clamped_kb = _int_setting(MusicDB, "streaming_chunk_size_kb", 512, 64, 512)
             chunk_size = (clamped_kb * 1024 // 4096) * 4096
             if chunk_size == 0:
                 chunk_size = 524288
-            prefetch = max(1, MusicDB.get_cached_setting("prefetch_chunks", 4))
+            prefetch = _int_setting(MusicDB, "prefetch_chunks", 4, 1, 32)
 
             offset = (start_byte // chunk_size) * chunk_size
             first_cut = start_byte - offset
@@ -190,18 +279,20 @@ class AudioStreamer:
             q: asyncio.Queue = asyncio.Queue(maxsize=prefetch)
 
             async def fetch_chunk(off: int) -> Optional[bytes]:
-                nonlocal session, location, c_client, c_idx
+                nonlocal session, location, c_client, c_idx, dc_id
                 tries = 0
                 while tries < 5 and not stop_event.is_set():
                     try:
-                        res = await asyncio.wait_for(
-                            session.send(raw.functions.upload.GetFile(location=location, offset=off, limit=chunk_size)),
+                        # Kurigram owns the timeout so cancellation cannot orphan a result entry.
+                        res = await session.send(
+                            raw.functions.upload.GetFile(location=location, offset=off, limit=chunk_size),
                             timeout=15.0,
                         )
                         chunk_bytes = getattr(res, "bytes", None)
                         if chunk_bytes is not None:
-                            if client_failures.get(c_idx, 0) > 0:
-                                client_failures[c_idx] -= 1
+                            # A successful chunk recovers this client: reset instead of
+                            # decrementing once per attempt (which drifted downwards).
+                            client_failures[c_idx] = 0
                             return chunk_bytes
                         return None
                     except FloodWait as fw:
@@ -209,19 +300,25 @@ class AudioStreamer:
                         tries += 1
                         await asyncio.sleep(float(fw.value) + random.uniform(0.5, 1.5))
                     except Exception as e:
-                        err_str = str(e)
                         client_failures[c_idx] = client_failures.get(c_idx, 0) + 1
-                        if "AUTH_KEY_UNREGISTERED" in err_str or "auth_key" in err_str.lower() or "401" in err_str:
-                            LOGGER.warning("Auth key invalidated on DC %s. Evicting and re-authorizing media session...", file_id.dc_id)
+                        if _is_auth_key_error(e):
+                            LOGGER.warning("Auth key invalidated on DC %s. Evicting and re-authorizing media session...", dc_id)
                             async with self._session_lock:
-                                c_client.media_sessions.pop(file_id.dc_id, None)
+                                old_session = c_client.media_sessions.pop(dc_id, None)
+                            # Session.start() opens sockets and recv/ping tasks: always stop it.
+                            if old_session is not None:
+                                try:
+                                    await old_session.stop()
+                                except Exception as stop_err:
+                                    LOGGER.debug("Failed to stop stale media session on DC %s: %s", dc_id, stop_err)
                             await asyncio.sleep(0.5)
                             try:
-                                session = await self._get_media_session(file_id.dc_id, client=c_client)
+                                session = await self._get_media_session(dc_id, client=c_client)
                             except Exception as reauth_err:
                                 LOGGER.error("Re-authentication failed: %s", reauth_err)
-                        elif "FILE_REFERENCE" in err_str or "file_reference" in err_str.lower():
+                        elif _is_file_reference_error(e):
                             LOGGER.warning("File reference expired for chat=%s msg=%s on worker #%s. Refreshing...", chat_id, message_id, c_idx)
+                            refreshed_fid = None
                             try:
                                 # Purge all cached file_ids for this chat_id and message_id across all client tags
                                 stale_keys = [k for k in list(self._file_cache.keys()) if k[1] == int(chat_id) and k[2] == int(message_id)]
@@ -229,6 +326,7 @@ class AudioStreamer:
                                     self._file_cache.pop(k, None)
                                 refreshed_fid = await self.get_file_properties(chat_id, message_id, client=c_client)
                                 location = self._get_location(refreshed_fid)
+                                dc_id = refreshed_fid.dc_id
                             except Exception as ref_err:
                                 LOGGER.error("Failed to refresh file location: %s", ref_err)
 
@@ -238,8 +336,10 @@ class AudioStreamer:
                                 work_loads[c_idx] = max(0, work_loads.get(c_idx, 1) - 1)
                                 c_idx, c_client = 0, self.client
                                 work_loads[c_idx] = work_loads.get(c_idx, 0) + 1
-                                session = await self._get_media_session(primary_fid.dc_id, client=c_client)
-                                refreshed_fid = await self.get_file_properties(chat_id, message_id, client=c_client)
+                                if refreshed_fid is None:
+                                    refreshed_fid = await self.get_file_properties(chat_id, message_id, client=c_client)
+                                dc_id = refreshed_fid.dc_id
+                                session = await self._get_media_session(dc_id, client=c_client)
                                 location = self._get_location(refreshed_fid)
 
                         LOGGER.error("fetch_chunk error for chat=%s msg=%s offset=%s (try %s/5): %s", chat_id, message_id, off, tries + 1, e)
@@ -262,20 +362,19 @@ class AudioStreamer:
                             break
                         await q.put(chunk_bytes)
                 except asyncio.CancelledError:
-                    pass
+                    raise
                 except Exception as e:
                     LOGGER.error("Stream producer encountered error: %s", e)
                 finally:
-                    try:
-                        q.put_nowait(None)
-                    except (asyncio.QueueFull, Exception):
-                        pass
+                    # A sentinel put_nowait can be lost when the queue is full. The
+                    # event is unconditional and wakes a consumer blocked in get().
+                    producer_done.set()
 
             producer_task = asyncio.create_task(producer())
 
             current_part = 0
             while bytes_sent < total_req_bytes:
-                chunk = await q.get()
+                chunk = await _next_produced_chunk(q, producer_done)
                 if chunk is None:
                     if bytes_sent < total_req_bytes:
                         LOGGER.error("Stream truncated: served %s/%s bytes for chat=%s msg=%s", bytes_sent, total_req_bytes, chat_id, message_id)

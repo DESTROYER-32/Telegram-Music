@@ -55,10 +55,22 @@ def parse_filename_fallback(filename: str) -> Dict[str, Any]:
     }
 
 
+def _tag_as_text(val: Any) -> str:
+    """Normalise mutagen values (including MP4Freeform/NUL-terminated bytes) to text."""
+    if isinstance(val, (list, tuple)):
+        val = val[0] if val else None
+    if val is None:
+        return ""
+    raw = getattr(val, "data", val)  # mutagen.mp4.MP4Freeform
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        return bytes(raw).decode("utf-8", "replace").strip("\x00 ").strip()
+    return str(raw).strip()
+
+
 def parse_gain_db(val: Any) -> Optional[float]:
-    if not val:
+    s = _tag_as_text(val)
+    if not s:
         return None
-    s = str(val[0] if isinstance(val, (list, tuple)) else val).strip()
     m = re.search(r"([+-]?\d+(?:\.\d+)?)", s)
     if m:
         try:
@@ -69,13 +81,16 @@ def parse_gain_db(val: Any) -> Optional[float]:
 
 
 def parse_peak(val: Any) -> Optional[float]:
-    if not val:
+    s = _tag_as_text(val)
+    if not s:
         return None
-    s = str(val[0] if isinstance(val, (list, tuple)) else val).strip()
-    try:
-        return float(s)
-    except ValueError:
-        pass
+    # Accept plain floats and the optional " dB" suffix used by some taggers.
+    m = re.search(r"([+-]?\d+(?:\.\d+)?)\s*(?:dB)?", s, re.IGNORECASE)
+    if m:
+        try:
+            return float(m.group(1))
+        except ValueError:
+            pass
     return None
 
 
@@ -87,7 +102,9 @@ def parse_tags_from_buffer(data: bytes, filename: str = "") -> Dict[str, Any]:
         return {}
 
     bio = io.BytesIO(data)
-    audio = None
+    # Mutagen returns several incompatible tag types (ID3/FLAC/Ogg*/MP4/FileType).
+    audio: Any = None
+    flac_after_id3 = None
 
     try:
         if data.startswith(b"ID3"):
@@ -95,6 +112,16 @@ def parse_tags_from_buffer(data: bytes, filename: str = "") -> Dict[str, Any]:
                 audio = ID3(bio)
             except Exception:
                 pass
+            # Some taggers prepend ID3v2 to a FLAC file. Parse both tag sets:
+            # ID3 wins on conflicts, FLAC Vorbis comments fill the gaps.
+            if len(data) >= 10:
+                tag_size = ((data[6] & 0x7F) << 21) | ((data[7] & 0x7F) << 14) | ((data[8] & 0x7F) << 7) | (data[9] & 0x7F)
+                flac_start = 10 + tag_size + (10 if data[5] & 0x10 else 0)
+                if data[flac_start:flac_start + 4] == b"fLaC":
+                    try:
+                        flac_after_id3 = FLAC(io.BytesIO(data[flac_start:]))
+                    except Exception:
+                        pass
         elif data.startswith(b"fLaC"):
             try:
                 audio = FLAC(bio)
@@ -116,11 +143,15 @@ def parse_tags_from_buffer(data: bytes, filename: str = "") -> Dict[str, Any]:
                 pass
 
         if audio is None:
-            try:
-                bio.seek(0)
-                audio = mutagen.File(bio, filename=filename)
-            except Exception:
-                pass
+            if flac_after_id3 is not None:
+                # ID3 header was malformed but the FLAC payload is still usable.
+                audio, flac_after_id3 = flac_after_id3, None
+            else:
+                try:
+                    bio.seek(0)
+                    audio = mutagen.File(bio, filename=filename)
+                except Exception:
+                    pass
     except Exception as e:
         LOGGER.debug(f"Mutagen failed to parse buffer for {filename}: {e}")
         return {}
@@ -137,6 +168,51 @@ def parse_tags_from_buffer(data: bytes, filename: str = "") -> Dict[str, Any]:
     disc_number = None
     rg_gain = None
     rg_peak = None
+
+    def _apply_vorbis(source: Any) -> None:
+        """Fill missing fields from Vorbis comments (FLAC/Ogg/generic)."""
+        nonlocal title, artist, album, year, genre, track_number, disc_number, rg_gain, rg_peak
+        tags = getattr(source, "tags", source)
+        if not hasattr(tags, "get"):
+            return
+
+        def _first(key: str) -> Optional[str]:
+            val = tags.get(key)
+            if val:
+                return str(val[0] if isinstance(val, (list, tuple)) else val)
+            return None
+
+        title = title or _first("title")
+        artist = artist or _first("artist") or _first("albumartist") or _first("performer")
+        album = album or _first("album")
+        date_str = _first("date") or _first("year")
+        if date_str and year is None:
+            m = re.search(r"\b(19\d{2}|20\d{2})\b", date_str)
+            if m:
+                year = int(m.group(1))
+        genre = genre or _first("genre")
+        trck_str = _first("tracknumber")
+        if trck_str and track_number is None:
+            m_t = re.match(r"^(\d+)(?:/\d+)?$", trck_str)
+            if m_t:
+                try:
+                    track_number = int(m_t.group(1))
+                except ValueError:
+                    pass
+        disc_str = _first("discnumber")
+        if disc_str and disc_number is None:
+            m_d = re.match(r"^(\d+)(?:/\d+)?$", disc_str)
+            if m_d:
+                try:
+                    disc_number = int(m_d.group(1))
+                except ValueError:
+                    pass
+        vorbis_gain = _first("replaygain_track_gain") or _first("REPLAYGAIN_TRACK_GAIN")
+        if vorbis_gain and rg_gain is None:
+            rg_gain = parse_gain_db(vorbis_gain)
+        vorbis_peak = _first("replaygain_track_peak") or _first("REPLAYGAIN_TRACK_PEAK")
+        if vorbis_peak and rg_peak is None:
+            rg_peak = parse_peak(vorbis_peak)
 
     try:
         # 1. ID3 Tags
@@ -219,45 +295,11 @@ def parse_tags_from_buffer(data: bytes, filename: str = "") -> Dict[str, Any]:
 
         # 3. Vorbis / FLAC / generic mapping
         else:
-            tags = getattr(audio, "tags", audio)
-            if hasattr(tags, "get"):
-                def _first(key: str) -> Optional[str]:
-                    val = tags.get(key)
-                    if val:
-                        return str(val[0] if isinstance(val, (list, tuple)) else val)
-                    return None
+            _apply_vorbis(audio)
 
-                title = _first("title")
-                artist = _first("artist") or _first("albumartist") or _first("performer")
-                album = _first("album")
-                date_str = _first("date") or _first("year")
-                if date_str:
-                    m = re.search(r"\b(19\d{2}|20\d{2})\b", date_str)
-                    if m:
-                        year = int(m.group(1))
-                genre = _first("genre")
-                trck_str = _first("tracknumber")
-                if trck_str:
-                    m_t = re.match(r"^(\d+)(?:/\d+)?$", trck_str)
-                    if m_t:
-                        try:
-                            track_number = int(m_t.group(1))
-                        except ValueError:
-                            pass
-                disc_str = _first("discnumber")
-                if disc_str:
-                    m_d = re.match(r"^(\d+)(?:/\d+)?$", disc_str)
-                    if m_d:
-                        try:
-                            disc_number = int(m_d.group(1))
-                        except ValueError:
-                            pass
-                vorbis_gain = _first("replaygain_track_gain") or _first("REPLAYGAIN_TRACK_GAIN")
-                if vorbis_gain:
-                    rg_gain = parse_gain_db(vorbis_gain)
-                vorbis_peak = _first("replaygain_track_peak") or _first("REPLAYGAIN_TRACK_PEAK")
-                if vorbis_peak:
-                    rg_peak = parse_peak(vorbis_peak)
+        # FLAC streams with a leading ID3v2 tag: fill only fields ID3 did not set.
+        if flac_after_id3 is not None:
+            _apply_vorbis(flac_after_id3)
     except Exception as e:
         LOGGER.debug(f"Error parsing mutagen tags: {e}")
 
@@ -289,6 +331,9 @@ def extract_metadata_from_message(
 ) -> Optional[Dict[str, Any]]:
     media = getattr(message, "audio", None) or getattr(message, "document", None)
     if not media:
+        return None
+    chat = message.chat
+    if chat is None:
         return None
 
     filename = getattr(media, "file_name", "audio.mp3")
@@ -350,7 +395,7 @@ def extract_metadata_from_message(
         thumb_id = thumbs[0].file_id
 
     out_meta = {
-        "channel_id": message.chat.id,
+        "channel_id": chat.id,
         "message_id": message.id,
         "title": title,
         "artist_name": performer,

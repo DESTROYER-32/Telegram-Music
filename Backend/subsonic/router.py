@@ -1,5 +1,5 @@
 import hashlib
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple, cast
 from fastapi import APIRouter, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from Backend.config import Config
@@ -25,6 +25,23 @@ router = APIRouter(tags=["Subsonic API"])
 SUBSONIC_VERSION = "1.16.1"
 
 
+def _request_client_ip(request: Request) -> Optional[str]:
+    """Return the real peer IP, ignoring any client-supplied ``_client_ip``."""
+    try:
+        ip = extract_client_ip(request)
+    except Exception:
+        ip = None
+    if isinstance(ip, str) and ip.strip():
+        return ip.strip()
+    try:
+        peer = getattr(getattr(request, "client", None), "host", None)
+    except Exception:
+        peer = None
+    if isinstance(peer, str) and peer.strip():
+        return peer.strip()
+    return None
+
+
 async def get_params(request: Request) -> Dict[str, Any]:
     params = dict(request.query_params)
     if request.method in ("POST", "PUT"):
@@ -41,6 +58,12 @@ async def get_params(request: Request) -> Dict[str, Any]:
                     params.update(data)
         except Exception:
             pass
+    # Never let a query/body parameter override the transport-level IP used
+    # by auth rate limiting. Every authenticated endpoint goes through here.
+    params.pop("_client_ip", None)
+    client_ip = _request_client_ip(request)
+    if client_ip:
+        params["_client_ip"] = client_ip
     return params
 
 
@@ -75,8 +98,15 @@ def subsonic_error(code: int, message: str) -> JSONResponse:
     )
 
 
+def _auth_client_ip(params: dict, client_ip: Optional[str]) -> Optional[str]:
+    if client_ip is None:
+        client_ip = params.get("_client_ip")
+    return client_ip if isinstance(client_ip, str) and client_ip.strip() else None
+
+
 async def check_auth(params: dict, client_ip: Optional[str] = None) -> bool:
     from Backend.subsonic.auth import verify_api_key, verify_subsonic_auth_async
+    client_ip = _auth_client_ip(params, client_ip)
     api_key = params.get("apiKey")
     if api_key:
         return await verify_api_key(api_key, client_ip=client_ip)
@@ -87,6 +117,141 @@ async def check_auth(params: dict, client_ip: Optional[str] = None) -> bool:
         s=params.get("s"),
         client_ip=client_ip,
     )
+
+
+def _token_secret_from_password(p: Any) -> Optional[str]:
+    """Extract a raw API token when it is supplied as a Subsonic password."""
+    if not p:
+        return None
+    secret = str(p).strip()
+    if secret.startswith("enc:"):
+        try:
+            secret = bytes.fromhex(secret[4:]).decode("utf-8", errors="ignore")
+        except Exception:
+            return None
+    return secret or None
+
+
+async def authenticate_subsonic(
+    params: dict, client_ip: Optional[str] = None
+) -> Optional[Dict[str, Any]]:
+    """Authenticate a Subsonic request and return its *effective* identity.
+
+    ``username`` is derived from validated credentials, never from a client
+    supplied ``u`` when the request was authenticated with an API key/token.
+    ``is_admin`` comes from the token document for token authentication and
+    from the account role/configuration for password authentication.
+    """
+    from Backend.subsonic.auth import (
+        _USERS_CACHE,
+        cache_user,
+        get_api_token_identity,
+        get_effective_subsonic_creds,
+        verify_api_key,
+        verify_subsonic_auth_async,
+    )
+
+    client_ip = _auth_client_ip(params, client_ip)
+
+    api_key = params.get("apiKey")
+    if api_key:
+        if not await verify_api_key(api_key, client_ip=client_ip):
+            return None
+        tok: Optional[Dict[str, Any]] = await get_api_token_identity(api_key)
+        if not tok:
+            return None
+        owner = str(tok.get("username") or "").lower().strip()
+        if not owner:
+            return None
+        return {
+            "username": owner,
+            "is_admin": bool(tok.get("is_admin")),
+            "auth_method": "apiKey",
+            "token": tok,
+            "token_value": str(api_key).strip(),
+        }
+
+    u = params.get("u")
+    p, t, s = params.get("p"), params.get("t"), params.get("s")
+    if not await verify_subsonic_auth_async(u=u, p=p, t=t, s=s, client_ip=client_ip):
+        return None
+
+    u_clean = str(u or "").lower().strip()
+    token_value: Optional[str] = None
+    tok = None
+
+    # A personal token may be passed in the classic password field.
+    if p:
+        candidate = _token_secret_from_password(p)
+        if candidate:
+            tok = await get_api_token_identity(candidate)
+            if tok:
+                token_value = candidate
+
+    # Salted-token mode: find which of the user's tokens produced the hash.
+    if tok is None and t and s and u_clean:
+        from Backend.database.db import MusicDB
+        try:
+            entries = await MusicDB.get_token_auth_secrets(u_clean)
+        except Exception:
+            entries = []
+        for entry in entries or []:
+            secret = str(entry.get("secret") or "")
+            if not secret:
+                continue
+            expected = hashlib.md5((secret + str(s)).encode("utf-8")).hexdigest()
+            if str(t).lower() == expected.lower():
+                tok = await get_api_token_identity(secret)
+                if tok:
+                    token_value = secret
+                break
+
+    if tok and tok.get("username"):
+        owner = str(tok["username"]).lower().strip()
+        # The validator only accepts a matching (or absent) username here;
+        # re-check it so a mocked/partial validator cannot enable spoofing.
+        if u_clean and u_clean != owner:
+            return None
+        return {
+            "username": owner or u_clean,
+            "is_admin": bool(tok.get("is_admin")),
+            "auth_method": "token",
+            "token": tok,
+            "token_value": token_value,
+        }
+
+    if not u_clean:
+        return None
+
+    expected_user, _ = get_effective_subsonic_creds()
+    is_admin = u_clean == str(expected_user).lower().strip()
+    if not is_admin:
+        user_doc = _USERS_CACHE.get(u_clean)
+        if not user_doc:
+            from Backend.database.db import MusicDB
+            try:
+                user_doc = await MusicDB.get_user(u_clean)
+                if user_doc:
+                    cache_user(user_doc)
+            except Exception:
+                user_doc = None
+        is_admin = bool(user_doc and user_doc.get("adminRole"))
+    return {
+        "username": u_clean,
+        "is_admin": is_admin,
+        "auth_method": "password",
+    }
+
+
+async def _require_admin(
+    params: dict,
+) -> Tuple[Optional[Dict[str, Any]], Optional[JSONResponse]]:
+    identity = await authenticate_subsonic(params)
+    if not identity:
+        return None, subsonic_error(40, "Wrong username or password")
+    if not identity.get("is_admin"):
+        return None, subsonic_error(50, "Administrator privileges required")
+    return identity, None
 
 
 def get_param_list(params: Dict[str, Any], request: Request, key: str) -> List[str]:
@@ -171,6 +336,9 @@ async def ping(request: Request):
 @router.api_route("/rest/rest/getLicense", methods=["GET", "POST", "HEAD"])
 @router.api_route("/rest/rest/getLicense.view", methods=["GET", "POST", "HEAD"])
 async def get_license(request: Request):
+    params = await get_params(request)
+    if not await check_auth(params):
+        return subsonic_error(40, "Wrong username or password")
     return subsonic_response({
         "license": {
             "valid": True,
@@ -233,8 +401,9 @@ async def get_user(request: Request):
 @router.api_route("/rest/rest/getUsers.view", methods=["GET", "POST", "HEAD"])
 async def get_users(request: Request):
     params = await get_params(request)
-    if not await check_auth(params):
-        return subsonic_error(40, "Wrong username or password")
+    _, error = await _require_admin(params)
+    if error:
+        return error
     db_users = await MusicDB.get_users()
     user_map = {u["username"]: _format_user(u) for u in db_users}
     admin_key = Config.SUBSONIC_USER.lower()
@@ -259,8 +428,9 @@ async def get_users(request: Request):
 @router.api_route("/rest/rest/createUser.view", methods=["GET", "POST", "HEAD"])
 async def create_user(request: Request):
     params = await get_params(request)
-    if not await check_auth(params):
-        return subsonic_error(40, "Wrong username or password")
+    _, error = await _require_admin(params)
+    if error:
+        return error
     username = params.get("username")
     password = params.get("password")
     if not username or not password:
@@ -279,7 +449,10 @@ async def create_user(request: Request):
         "coverArtRole": True,
         "streamRole": True,
     }
-    await MusicDB.create_user(user_data)
+    try:
+        await MusicDB.create_user(user_data)
+    except ValueError as exc:
+        return subsonic_error(70, str(exc) or "User already exists")
     from Backend.subsonic.auth import cache_user
     created = await MusicDB.get_user(username)
     if created:
@@ -293,8 +466,9 @@ async def create_user(request: Request):
 @router.api_route("/rest/rest/updateUser.view", methods=["GET", "POST", "HEAD"])
 async def update_user(request: Request):
     params = await get_params(request)
-    if not await check_auth(params):
-        return subsonic_error(40, "Wrong username or password")
+    _, error = await _require_admin(params)
+    if error:
+        return error
     username = params.get("username")
     if not username:
         return subsonic_error(10, "Required parameter missing: username")
@@ -321,8 +495,9 @@ async def update_user(request: Request):
 @router.api_route("/rest/rest/deleteUser.view", methods=["GET", "POST", "HEAD"])
 async def delete_user(request: Request):
     params = await get_params(request)
-    if not await check_auth(params):
-        return subsonic_error(40, "Wrong username or password")
+    _, error = await _require_admin(params)
+    if error:
+        return error
     username = params.get("username")
     if not username:
         return subsonic_error(10, "Required parameter missing: username")
@@ -338,12 +513,21 @@ async def delete_user(request: Request):
 @router.api_route("/rest/rest/changePassword.view", methods=["GET", "POST", "HEAD"])
 async def change_password(request: Request):
     params = await get_params(request)
-    if not await check_auth(params):
+    identity = await authenticate_subsonic(params)
+    if not identity:
         return subsonic_error(40, "Wrong username or password")
-    username = params.get("username") or params.get("u")
+    effective_user = identity["username"]
+    # Token/apiKey clients cannot choose an identity via ``u``; fall back to
+    # the token owner instead of trusting the client-supplied username.
+    if identity.get("auth_method") == "apiKey":
+        username = params.get("username") or effective_user
+    else:
+        username = params.get("username") or params.get("u") or effective_user
     new_password = params.get("password")
     if not username or not new_password:
         return subsonic_error(10, "Required parameter missing: username or password")
+    if not identity.get("is_admin") and str(username).lower().strip() != effective_user:
+        return subsonic_error(50, "Administrator privileges required")
     await MusicDB.update_user(username, {"password": new_password})
     from Backend.subsonic.auth import cache_user
     user_doc = await MusicDB.get_user(username)
@@ -400,7 +584,7 @@ async def get_artists(request: Request):
         return subsonic_error(40, "Wrong username or password")
 
     artists_list = await MusicDB.get_artists()
-    index_map = {}
+    index_map: Dict[str, List[Dict[str, Any]]] = {}
     for art in artists_list:
         name = art.get("name", "Unknown")
         first_letter = name[0].upper() if name else "#"
@@ -508,7 +692,8 @@ async def get_album(request: Request):
 @router.api_route("/rest/rest/getAlbumList2.view", methods=["GET", "POST", "HEAD"])
 async def get_album_list(request: Request):
     params = await get_params(request)
-    if not await check_auth(params):
+    identity = await authenticate_subsonic(params)
+    if not identity:
         return subsonic_error(40, "Wrong username or password")
 
     size = safe_int(params.get("size", 500), 500)
@@ -517,7 +702,7 @@ async def get_album_list(request: Request):
     from_year = safe_int(params.get("fromYear", 0), 0) or None
     to_year = safe_int(params.get("toYear", 0), 0) or None
     genre = params.get("genre")
-    u = params.get("u", "admin")
+    u = identity["username"]
 
     albums = await MusicDB.get_album_list_by_type(
         list_type=list_type,
@@ -559,9 +744,10 @@ async def get_album_list(request: Request):
 @router.api_route("/rest/rest/getStarred2.view", methods=["GET", "POST", "HEAD"])
 async def get_starred(request: Request):
     params = await get_params(request)
-    if not await check_auth(params):
+    identity = await authenticate_subsonic(params)
+    if not identity:
         return subsonic_error(40, "Wrong username or password")
-    u = params.get("u", "admin")
+    u = identity["username"]
     data = await MusicDB.get_starred(u)
     sub_songs = [_format_song(s) for s in data["songs"]]
     sub_albums = [
@@ -600,9 +786,10 @@ async def get_starred(request: Request):
 @router.api_route("/rest/rest/star.view", methods=["GET", "POST", "HEAD"])
 async def star(request: Request):
     params = await get_params(request)
-    if not await check_auth(params):
+    identity = await authenticate_subsonic(params)
+    if not identity:
         return subsonic_error(40, "Wrong username or password")
-    u = params.get("u", "admin")
+    u = identity["username"]
     song_ids = get_param_list(params, request, "id")
     album_ids = get_param_list(params, request, "albumId")
     artist_ids = get_param_list(params, request, "artistId")
@@ -616,9 +803,10 @@ async def star(request: Request):
 @router.api_route("/rest/rest/unstar.view", methods=["GET", "POST", "HEAD"])
 async def unstar(request: Request):
     params = await get_params(request)
-    if not await check_auth(params):
+    identity = await authenticate_subsonic(params)
+    if not identity:
         return subsonic_error(40, "Wrong username or password")
-    u = params.get("u", "admin")
+    u = identity["username"]
     song_ids = get_param_list(params, request, "id")
     album_ids = get_param_list(params, request, "albumId")
     artist_ids = get_param_list(params, request, "artistId")
@@ -768,7 +956,10 @@ async def get_lyrics_by_song_id(request: Request):
             "line": lyrics_data["structured"],
         })
     elif lyrics_data.get("plain_lyrics"):
-        lines = [{"start": 0, "value": l} for l in lyrics_data["plain_lyrics"].splitlines() if l.strip()]
+        lines = [
+            {"start": 0, "value": line}
+            for line in lyrics_data["plain_lyrics"].splitlines() if line.strip()
+        ]
         structured_lyrics.append({
             "lang": "eng",
             "synced": False,
@@ -1051,9 +1242,10 @@ async def get_top_songs(request: Request):
 @router.api_route("/rest/rest/getPlaylists.view", methods=["GET", "POST", "HEAD"])
 async def get_playlists(request: Request):
     params = await get_params(request)
-    if not await check_auth(params):
+    identity = await authenticate_subsonic(params)
+    if not identity:
         return subsonic_error(40, "Wrong username or password")
-    u = params.get("u", "admin")
+    u = identity["username"]
     playlists = await MusicDB.get_playlists(owner=u)
 
     # Dynamic Smart Playlists
@@ -1186,9 +1378,10 @@ async def get_playlist(request: Request):
 @router.api_route("/rest/rest/createPlaylist.view", methods=["GET", "POST", "HEAD"])
 async def create_playlist(request: Request):
     params = await get_params(request)
-    if not await check_auth(params):
+    identity = await authenticate_subsonic(params)
+    if not identity:
         return subsonic_error(40, "Wrong username or password")
-    u = params.get("u", "admin")
+    u = identity["username"]
     name = params.get("name")
     playlist_id = params.get("playlistId")
     song_ids = get_param_list(params, request, "songId")
@@ -1319,8 +1512,20 @@ async def stream_song(
     range_header: Optional[str] = Header(None, alias="Range"),
 ):
     params = await get_params(request)
-    if not await check_auth(params):
+    identity = await authenticate_subsonic(params)
+    if not identity:
         raise HTTPException(status_code=403, detail="Authentication failed")
+
+    # Token-authenticated streams must honour daily/monthly quotas, just like
+    # the web streaming endpoint. Password streams have no token to account to.
+    token_value = identity.get("token_value")
+    if token_value:
+        access = await MusicDB.verify_token_access(token_value)
+        if not access.get("valid"):
+            reason = access.get("reason", "invalid_token")
+            if "limit_exceeded" in reason:
+                raise HTTPException(status_code=429, detail=f"Bandwidth quota exceeded: {reason}")
+            raise HTTPException(status_code=403, detail="Invalid or expired API token")
 
     track_id = params.get("id")
     if not track_id:
@@ -1336,7 +1541,7 @@ async def stream_song(
     file_size = track.get("size", 0)
     has_range = bool(range_header and file_size > 0)
     if file_size > 0:
-        start, end = parse_range_header(range_header, file_size)
+        start, end = parse_range_header(range_header or "", file_size)
         req_len = end - start + 1
     else:
         start, end = 0, 0
@@ -1375,8 +1580,12 @@ async def stream_song(
         range_start=start,
         range_end=end,
         total_size=file_size,
-        username=params.get("u", "anonymous"),
+        username=identity["username"],
     )
+
+    # Count the bytes this request is allowed to stream exactly once.
+    if token_value and req_len and req_len > 0:
+        await MusicDB.record_token_usage(token_value, req_len)
 
     generator = bot.streamer.stream_range(
         chat_id=track["channel_id"],
@@ -1390,7 +1599,7 @@ async def stream_song(
     return StreamingResponse(generator, status_code=status_code, headers=headers)
 
 
-_COVER_CACHE = LRUCache(maxsize=300, ttl=86400.0)
+_COVER_CACHE: LRUCache[str, bytes] = LRUCache(maxsize=300, ttl=86400.0)
 
 
 def cover_response(content: bytes, media_type: str = "image/jpeg") -> Response:
@@ -1425,7 +1634,8 @@ async def _download_thumb_from_track(track: dict) -> Optional[bytes]:
                 if thumbs and len(thumbs) > 0:
                     buf = await bot.StreamBot.download_media(thumbs[0], in_memory=True)
                     if buf:
-                        data = buf.getvalue() if hasattr(buf, "getvalue") else bytes(buf)
+                        # download_media returns bytes-like data at runtime; its stub says BinaryIO.
+                        data = buf.getvalue() if hasattr(buf, "getvalue") else bytes(cast(Any, buf))
                         if data and len(data) > 0:
                             _COVER_CACHE[cache_k] = data
                             return data
@@ -1438,7 +1648,8 @@ async def _download_thumb_from_track(track: dict) -> Optional[bytes]:
         try:
             buf = await bot.StreamBot.download_media(thumb_fid, in_memory=True)
             if buf:
-                data = buf.getvalue() if hasattr(buf, "getvalue") else bytes(buf)
+                # See note above: the stub's BinaryIO/list type is inaccurate.
+                data = buf.getvalue() if hasattr(buf, "getvalue") else bytes(cast(Any, buf))
                 if data and len(data) > 0:
                     _COVER_CACHE[cache_k] = data
                     return data
@@ -1453,6 +1664,8 @@ async def _download_thumb_from_track(track: dict) -> Optional[bytes]:
 @router.api_route("/rest/rest/getCoverArt.view", methods=["GET", "POST", "HEAD"])
 async def get_cover_art(request: Request):
     params = await get_params(request)
+    if not await check_auth(params):
+        return subsonic_error(40, "Wrong username or password")
     raw_id = params.get("id", "")
     target_id = raw_id.replace("tr-", "").replace("al-", "").replace("art-", "")
 

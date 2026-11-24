@@ -11,3 +11,4 @@ aiofiles>=24.1.0
 pillow>=10.0.0
 itsdangerous>=2.2.0
 python-multipart>=0.0.18
+cryptography>=42.0.0

@@ -72,7 +72,7 @@
                   <div class="flex items-center space-x-2">
                     <span>{{ t.masked }}</span>
                     {% if t.token %}
-                    <button onclick="copyToClipboard('{{ t.token }}', 'Token copied!')" class="text-zinc-500 hover:text-white" title="Copy Token">
+                    <button onclick="copyToClipboard({{ t.token|tojson|forceescape }}, 'Token copied!')" class="text-zinc-500 hover:text-white" title="Copy Token">
                       <i class="fa-regular fa-copy"></i>
                     </button>
                     {% else %}
@@ -106,7 +106,7 @@
                   {{ ((t.usage.total_bytes|default(0)) / (1024*1024*1024))|round(2) }} GB
                 </td>
                 <td class="py-3.5 px-4 text-center">
-                  <button onclick="deleteToken('{{ t.id }}')" class="text-zinc-500 hover:text-rose-400 transition text-xs" title="Revoke Token">
+                  <button onclick="deleteToken({{ t.id|tojson|forceescape }})" class="text-zinc-500 hover:text-rose-400 transition text-xs" title="Revoke Token">
                     <i class="fa-solid fa-trash"></i>
                   </button>
                 </td>
@@ -180,7 +180,7 @@
               <div class="text-[11px] text-zinc-400">{{ u.email|default('Listener') }}</div>
             </div>
           </div>
-          <button onclick="deleteUser('{{ u.username }}')" class="text-zinc-500 hover:text-rose-400 text-xs" title="Delete User">
+          <button onclick="deleteUser({{ u.username|tojson|forceescape }})" class="text-zinc-500 hover:text-rose-400 text-xs" title="Delete User">
             <i class="fa-solid fa-trash"></i>
           </button>
         </div>

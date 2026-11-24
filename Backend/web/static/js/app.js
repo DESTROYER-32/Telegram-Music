@@ -722,8 +722,8 @@ document.addEventListener("DOMContentLoaded", async () => {
       const res = await fetch(`/api/tracks/${encodeURIComponent(trackId)}/lyrics`);
       if (res.ok) {
         const data = await res.json();
-        currentLyrics = data;
-        renderLyrics(data);
+        currentLyrics = normalizeLyrics(data);
+        renderLyrics(currentLyrics);
       } else {
         setLyricsHtml('<div class="py-10 text-xs text-zinc-400">No synchronized lyrics found for this track.</div>');
       }
@@ -732,21 +732,51 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
   }
 
+  // The API returns OpenSubsonic-style { structured: [{ start(ms), value }] },
+  // while older clients used { lines: [{ time(s), text }], plain }.
+  function normalizeLyrics(data) {
+    const payload = data && typeof data === "object" ? data : {};
+    const structured = Array.isArray(payload.structured) ? payload.structured : [];
+    const legacyLines = Array.isArray(payload.lines) ? payload.lines : [];
+    const usesMillis = structured.length > 0;
+    const source = usesMillis ? structured : legacyLines;
+    const lines = source.map((item) => {
+      const entry = item && typeof item === "object" ? item : {};
+      const rawTime = Number(usesMillis ? entry.start : entry.time);
+      const safeTime = Number.isFinite(rawTime) && rawTime >= 0 ? rawTime : 0;
+      const text = String(entry.value ?? entry.text ?? "♪");
+      return { time: usesMillis ? safeTime / 1000 : safeTime, text };
+    });
+    const plain = typeof payload.plain_lyrics === "string" ? payload.plain_lyrics
+      : (typeof payload.plain === "string" ? payload.plain : "");
+    return {
+      synced: Boolean(payload.synced) || (usesMillis && lines.length > 0),
+      lines,
+      plain,
+    };
+  }
+
   function renderLyrics(lyricsData) {
-    if (lyricsData.synced && lyricsData.lines && lyricsData.lines.length) {
-      setLyricsHtml(lyricsData.lines
-        .map((l, idx) => `<div class="lyric-line" data-lyric-index="${idx}" onclick="seekToLyric(${l.time})">${escapeHtml(l.text || "♪")}</div>`)
+    const data = normalizeLyrics(lyricsData);
+    if (data.synced && data.lines.length) {
+      setLyricsHtml(data.lines
+        .map((l, idx) => {
+          const index = Number(idx);
+          const time = Number(l.time);
+          return `<div class="lyric-line" data-lyric-index="${index}" onclick="seekToLyric(${time})">${escapeHtml(l.text || "♪")}</div>`;
+        })
         .join(""));
-    } else if (lyricsData.plain) {
-      setLyricsHtml(`<div class="whitespace-pre-line text-sm leading-relaxed">${escapeHtml(lyricsData.plain)}</div>`);
+    } else if (data.plain) {
+      setLyricsHtml(`<div class="whitespace-pre-line text-sm leading-relaxed">${escapeHtml(data.plain)}</div>`);
     } else {
       setLyricsHtml('<div class="py-10 text-xs text-zinc-400">No lyrics available.</div>');
     }
   }
 
   window.seekToLyric = function(timeSec) {
-    if (audio && !isNaN(timeSec)) {
-      audio.currentTime = timeSec;
+    const time = Number(timeSec);
+    if (audio && Number.isFinite(time) && time >= 0) {
+      audio.currentTime = time;
       audio.play().catch(() => {});
     }
   };
@@ -767,8 +797,9 @@ document.addEventListener("DOMContentLoaded", async () => {
     const lines = currentLyrics.lines;
     let found = -1;
     for (let i = 0; i < lines.length; i++) {
-      if (lines[i].time <= currentTime) found = i;
-      else break;
+      const lineTime = Number(lines[i].time);
+      if (Number.isFinite(lineTime) && lineTime <= currentTime) found = i;
+      else if (Number.isFinite(lineTime)) break;
     }
     if (found < 0 || (found === activeLyricIdx && !force)) return;
 

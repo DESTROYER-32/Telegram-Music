@@ -1,13 +1,95 @@
 import asyncio
+import functools
+import hashlib
 import re
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 import urllib.parse
 import httpx
 from Backend.logger import LOGGER
 
 USER_AGENT = "TelegramMusicServer/1.0 (+https://github.com/Telegram-Music)"
 _API_SEMAPHORE = asyncio.Semaphore(3)
+# Per-key single-flight: identical in-flight lookups share one upstream request.
+_API_LOCKS: Dict[str, asyncio.Lock] = {}
+_API_LOCK_USERS: Dict[str, int] = {}
+
+
+def _arg(args: tuple, kwargs: dict, name: str, index: int) -> Any:
+    return kwargs.get(name, args[index] if len(args) > index else "")
+
+
+def _single_flight(key_func: Callable[..., str]):
+    """Coalesce concurrent calls with the same key, cleaning up idle locks."""
+    def decorator(func):
+        @functools.wraps(func)
+        async def wrapper(*args, **kwargs):
+            key = key_func(*args, **kwargs)
+            lock = _API_LOCKS.get(key)
+            if lock is None:
+                lock = _API_LOCKS[key] = asyncio.Lock()
+            _API_LOCK_USERS[key] = _API_LOCK_USERS.get(key, 0) + 1
+            try:
+                async with lock:
+                    return await func(*args, **kwargs)
+            finally:
+                users = _API_LOCK_USERS.get(key, 1) - 1
+                if users <= 0:
+                    _API_LOCK_USERS.pop(key, None)
+                    if _API_LOCKS.get(key) is lock:
+                        del _API_LOCKS[key]
+                else:
+                    _API_LOCK_USERS[key] = users
+        return wrapper
+    return decorator
+
+
+def _json_object(response: Any) -> Dict[str, Any]:
+    try:
+        data = response.json()
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _json_list(response: Any) -> List[Any]:
+    try:
+        data = response.json()
+    except Exception:
+        return []
+    return data if isinstance(data, list) else []
+
+
+def _lyrics_cache_key(artist: str, title: str) -> str:
+    """Delimiter-safe key: hash a separator-joined pair to avoid A_B/C collisions."""
+    payload = f"{(artist or '').strip().lower()}\x1f{(title or '').strip().lower()}"
+    return "lrclib:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
+
+
+def _legacy_lyrics_key(artist: str, title: str) -> str:
+    return f"{(artist or '').strip().lower()}_{(title or '').strip().lower()}"
+
+
+def _lyrics_key(*args, **kwargs) -> str:
+    return "lyrics:" + _lyrics_cache_key(_arg(args, kwargs, "artist", 0), _arg(args, kwargs, "title", 1))
+
+
+def _artist_key(*args, **kwargs) -> str:
+    return "artist:" + str(_arg(args, kwargs, "artist_name", 0) or "").strip().lower()
+
+
+def _album_key(*args, **kwargs) -> str:
+    return "album:" + "\x1f".join(
+        str(_arg(args, kwargs, name, idx) or "").strip().lower()
+        for name, idx in (("album_title", 0), ("artist_name", 1))
+    )
+
+
+def _artwork_key(*args, **kwargs) -> str:
+    return "artwork:" + "\x1f".join(
+        str(_arg(args, kwargs, name, idx) or "").strip().lower()
+        for name, idx in (("title", 0), ("artist", 1), ("album", 2))
+    )
 
 
 def parse_lrc_to_structured(synced_lrc: str) -> List[Dict[str, Any]]:
@@ -18,7 +100,7 @@ def parse_lrc_to_structured(synced_lrc: str) -> List[Dict[str, Any]]:
     if not synced_lrc:
         return []
 
-    lines = []
+    lines: List[Dict[str, Any]] = []
     # Match [mm:ss.xx] or [mm:ss.xxx]
     tag_regex = re.compile(r"\[(\d{1,2}):(\d{1,2}(?:\.\d{1,3})?)\]")
 
@@ -48,6 +130,7 @@ def parse_lrc_to_structured(synced_lrc: str) -> List[Dict[str, Any]]:
 
 class LyricsEngine:
     @staticmethod
+    @_single_flight(_lyrics_key)
     async def get_lyrics(
         artist: str,
         title: str,
@@ -64,8 +147,15 @@ class LyricsEngine:
         if not artist_clean or not title_clean or artist_clean.lower() == "unknown artist":
             return {"synced": False, "plain_lyrics": "", "synced_lyrics": "", "structured": []}
 
-        cache_key = f"{artist_clean.lower()}_{title_clean.lower()}"
+        cache_key = _lyrics_cache_key(artist_clean, title_clean)
         cached = await _db.lyrics.find_one({"_id": cache_key})
+        if not cached:
+            # Migrate legacy "_{title}" cache entries once; they are ambiguous.
+            legacy = await _db.lyrics.find_one({"_id": _legacy_lyrics_key(artist_clean, title_clean)})
+            if legacy:
+                migrated = {k: v for k, v in legacy.items() if k != "_id"}
+                await _db.lyrics.update_one({"_id": cache_key}, {"$set": migrated}, upsert=True)
+                cached = legacy
         if cached:
             has_lyrics = bool(cached.get("plain_lyrics") or cached.get("synced_lyrics"))
             if has_lyrics or (time.time() - cached.get("created_at", 0) < 86400):
@@ -89,7 +179,7 @@ class LyricsEngine:
 
                     resp = await client.get("https://lrclib.net/api/get", params=params)
                     if resp.status_code == 200:
-                        data = resp.json()
+                        data = _json_object(resp)
                     elif resp.status_code == 404:
                         # Fallback to search endpoint with proximity check
                         search_resp = await client.get(
@@ -97,13 +187,13 @@ class LyricsEngine:
                             params={"q": f"{title_clean} {artist_clean}"},
                         )
                         if search_resp.status_code == 200:
-                            results = search_resp.json()
-                            if results and isinstance(results, list):
-                                for candidate in results[:5]:
-                                    cand_title = (candidate.get("trackName") or candidate.get("name") or "").lower()
-                                    if title_clean.lower() in cand_title or cand_title in title_clean.lower():
-                                        data = candidate
-                                        break
+                            for candidate in _json_list(search_resp)[:5]:
+                                if not isinstance(candidate, dict):
+                                    continue
+                                cand_title = (candidate.get("trackName") or candidate.get("name") or "").lower()
+                                if title_clean.lower() in cand_title or cand_title in title_clean.lower():
+                                    data = candidate
+                                    break
         except Exception as e:
             LOGGER.debug(f"Lyrics lookup error for '{title_clean} - {artist_clean}': {e}")
 
@@ -112,7 +202,7 @@ class LyricsEngine:
         structured = []
         is_synced = False
 
-        if data:
+        if isinstance(data, dict) and data:
             synced_lrc = data.get("syncedLyrics") or ""
             plain_text = data.get("plainLyrics") or ""
 
@@ -145,6 +235,7 @@ class LyricsEngine:
 
 class MetadataEngine:
     @staticmethod
+    @_single_flight(_artist_key)
     async def get_artist_details(artist_name: str) -> Dict[str, Any]:
         """
         Enrich artist with biography, MusicBrainz ID, and high-res imagery.
@@ -204,8 +295,8 @@ class MetadataEngine:
                             params={"q": name, "limit": 1},
                         )
                         if dz_res.status_code == 200:
-                            dz_data = dz_res.json().get("data", [])
-                            if dz_data:
+                            dz_data = _json_object(dz_res).get("data", [])
+                            if isinstance(dz_data, list) and dz_data and isinstance(dz_data[0], dict):
                                 first_art = dz_data[0]
                                 image_small = first_art.get("picture_small") or ""
                                 image_med = first_art.get("picture_medium") or ""
@@ -221,8 +312,8 @@ class MetadataEngine:
                                 params={"term": name, "limit": 1},
                             )
                             if it_res.status_code == 200:
-                                it_results = it_res.json().get("results", [])
-                                if it_results:
+                                it_results = _json_object(it_res).get("results", [])
+                                if isinstance(it_results, list) and it_results and isinstance(it_results[0], dict):
                                     first_res = it_results[0]
                                     pic = first_res.get("artworkUrl600") or first_res.get("artworkUrl100", "").replace("100x100bb.jpg", "600x600bb.jpg")
                                     if pic:
@@ -237,15 +328,14 @@ class MetadataEngine:
                         wiki_title = urllib.parse.quote(name.replace(" ", "_"), safe="")
                         wiki_res = await client.get(f"https://en.wikipedia.org/api/rest_v1/page/summary/{wiki_title}")
                         if wiki_res.status_code == 200:
-                            wiki_data = wiki_res.json()
-                            bio = wiki_data.get("extract") or ""
+                            bio = _json_object(wiki_res).get("extract") or ""
                         elif wiki_res.status_code == 404:
                             # Try with (band) or (musician)
                             for suffix in ["_(band)", "_(musician)", "_(singer)"]:
                                 alt_title = urllib.parse.quote(f"{name.replace(' ', '_')}{suffix}", safe="")
                                 alt_res = await client.get(f"https://en.wikipedia.org/api/rest_v1/page/summary/{alt_title}")
                                 if alt_res.status_code == 200:
-                                    bio = alt_res.json().get("extract") or ""
+                                    bio = _json_object(alt_res).get("extract") or ""
                                     break
                     except Exception as e:
                         LOGGER.debug(f"Wikipedia summary lookup failed for {name}: {e}")
@@ -257,16 +347,17 @@ class MetadataEngine:
                             params={"query": f'artist:"{name}"', "fmt": "json", "limit": 1},
                         )
                         if mb_res.status_code == 200:
-                            mb_artists = mb_res.json().get("artists", [])
-                            if mb_artists:
+                            mb_artists = _json_object(mb_res).get("artists", [])
+                            if isinstance(mb_artists, list) and mb_artists and isinstance(mb_artists[0], dict):
                                 mbid = mb_artists[0].get("id") or ""
                     except Exception as e:
                         LOGGER.debug(f"MusicBrainz lookup failed for {name}: {e}")
         except Exception as e:
             LOGGER.warning(f"Error enriching artist {name}: {e}")
 
-        # Update cache in MongoDB
-        has_data = bool(bio or mbid or image_large or image_med or image_small)
+        # Only mark fully enriched when biography, identity and artwork arrived;
+        # partial results are cached but remain eligible for a later retry.
+        is_complete = bool(bio and mbid and (image_large or image_med or image_small))
         update_data = {
             "biography": bio,
             "musicbrainz_id": mbid,
@@ -275,9 +366,9 @@ class MetadataEngine:
             "medium_image_url": image_med,
             "large_image_url": image_large,
             "similar_artists": [],
-            "enriched": has_data,
-            "enriched_at": now if has_data else 0,
-            "enriched_failed_at": 0 if has_data else now,
+            "enriched": is_complete,
+            "enriched_at": now if is_complete else 0,
+            "enriched_failed_at": 0 if is_complete else now,
         }
         await _db.artists.update_one({"name": name}, {"$set": update_data})
 
@@ -292,6 +383,7 @@ class MetadataEngine:
         }
 
     @staticmethod
+    @_single_flight(_album_key)
     async def get_album_details(album_title: str, artist_name: str) -> Dict[str, Any]:
         """
         Enrich album with notes, release year, genre, and high-res cover art.
@@ -363,9 +455,9 @@ class MetadataEngine:
                             params={"q": dz_query, "limit": 1},
                         )
                         if dz_res.status_code == 200:
-                            dz_data = dz_res.json().get("data", [])
-                            if dz_data:
-                                first_alb = dz_data[0].get("album", dz_data[0]) if "album" in dz_data[0] else dz_data[0]
+                            dz_data = _json_object(dz_res).get("data", [])
+                            if isinstance(dz_data, list) and dz_data and isinstance(dz_data[0], dict):
+                                first_alb = dz_data[0].get("album", dz_data[0]) if isinstance(dz_data[0].get("album"), dict) else dz_data[0]
                                 image_small = first_alb.get("cover_small") or ""
                                 image_med = first_alb.get("cover_medium") or ""
                                 image_large = first_alb.get("cover_xl") or first_alb.get("cover_big") or ""
@@ -382,8 +474,8 @@ class MetadataEngine:
                                 params={"term": it_term, "entity": "album", "limit": 1},
                             )
                             if it_res.status_code == 200:
-                                results = it_res.json().get("results", [])
-                                if results:
+                                results = _json_object(it_res).get("results", [])
+                                if isinstance(results, list) and results and isinstance(results[0], dict):
                                     art100 = results[0].get("artworkUrl100", "")
                                     if art100:
                                         image_large = art100.replace("100x100bb.jpg", "600x600bb.jpg")
@@ -398,16 +490,16 @@ class MetadataEngine:
                             params={"query": f'release:"{title}" AND artist:"{artist}"', "fmt": "json", "limit": 1},
                         )
                         if mb_res.status_code == 200:
-                            releases = mb_res.json().get("releases", [])
-                            if releases:
+                            releases = _json_object(mb_res).get("releases", [])
+                            if isinstance(releases, list) and releases and isinstance(releases[0], dict):
                                 mbid = releases[0].get("id") or ""
                     except Exception as e:
                         LOGGER.debug(f"MusicBrainz release lookup failed for {title}: {e}")
         except Exception as e:
             LOGGER.warning(f"Error enriching album {title}: {e}")
 
-        # Update cache in MongoDB
-        has_data = bool(notes or mbid or image_large or image_med or image_small)
+        # Partial results stay cacheable but are not marked permanently complete.
+        is_complete = bool(notes and mbid and (image_large or image_med or image_small))
         update_data = {
             "notes": notes,
             "musicbrainz_id": mbid,
@@ -415,9 +507,9 @@ class MetadataEngine:
             "small_image_url": image_small,
             "medium_image_url": image_med,
             "large_image_url": image_large,
-            "enriched": has_data,
-            "enriched_at": now if has_data else 0,
-            "enriched_failed_at": 0 if has_data else now,
+            "enriched": is_complete,
+            "enriched_at": now if is_complete else 0,
+            "enriched_failed_at": 0 if is_complete else now,
         }
         await _db.albums.update_one({"title": title, "artist_name": artist}, {"$set": update_data})
 
@@ -431,6 +523,7 @@ class MetadataEngine:
         }
 
     @staticmethod
+    @_single_flight(_artwork_key)
     async def get_track_artwork(title: str, artist: str, album: str = "") -> Optional[str]:
         """
         Search high-resolution artwork for a track using Deezer and iTunes.
@@ -452,9 +545,9 @@ class MetadataEngine:
                             params={"q": query, "limit": 1},
                         )
                         if dz_res.status_code == 200:
-                            data = dz_res.json().get("data", [])
-                            if data:
-                                alb = data[0].get("album", {})
+                            data = _json_object(dz_res).get("data", [])
+                            if isinstance(data, list) and data and isinstance(data[0], dict):
+                                alb = data[0].get("album") or {}
                                 url = alb.get("cover_xl") or alb.get("cover_big") or alb.get("cover_medium")
                                 if url:
                                     return url
@@ -468,8 +561,8 @@ class MetadataEngine:
                             params={"term": query, "entity": "song", "limit": 1},
                         )
                         if it_res.status_code == 200:
-                            results = it_res.json().get("results", [])
-                            if results:
+                            results = _json_object(it_res).get("results", [])
+                            if isinstance(results, list) and results and isinstance(results[0], dict):
                                 art100 = results[0].get("artworkUrl100", "")
                                 if art100:
                                     return art100.replace("100x100bb.jpg", "600x600bb.jpg").replace("100x100bb.png", "600x600bb.png")
@@ -484,8 +577,8 @@ class MetadataEngine:
                                 params={"q": f'artist:"{clean_artist}" album:"{album}"', "limit": 1},
                             )
                             if dz_alb.status_code == 200:
-                                a_data = dz_alb.json().get("data", [])
-                                if a_data:
+                                a_data = _json_object(dz_alb).get("data", [])
+                                if isinstance(a_data, list) and a_data and isinstance(a_data[0], dict):
                                     url = a_data[0].get("cover_xl") or a_data[0].get("cover_big")
                                     if url:
                                         return url
@@ -500,8 +593,8 @@ class MetadataEngine:
                                 params={"q": clean_artist, "limit": 1},
                             )
                             if dz_art.status_code == 200:
-                                art_data = dz_art.json().get("data", [])
-                                if art_data:
+                                art_data = _json_object(dz_art).get("data", [])
+                                if isinstance(art_data, list) and art_data and isinstance(art_data[0], dict):
                                     url = art_data[0].get("picture_xl") or art_data[0].get("picture_big")
                                     if url:
                                         return url

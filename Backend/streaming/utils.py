@@ -2,7 +2,7 @@ from collections import OrderedDict
 import mimetypes
 import re
 import time
-from typing import Any, Dict, Generic, Optional, Tuple, TypeVar
+from typing import Any, Dict, Generic, List, Optional, Tuple, TypeVar
 import urllib.parse
 from fastapi import HTTPException
 
@@ -17,6 +17,8 @@ mimetypes.add_type("audio/wav", ".wav")
 K = TypeVar("K")
 V = TypeVar("V")
 
+_MISSING = object()
+
 
 class LRUCache(Generic[K, V]):
     """Bounded in-memory LRU cache with optional TTL."""
@@ -26,21 +28,39 @@ class LRUCache(Generic[K, V]):
         self._data: OrderedDict = OrderedDict()
         self._timestamps: Dict[Any, float] = {}
 
-    def get(self, key: Any, default: Any = None) -> Any:
+    def _purge_expired(self, key: Any = _MISSING) -> None:
+        """Drop expired entries (one key or all of them)."""
+        if not self.ttl:
+            return
+        now = time.time()
+        if key is _MISSING:
+            expired = [k for k, ts in self._timestamps.items() if now - ts > self.ttl]
+        else:
+            ts = self._timestamps.get(key)
+            expired = [key] if ts is not None and now - ts > self.ttl else []
+        for k in expired:
+            self._data.pop(k, None)
+            self._timestamps.pop(k, None)
+
+    def _lookup(self, key: Any, default: Any, touch: bool) -> Any:
+        self._purge_expired(key)
         if key not in self._data:
             return default
-        if self.ttl and (time.time() - self._timestamps.get(key, 0) > self.ttl):
-            self.pop(key, None)
-            return default
-        self._data.move_to_end(key)
+        if touch:
+            self._data.move_to_end(key)
         return self._data[key]
 
+    def get(self, key: Any, default: Any = None) -> Any:
+        val = self._lookup(key, _MISSING, touch=True)
+        return default if val is _MISSING else val
+
     def __contains__(self, key: Any) -> bool:
-        return self.get(key) is not None
+        # Membership must be non-mutating: it only validates TTL, never recency.
+        return self._lookup(key, _MISSING, touch=False) is not _MISSING
 
     def __getitem__(self, key: Any) -> Any:
-        val = self.get(key)
-        if val is None:
+        val = self._lookup(key, _MISSING, touch=True)
+        if val is _MISSING:
             raise KeyError(key)
         return val
 
@@ -64,7 +84,13 @@ class LRUCache(Generic[K, V]):
         self._data.clear()
         self._timestamps.clear()
 
+    def keys(self) -> List[K]:
+        """Return the live keys, dropping expired entries first."""
+        self._purge_expired()
+        return list(self._data.keys())
+
     def __len__(self) -> int:
+        self._purge_expired()
         return len(self._data)
 
 
@@ -80,7 +106,11 @@ def parse_range_header(range_header: str, file_size: int) -> Tuple[int, int]:
         # If multi-range, handle first range per RFC 7233
         if "," in val:
             val = val.split(",")[0].strip()
+        # Exactly one hyphen is required: bytes=start-end, bytes=start- or bytes=-length.
+        # "bytes=0-100-200" and similar malformed values must be rejected with 416.
         parts = val.split("-")
+        if len(parts) != 2:
+            raise ValueError("Malformed byte range")
         p0 = parts[0].strip()
         p1 = parts[1].strip()
         if p0 == "":
@@ -217,7 +247,7 @@ def repair_flac_metadata(chunk: bytes) -> bytes:
         body_end = pos + 4 + length
         if body_end > n:
             break
-        if btype == 6 and _picture_block_invalid(buf[pos + 4:body_end]):
+        if btype == 6 and _picture_block_invalid(bytes(buf[pos + 4:body_end])):
             buf[pos] = (hdr & 0x80) | 1
             changed = True
         pos = body_end
@@ -232,11 +262,10 @@ def safe_content_disposition(filename: str, disposition_type: str = "inline") ->
     Ensures the ascii fallback contains only latin-1 printable characters without quotes,
     and provides a UTF-8 percent-encoded filename* for non-ASCII Unicode characters.
     """
-    clean_name = filename or "audio.mp3"
-    # Remove problematic characters like quotes, backslashes, control characters
-    ascii_clean = re.sub(r'[\r\n"\\]', '', clean_name)
+    # Strip quotes, backslashes and every C0/DEL control character (including NUL).
+    clean_name = re.sub(r'[\x00-\x1f\x7f"\\]', "", filename or "audio.mp3")
     # Strip any non-ASCII characters for the legacy filename parameter
-    ascii_fallback = ascii_clean.encode("ascii", "ignore").decode("ascii").strip()
+    ascii_fallback = clean_name.encode("ascii", "ignore").decode("ascii").strip()
     if not ascii_fallback:
         ascii_fallback = "audio.mp3"
 

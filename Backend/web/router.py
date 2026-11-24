@@ -1,4 +1,5 @@
 import io
+import math
 import os
 import time
 from typing import Any, Dict, Optional
@@ -27,7 +28,6 @@ from Backend.streaming.analytics import (
     extract_client_ip,
 )
 from Backend.streaming.utils import (
-    guess_audio_mime,
     normalize_audio_mime,
     parse_range_header,
     safe_content_disposition,
@@ -49,6 +49,16 @@ def is_admin(request: Request) -> bool:
 
 def session_username(request: Request) -> str:
     return (request.session.get("username") or "guest").lower().strip() or "guest"
+
+
+def _allowed_cors_origin(request: Request) -> Optional[str]:
+    """Echo an Origin only when it is explicitly trusted for credentialed CORS."""
+    origin = request.headers.get("origin")
+    if not origin:
+        return None
+    normalized = origin.strip().rstrip("/").lower()
+    trusted = {str(item).strip().rstrip("/").lower() for item in Config.ALLOWED_ORIGINS}
+    return origin if normalized in trusted else None
 
 
 def current_session_id(request: Request) -> str:
@@ -156,9 +166,13 @@ async def is_admin_request(request: Request) -> bool:
         token = request.query_params.get("token")
 
     if token:
-        tok_doc = await MusicDB.get_api_token(token)
-        if tok_doc and tok_doc.get("is_active", True) and tok_doc.get("is_admin"):
-            return True
+        # verify_token_access enforces expiry and bandwidth quotas for admin
+        # tokens too; get_api_token alone only proved the token existed.
+        result = await MusicDB.verify_token_access(token)
+        if result.get("valid"):
+            tok_doc = result.get("token") or await MusicDB.get_api_token(token)
+            if tok_doc and tok_doc.get("is_admin"):
+                return True
 
     return False
 
@@ -252,21 +266,30 @@ async def login_post(
     if env_user_match and not local_password_claimed and safe_str_compare(clean_password, expected_pass):
         if db_user and db_user.get("password"):
             await MusicDB.migrate_user_password(db_user["username"], clean_password)
-            fresh_user = await MusicDB.get_user(db_user["username"])
-            if fresh_user:
-                cache_user(fresh_user)
+            migrated_user = await MusicDB.get_user(db_user["username"])
+            if migrated_user:
+                cache_user(migrated_user)
         record_auth_success(client_ip)
         await _start_web_session(request, clean_username, is_admin_user=True, auth_method="environment")
         return RedirectResponse(url="/", status_code=302)
 
-    # API tokens can also be used as a one-factor web login password.
-    tok = await MusicDB.get_api_token(clean_password or clean_username)
-    if tok and tok.get("is_active", True):
+    # API tokens can also be used as a one-factor web login password, but only
+    # for their own account and only while they are active and unexpired.
+    token_value = clean_password or clean_username
+    tok = await MusicDB.get_api_token(token_value)
+    token_owner = str(tok.get("username") or "").strip().lower() if tok else ""
+    token_usable = bool(tok and tok.get("is_active", True) and token_owner == clean_username.lower())
+    if tok and token_usable and tok.get("expires_at"):
+        try:
+            token_usable = time.time() < float(tok["expires_at"])
+        except (TypeError, ValueError):
+            token_usable = False
+    if token_usable and tok:
         record_auth_success(client_ip)
         token_is_admin = bool(tok.get("is_admin", False))
         await _start_web_session(
             request,
-            tok.get("username", tok.get("name", "token_user")),
+            token_owner,
             is_admin_user=token_is_admin,
             auth_method="token",
         )
@@ -920,7 +943,7 @@ async def api_stream_audio(
     file_size = track.get("size", 0)
     has_range = bool(range_header and file_size > 0)
     if file_size > 0:
-        start, end = parse_range_header(range_header, file_size)
+        start, end = parse_range_header(range_header or "", file_size)
         req_len = end - start + 1
     else:
         start, end = 0, 0
@@ -929,18 +952,19 @@ async def api_stream_audio(
     mime = normalize_audio_mime(track.get("file_name", "audio.mp3"), track.get("mime_type"))
     file_name = track.get("file_name", "audio.mp3")
 
-    origin = request.headers.get("origin")
+    allowed_origin = _allowed_cors_origin(request)
     headers = {
         "Accept-Ranges": "bytes",
         "Content-Type": mime,
-        "Access-Control-Allow-Origin": origin if origin else "*",
-        "Access-Control-Allow-Credentials": "true" if origin else "false",
         "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
         "Access-Control-Allow-Headers": "Range, Content-Type, Accept, Authorization, X-API-Token",
         "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges",
         "Content-Disposition": safe_content_disposition(file_name, "inline"),
         "Cache-Control": "public, max-age=3600",
     }
+    if allowed_origin:
+        headers["Access-Control-Allow-Origin"] = allowed_origin
+        headers["Access-Control-Allow-Credentials"] = "true"
     if req_len is not None:
         headers["Content-Length"] = str(req_len)
     if has_range:
@@ -991,17 +1015,16 @@ async def api_stream_audio(
 
 @stream_api_router.options("/api/stream/{track_id}")
 async def options_stream_audio(request: Request, track_id: str):
-    origin = request.headers.get("origin")
-    return Response(
-        status_code=200,
-        headers={
-            "Access-Control-Allow-Origin": origin if origin else "*",
-            "Access-Control-Allow-Credentials": "true" if origin else "false",
-            "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
-            "Access-Control-Allow-Headers": "Range, Content-Type, Accept, Authorization, X-API-Token",
-            "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges",
-        },
-    )
+    headers = {
+        "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+        "Access-Control-Allow-Headers": "Range, Content-Type, Accept, Authorization, X-API-Token",
+        "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges",
+    }
+    allowed_origin = _allowed_cors_origin(request)
+    if allowed_origin:
+        headers["Access-Control-Allow-Origin"] = allowed_origin
+        headers["Access-Control-Allow-Credentials"] = "true"
+    return Response(status_code=200, headers=headers)
 
 
 # --- Live Stream Monitor & Telemetry Endpoints ---
@@ -1074,6 +1097,17 @@ async def api_get_home():
 
 # --- Playlists Endpoints (Ported for Web Player) ---
 
+async def _require_playlist_access(request: Request, playlist_id: str) -> Dict[str, Any]:
+    """Only the owner (or an admin) may read or change a playlist."""
+    pl = await MusicDB.get_playlist(playlist_id)
+    if not pl:
+        raise HTTPException(status_code=404, detail="Playlist not found")
+    owner = str(pl.get("owner") or "").strip().lower()
+    if owner == session_username(request) or is_admin(request):
+        return pl
+    raise HTTPException(status_code=403, detail="You do not have permission to access this playlist")
+
+
 @api_router.get("/api/playlists")
 async def api_get_playlists(request: Request):
     user = request.session.get("username", "admin")
@@ -1111,10 +1145,8 @@ async def api_get_smart_playlist(smart_id: str, request: Request):
 
 
 @api_router.get("/api/playlists/{playlist_id}")
-async def api_get_playlist_detail(playlist_id: str):
-    pl = await MusicDB.get_playlist(playlist_id)
-    if not pl:
-        raise HTTPException(status_code=404, detail="Playlist not found")
+async def api_get_playlist_detail(playlist_id: str, request: Request):
+    pl = await _require_playlist_access(request, playlist_id)
     track_ids = pl.get("tracks", [])
     tracks = await MusicDB.get_tracks_by_ids(track_ids)
     pl["track_list"] = tracks
@@ -1123,6 +1155,7 @@ async def api_get_playlist_detail(playlist_id: str):
 
 @api_router.put("/api/playlists/{playlist_id}")
 async def api_update_playlist(playlist_id: str, request: Request):
+    await _require_playlist_access(request, playlist_id)
     try:
         data = await request.json()
     except Exception:
@@ -1140,6 +1173,7 @@ async def api_update_playlist(playlist_id: str, request: Request):
 
 @api_router.post("/api/playlists/{playlist_id}/tracks")
 async def api_add_playlist_tracks(playlist_id: str, request: Request):
+    await _require_playlist_access(request, playlist_id)
     try:
         data = await request.json()
     except Exception:
@@ -1154,7 +1188,8 @@ async def api_add_playlist_tracks(playlist_id: str, request: Request):
 
 
 @api_router.delete("/api/playlists/{playlist_id}/tracks/{track_index}")
-async def api_remove_playlist_track(playlist_id: str, track_index: int):
+async def api_remove_playlist_track(playlist_id: str, track_index: int, request: Request):
+    await _require_playlist_access(request, playlist_id)
     ok = await MusicDB.update_playlist(playlist_id=playlist_id, song_indices_to_remove=[track_index])
     if not ok:
         raise HTTPException(status_code=404, detail="Playlist not found")
@@ -1162,7 +1197,8 @@ async def api_remove_playlist_track(playlist_id: str, track_index: int):
 
 
 @api_router.delete("/api/playlists/{playlist_id}")
-async def api_delete_playlist(playlist_id: str):
+async def api_delete_playlist(playlist_id: str, request: Request):
+    await _require_playlist_access(request, playlist_id)
     ok = await MusicDB.delete_playlist(playlist_id)
     if not ok:
         raise HTTPException(status_code=404, detail="Playlist not found")
@@ -1217,6 +1253,16 @@ async def api_unstar_item(request: Request):
 
 # --- API Tokens & Quota Management ---
 
+def _token_number(value: Any, field: str) -> float:
+    try:
+        number = float(value if value not in (None, "") else 0)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail=f"Invalid {field}")
+    if not math.isfinite(number) or number < 0:
+        raise HTTPException(status_code=400, detail=f"Invalid {field}")
+    return number
+
+
 @admin_api_router.get("/api/tokens")
 async def api_list_tokens():
     return await MusicDB.get_api_tokens()
@@ -1233,17 +1279,18 @@ async def api_create_token(request: Request):
     if not name:
         raise HTTPException(status_code=400, detail="Token name is required")
 
-    expires_days = data.get("expires_days")
-    expires_at = None
-    if expires_days and float(expires_days) > 0:
-        import time
-        expires_at = time.time() + (float(expires_days) * 86400)
+    expires_days = _token_number(data.get("expires_days"), "expiration")
+    daily_limit_gb = _token_number(data.get("daily_limit_gb"), "daily limit")
+    monthly_limit_gb = _token_number(data.get("monthly_limit_gb"), "monthly limit")
+    if expires_days > 3650:
+        raise HTTPException(status_code=400, detail="Expiration must be between 0 and 3650 days")
 
+    expires_at = time.time() + (expires_days * 86400) if expires_days > 0 else None
     token_doc = await MusicDB.create_api_token(
         name=name,
         username=data.get("username", "admin"),
-        daily_limit_gb=float(data.get("daily_limit_gb", 0)),
-        monthly_limit_gb=float(data.get("monthly_limit_gb", 0)),
+        daily_limit_gb=daily_limit_gb,
+        monthly_limit_gb=monthly_limit_gb,
         expires_at=expires_at,
         is_admin=bool(data.get("is_admin", False)),
     )
@@ -1285,7 +1332,10 @@ async def api_create_user(request: Request):
     if not username or not password:
         raise HTTPException(status_code=400, detail="Username and password are required")
 
-    created = await MusicDB.create_user(data)
+    try:
+        created = await MusicDB.create_user(data)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc) or "Username already exists")
     from Backend.subsonic.auth import cache_user
     user_doc = await MusicDB.get_user(created)
     if user_doc:

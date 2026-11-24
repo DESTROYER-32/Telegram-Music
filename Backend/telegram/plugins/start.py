@@ -1,7 +1,7 @@
 import asyncio
-from typing import Optional
+import html
+from typing import Any, Optional
 from pyrogram import Client, enums, filters
-from pyrogram.handlers import CallbackQueryHandler, MessageHandler
 from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from Backend.config import Config
 from Backend.database.db import MusicDB
@@ -15,6 +15,20 @@ def is_owner(user_id: Optional[int]) -> bool:
         LOGGER.warning("OWNER_ID is not configured in config.env! Rejecting bot interaction.")
         return False
     return user_id == Config.OWNER_ID
+
+
+def is_token_allowed(user_id: Optional[int]) -> bool:
+    """Only the owner and explicitly configured Telegram user IDs may mint tokens."""
+    if user_id is None:
+        return False
+    if user_id in Config.TOKEN_ALLOWED_USERS:
+        return True
+    return is_owner(user_id)
+
+
+def html_escape(value: Any) -> str:
+    """Escape dynamic text embedded in Telegram HTML messages."""
+    return html.escape("" if value is None else str(value), quote=False)
 
 
 def get_base_url():
@@ -122,13 +136,18 @@ async def direct_audio_upload_handler(client: Client, message: Message):
         data = extract_metadata_from_message(message) or {}
         base_url = get_base_url()
         stream_link = f"{base_url}/api/stream/{track_id}"
+        # Track metadata is user-controlled: escape it before using HTML parse mode.
+        title = html_escape(data.get("title"))
+        artist = html_escape(data.get("artist_name"))
+        album = html_escape(data.get("album_name"))
+        suffix = html_escape(data.get("suffix") or "").upper()
         await wait_msg.edit_text(
             f"✅ <b>Track Indexed Successfully!</b>\n\n"
-            f"🎵 <b>Title:</b> {data.get('title')}\n"
-            f"👤 <b>Artist:</b> {data.get('artist_name')}\n"
-            f"💿 <b>Album:</b> {data.get('album_name')}\n"
-            f"📦 <b>Format:</b> {data.get('suffix', '').upper()} ({(data.get('size', 0) / (1024*1024)):.2f} MB)\n\n"
-            f"▶️ <a href='{stream_link}'>Direct Stream Link</a>",
+            f"🎵 <b>Title:</b> {title}\n"
+            f"👤 <b>Artist:</b> {artist}\n"
+            f"💿 <b>Album:</b> {album}\n"
+            f"📦 <b>Format:</b> {suffix} ({(data.get('size', 0) / (1024*1024)):.2f} MB)\n\n"
+            f"▶️ <a href='{html_escape(stream_link)}'>Direct Stream Link</a>",
             parse_mode=enums.ParseMode.HTML,
             disable_web_page_preview=True,
         )
@@ -141,6 +160,10 @@ async def callback_query_handler(client: Client, query: CallbackQuery):
     user_id = query.from_user.id if query.from_user else None
     if not is_owner(user_id):
         await query.answer("Access Denied", show_alert=True)
+        return
+    if query.message is None:
+        # Inline callbacks have no message to edit; only bot-chat keyboards are supported.
+        await query.answer("This action is only available from the bot chat.", show_alert=True)
         return
 
     data = query.data
@@ -179,7 +202,7 @@ async def callback_query_handler(client: Client, query: CallbackQuery):
             "📱 <b>Subsonic / OpenSubsonic Setup Guide:</b>\n\n"
             "Connect mobile apps like <b>Symfonium</b>, <b>Amperfy</b>, or desktop <b>Feishin</b>:\n\n"
             f"1. <b>Server URL:</b> <code>{base_url}/rest</code>\n"
-            f"2. <b>Username:</b> <code>{Config.SUBSONIC_USER}</code>\n"
+            f"2. <b>Username:</b> <code>{html_escape(Config.SUBSONIC_USER)}</code>\n"
             "3. <b>Password:</b> <i>(Configured in your server settings / config.env)</i>\n\n"
             "Supports offline caching, bit-perfect FLAC streaming, and instant seeking!"
         )
@@ -263,45 +286,56 @@ async def clear_db_command_handler(client: Client, message: Message):
 @Client.on_message(filters.command(["token", "subscribe", "myplan"]) & filters.private, group=10)
 async def user_token_handler(client: Client, message: Message):
     user = message.from_user
-    user_id = user.id if user else 0
-    username = (user.username or f"tg_{user_id}").lower()
-    first_name = (user.first_name or "Listener")
-
-    LOGGER.info(f"Received /token or /subscribe from user: {user_id} (@{username})")
-
-    # Fetch existing tokens for this username or create a new personal token
-    tokens = await MusicDB.get_api_tokens()
-    user_tok = next((t for t in tokens if t.get("username") == username), None)
-
-    if not user_tok:
-        user_tok = await MusicDB.create_api_token(
-            name=f"{first_name}'s Token",
-            username=username,
-            daily_limit_gb=10.0,
-            monthly_limit_gb=100.0,
-            expires_at=None,
-            is_admin=is_owner(user_id),
+    user_id = user.id if user else None
+    if not user or not is_token_allowed(user_id):
+        LOGGER.warning(f"Unauthorized /token attempt from user: {user_id}")
+        return await message.reply_text(
+            "⛔ <b>Not authorised:</b> token requests are limited to the bot owner and approved users.",
+            parse_mode=enums.ParseMode.HTML,
         )
 
-    base_url = get_base_url()
-    token_val = user_tok["token"]
-    usage = user_tok.get("usage", {})
-    daily_mb = (usage.get("daily_bytes", 0)) / (1024 * 1024)
-    daily_limit = user_tok.get("daily_limit_gb", 10.0)
+    username = (user.username or f"tg_{user_id}").lower()
+    first_name = user.first_name or "Listener"
+    LOGGER.info(f"Issuing a new personal token for user: {user_id} (@{username})")
+
+    # Never reuse or disclose an existing token: a matching username is not
+    # proof of ownership and admin-created tokens may carry raw secrets.
+    # create_personal_token always mints a fresh non-admin token, so elevated
+    # privileges are never granted to non-owner users.
+    issued = await MusicDB.create_personal_token(
+        username,
+        f"{first_name}'s Token",
+        user_id=str(user_id),
+    )
+    if isinstance(issued, tuple):
+        user_tok, token_val = issued
+    else:
+        user_tok, token_val = issued or {}, (issued or {}).get("token", "")
+    usage = user_tok.get("usage") or {}
+    daily_mb = (usage.get("daily_bytes", 0) or 0) / (1024 * 1024)
+    daily_limit = user_tok.get("daily_limit_gb", 0.0) or 0.0
+    quota = f"{daily_mb:.1f} MB / {daily_limit} GB" if daily_limit > 0 else "Unlimited"
+
+    safe_first_name = html_escape(first_name)
+    safe_username = html_escape(username)
+    safe_token = html_escape(token_val)
+    base_url = html_escape(get_base_url())
 
     text = (
         f"🎧 <b>Your Telegram Music Access Pass</b>\n\n"
-        f"👤 <b>Listener:</b> {first_name} (<code>@{username}</code>)\n"
-        f"🔑 <b>API Token:</b> <code>{token_val}</code>\n"
-        f"📊 <b>Daily Bandwidth Quota:</b> <code>{daily_mb:.1f} MB / {daily_limit} GB</code>\n\n"
+        f"👤 <b>Listener:</b> {safe_first_name} (<code>@{safe_username}</code>)\n"
+        f"🔑 <b>API Token:</b> <code>{safe_token}</code>\n"
+        f"📊 <b>Daily Bandwidth Quota:</b> <code>{quota}</code>\n\n"
         f"🌐 <b>Web Player Access:</b>\n"
-        f"<a href='{base_url}/player?token={token_val}'>{base_url}/player?token={token_val}</a>\n\n"
+        f"<a href='{base_url}/player?token={safe_token}'>{base_url}/player?token={safe_token}</a>\n\n"
         f"📱 <b>Subsonic App Connect:</b>\n"
         f"• <b>Server:</b> <code>{base_url}/rest</code>\n"
-        f"• <b>Username:</b> <code>{Config.SUBSONIC_USER}</code>\n"
-        f"• <b>Token Auth:</b> <code>{token_val}</code>"
+        f"• <b>Username:</b> <code>{html_escape(Config.SUBSONIC_USER)}</code>\n"
+        f"• <b>Token Auth:</b> <code>{safe_token}</code>"
     )
 
+    # The command is private-only and reply_text sends the secret solely to
+    # the requester's private chat with this bot.
     await message.reply_text(
         text,
         parse_mode=enums.ParseMode.HTML,
@@ -310,11 +344,9 @@ async def user_token_handler(client: Client, message: Message):
 
 
 def register_bot_handlers(bot: Client):
-    bot.add_handler(MessageHandler(start_handler, filters.command(["start", "help"]) & filters.private))
-    bot.add_handler(MessageHandler(stats_handler, filters.command("stats") & filters.private))
-    bot.add_handler(MessageHandler(scan_command_handler, filters.command("scan") & filters.private))
-    bot.add_handler(MessageHandler(clear_db_command_handler, filters.command(["cleardb", "clear_database"]) & filters.private))
-    bot.add_handler(MessageHandler(user_token_handler, filters.command(["token", "subscribe", "myplan"]) & filters.private))
-    bot.add_handler(MessageHandler(direct_audio_upload_handler, filters.private & (filters.audio | filters.document)))
-    bot.add_handler(CallbackQueryHandler(callback_query_handler))
-    LOGGER.info("Registered all Telegram Bot commands directly on client.")
+    """Deprecated no-op: handlers are registered by @Client.on_message decorators.
+
+    Calling add_handler here would register every command a second time.
+    Kept only for backwards compatibility with external imports.
+    """
+    return None

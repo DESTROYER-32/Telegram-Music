@@ -1,3 +1,4 @@
+from typing import Optional
 from pyrogram import Client
 from Backend.config import Config
 from Backend.logger import LOGGER
@@ -15,7 +16,9 @@ StreamBot = Client(
     in_memory=True,
 )
 
-streamer: AudioStreamer = None
+# Module-level alias used by the web and Subsonic routers (``import
+# Backend.telegram.bot as bot`` -> ``bot.streamer``).
+streamer: Optional[AudioStreamer] = None
 
 
 async def init_bot():
@@ -25,3 +28,6 @@ async def init_bot():
     me = await StreamBot.get_me()
     LOGGER.info(f"Bot started as @{me.username} (ID: {me.id})")
     streamer = AudioStreamer(StreamBot)
+    # The scanner looks up the streamer on the client object; without this
+    # assignment metadata sniffing never fetches an initial media chunk.
+    StreamBot.streamer = streamer

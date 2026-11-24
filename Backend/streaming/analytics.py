@@ -1,9 +1,11 @@
 import asyncio
+import ipaddress
 import time
 from collections import deque
-from typing import Any, Deque, Dict, List, Optional
+from typing import Any, Deque, Dict, List, Optional, Set
 import uuid
 
+from Backend.config import Config
 from Backend.logger import LOGGER
 
 # Active streams mapped by unique stream_id
@@ -12,10 +14,13 @@ ACTIVE_STREAMS: Dict[str, Dict[str, Any]] = {}
 # Recent completed or disconnected streams buffer
 RECENT_STREAMS: Deque[Dict[str, Any]] = deque(maxlen=50)
 
-# Stale stream threshold in seconds
-STALE_THRESHOLD_SECONDS = 90
+# Stale stream threshold in seconds. Large/slow streams can legitimately go
+# without a chunk for several minutes; 90s used to finalise active streams.
+STALE_THRESHOLD_SECONDS = 600
 
 _CLEANER_TASK: Optional[asyncio.Task] = None
+# Strong references to fire-and-forget history writes (the loop alone is not enough).
+_HISTORY_TASKS: Set[asyncio.Task] = set()
 
 # Known Subsonic & Music Player signatures
 _APP_MAP = [
@@ -63,17 +68,29 @@ _DEVICE_MAP = [
 
 
 def extract_client_ip(request) -> str:
-    """Extract real client IP behind reverse proxies (Cloudflare, Caddy, Nginx)."""
-    if not request:
+    """Extract the client IP, trusting forwarding headers only from known proxies."""
+    if request is None:
         return "127.0.0.1"
-    for h in ("cf-connecting-ip", "x-real-ip"):
-        val = request.headers.get(h)
+    peer = request.client.host if request.client else "127.0.0.1"
+    headers = getattr(request, "headers", {}) or {}
+    if peer not in Config.TRUSTED_PROXY_IPS:
+        return peer
+
+    candidates: List[str] = []
+    for header in ("cf-connecting-ip", "x-real-ip"):
+        val = headers.get(header)
         if val:
-            return val.strip()
-    xff = request.headers.get("x-forwarded-for")
+            candidates.extend(part.strip() for part in str(val).split(","))
+    xff = headers.get("x-forwarded-for")
     if xff:
-        return xff.split(",")[0].strip()
-    return request.client.host if request.client else "127.0.0.1"
+        candidates.extend(part.strip() for part in str(xff).split(","))
+    for candidate in candidates:
+        # X-Forwarded-For is a chain: the first valid address is the client.
+        try:
+            return str(ipaddress.ip_address(candidate))
+        except ValueError:
+            continue
+    return peer
 
 
 def detect_client_app(user_agent: str = "", query_client: str = "") -> str:
@@ -218,7 +235,9 @@ class StreamMonitor:
         if has_listened and session.get("track_id"):
             try:
                 loop = asyncio.get_running_loop()
-                loop.create_task(StreamMonitor._persist_history(clean_entry))
+                task = loop.create_task(StreamMonitor._persist_history(clean_entry))
+                _HISTORY_TASKS.add(task)
+                task.add_done_callback(_HISTORY_TASKS.discard)
             except Exception as e:
                 LOGGER.debug(f"Could not dispatch history persistence: {e}")
 

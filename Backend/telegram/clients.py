@@ -6,6 +6,8 @@ from Backend.config import Config
 from Backend.logger import LOGGER
 from Backend.telegram.bot import StreamBot
 
+DEFAULT_MAX_HELPER_BOTS = 32
+
 # Registry of bot clients: index 0 is always the primary StreamBot
 multi_clients: Dict[int, Client] = {}
 work_loads: Dict[int, int] = {}
@@ -15,6 +17,36 @@ client_tokens: Dict[int, str] = {}
 
 _rr_counter: int = 0
 _pool_lock = asyncio.Lock()
+
+
+def _normalize_tokens(tokens: Any) -> List[str]:
+    """Validate, de-duplicate and bound the configured helper bot tokens."""
+    if not isinstance(tokens, (list, tuple)):
+        LOGGER.warning("Ignoring invalid multi_tokens configuration (expected a list of strings)")
+        return []
+
+    try:
+        configured = int(getattr(Config, "MAX_HELPER_BOTS", DEFAULT_MAX_HELPER_BOTS))
+    except (TypeError, ValueError):
+        configured = DEFAULT_MAX_HELPER_BOTS
+    max_clients = max(1, min(DEFAULT_MAX_HELPER_BOTS, configured))
+
+    primary_token = (Config.BOT_TOKEN or "").strip()
+    cleaned: List[str] = []
+    seen = set()
+    for token in tokens:
+        if not isinstance(token, str):
+            LOGGER.warning("Ignoring non-string helper bot token in multi_tokens")
+            continue
+        token = token.strip()
+        if not token or token in seen or token == primary_token:
+            continue
+        seen.add(token)
+        cleaned.append(token)
+        if len(cleaned) >= max_clients:
+            LOGGER.warning(f"multi_tokens capped at {max_clients} helper bots")
+            break
+    return cleaned
 
 
 async def start_client(client_id: int, token: str) -> Optional[Client]:
@@ -91,7 +123,7 @@ async def initialize_clients(extra_tokens: Optional[List[str]] = None) -> None:
         except Exception:
             tokens = []
 
-    clean_tokens = [t.strip() for t in tokens if t and t.strip()]
+    clean_tokens = _normalize_tokens(tokens)
     if not clean_tokens:
         LOGGER.info("No secondary helper bots configured. Running with primary bot only.")
         return
@@ -102,14 +134,30 @@ async def initialize_clients(extra_tokens: Optional[List[str]] = None) -> None:
     LOGGER.info(f"Multi-bot client pool ready with {len(multi_clients)} active client(s).")
 
 
-async def reload_multi_token_clients(new_tokens: List[str]) -> Dict[str, Any]:
+async def reload_multi_token_clients(new_tokens: List[str]) -> List[Dict[str, Any]]:
     """Hot-reload helper bots when tokens are updated in settings."""
     async with _pool_lock:
-        clean_new = {i + 1: tok.strip() for i, tok in enumerate(new_tokens) if tok and tok.strip()}
+        clean_new = {i + 1: tok for i, tok in enumerate(_normalize_tokens(new_tokens))}
         current_ids = set(k for k in multi_clients.keys() if k != 0)
 
-        # Stop bots whose tokens were removed or changed
-        to_stop = [cid for cid in current_ids if cid not in clean_new or client_tokens.get(cid) != clean_new[cid]]
+        # Stop bots whose tokens were removed/changed or which are no longer
+        # connected, but never tear down a client with streams in flight.
+        to_stop = []
+        for cid in current_ids:
+            active_work = work_loads.get(cid, 0) > 0
+            token_changed = (
+                cid not in clean_new or client_tokens.get(cid) != clean_new[cid]
+            )
+            connected = getattr(multi_clients.get(cid), "is_connected", False)
+            if active_work:
+                LOGGER.warning(
+                    f"Helper Bot #{cid} still has {work_loads[cid]} active stream(s); "
+                    "deferring client restart to avoid breaking playback."
+                )
+                continue
+            if token_changed or not connected:
+                to_stop.append(cid)
+
         for cid in to_stop:
             await stop_client(cid)
 

@@ -8,6 +8,33 @@
   <script>
     window.TG_CURRENT_USER = {{ (username or "") | tojson }};
     window.TG_AUTHENTICATED = {{ 'true' if is_authenticated else 'false' }};
+    // Add the double-submit CSRF token to same-origin requests. Existing
+    // fetch(input, init) calls keep working unchanged.
+    (function () {
+      const nativeFetch = window.fetch.bind(window);
+      const csrfHeader = 'X-CSRF-Token';
+      function csrfToken() {
+        const match = document.cookie.match(/(?:^|;\s*)tgmusic_csrf=([^;]+)/);
+        return match ? decodeURIComponent(match[1]) : '';
+      }
+      function isSameOrigin(input) {
+        try {
+          const url = new URL(typeof input === 'string' ? input : input.url, window.location.href);
+          return url.origin === window.location.origin;
+        } catch (_) {
+          return false;
+        }
+      }
+      window.fetch = function (input, init = {}) {
+        const token = csrfToken();
+        if (!token || !isSameOrigin(input)) return nativeFetch(input, init);
+        const headers = new Headers(input instanceof Request ? input.headers : undefined);
+        if (init.headers) new Headers(init.headers).forEach((value, key) => headers.set(key, value));
+        if (!headers.has(csrfHeader)) headers.set(csrfHeader, token);
+        if (input instanceof Request) return nativeFetch(new Request(input, { ...init, headers }));
+        return nativeFetch(input, { ...init, headers });
+      };
+    })();
     // Apply theme immediately to prevent FOUT
     (function() {
       const mode = localStorage.getItem('tgmusic_theme') || 'dark';
@@ -28,8 +55,9 @@
   <link rel="alternate icon" href="/favicon.ico">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <!-- Google Fonts CSS is generated per User-Agent, so a pinned SRI hash would reject valid responses; integrity is intentionally omitted. -->
   <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css">
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css" integrity="sha384-PPIZEGYM1v8zp5Py7UjFb79S58UeqCL9pYVnVPURKEqvioPROaVAJKKLzvH2rDnI" crossorigin="anonymous">
   <link rel="stylesheet" href="/static/css/tailwind.min.css?v=2.7.1">
   <link rel="stylesheet" href="/static/css/app.css?v=2.7.1">
 

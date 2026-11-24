@@ -442,6 +442,16 @@
     })[char]);
   }
 
+  // Safe JS string literal for use inside a double-quoted HTML attribute.
+  function jsArg(value) {
+    return JSON.stringify(String(value ?? ''))
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
   function formatTimestamp(timestamp) {
     const date = new Date(Number(timestamp) * 1000);
     if (!Number(timestamp) || Number.isNaN(date.getTime())) return 'never';
@@ -481,7 +491,7 @@
               ${escapeHtml(session.ip || 'Unknown IP')} · last seen ${escapeHtml(formatTimestamp(session.last_seen))} · ${escapeHtml(session.auth_method || 'session')}
             </div>
           </div>
-          ${session.is_current ? '' : `<button type="button" onclick="revokeSession('${escapeHtml(session.session_id)}')" class="btn-ghost min-w-11 h-11 px-3 text-[11px] shrink-0 text-rose-300">Revoke</button>`}
+          ${session.is_current ? '' : `<button type="button" onclick="revokeSession(${jsArg(session.session_id)})" class="btn-ghost min-w-11 h-11 px-3 text-[11px] shrink-0 text-rose-300">Revoke</button>`}
         </div>
       `).join('');
     } catch (error) {
@@ -580,7 +590,7 @@
               Created ${escapeHtml(formatTimestamp(token.created_at))} · last used ${escapeHtml(formatTimestamp(token.usage && token.usage.last_used_at))} · ${token.expires_at ? `expires ${escapeHtml(formatTimestamp(token.expires_at))}` : 'never expires'}
             </div>
           </div>
-          <button type="button" onclick="revokeProfileToken('${escapeHtml(token.id)}')" class="btn-ghost min-w-11 h-11 px-3 text-[11px] shrink-0 text-rose-300">Revoke</button>
+          <button type="button" onclick="revokeProfileToken(${jsArg(token.id)})" class="btn-ghost min-w-11 h-11 px-3 text-[11px] shrink-0 text-rose-300">Revoke</button>
         </div>
       `).join('');
     } catch (error) {

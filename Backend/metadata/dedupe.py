@@ -11,7 +11,7 @@ from __future__ import annotations
 import hashlib
 import re
 import unicodedata
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional
 
 _LOSSLESS = {"flac", "wav", "alac", "ape", "aiff", "aif"}
 _SUFFIX_RANK = {
@@ -38,7 +38,9 @@ _BRACKET_QUALITY_RE = re.compile(
     r"[\[\(（][^\]\)）]*(?:" + _QUALITY_WORDS + r")[^\]\)）]*[\]\)）]",
     re.IGNORECASE,
 )
-_BARE_QUALITY_RE = re.compile(r"\b(?:" + _QUALITY_WORDS + r")\b", re.IGNORECASE)
+# Bare quality words are only safe at the very end of a name, after a separator.
+# Stripping them anywhere would merge distinct songs (e.g. the artist "Topic").
+_TRAILING_QUALITY_RE = re.compile(r"[\s._-]+(?:" + _QUALITY_WORDS + r")\s*$", re.IGNORECASE)
 _FEATURE_RE = re.compile(r"\s+(?:feat\.?|ft\.?|featuring)\s+.*$", re.IGNORECASE)
 _LEADING_NUMBER_RE = re.compile(r"^\d{1,3}[\s.\-_]+")
 
@@ -54,7 +56,7 @@ def normalize_song_text(value: Any) -> str:
     text = text.replace("&", " and ")
     text = re.sub(r"@[a-zA-Z0-9_]+", " ", text)
     text = _BRACKET_QUALITY_RE.sub(" ", text)
-    text = _BARE_QUALITY_RE.sub(" ", text)
+    text = _TRAILING_QUALITY_RE.sub(" ", text)
     text = _FEATURE_RE.sub(" ", text)
     text = _LEADING_NUMBER_RE.sub(" ", text)
     text = re.sub(r"[^\w\s]+", " ", text)
@@ -104,9 +106,14 @@ def estimated_bitrate_kbps(doc: Dict[str, Any]) -> int:
 
 
 def quality_score(doc: Dict[str, Any]) -> int:
-    """Lossless formats always outrank lossy ones; bitrate breaks ties."""
+    """Lossless formats always outrank lossy ones; bitrate breaks ties.
+
+    Tier bases dominate the bitrate bonus (max 50,000) so a high-bitrate lossy
+    or unknown file can never outrank a lossless source.
+    """
     suffix = str(doc.get("suffix") or "").strip().lower().lstrip(".")
-    return int(_SUFFIX_RANK.get(suffix, 1000) + min(estimated_bitrate_kbps(doc), 5000) * 10)
+    tier_base = 1_000_000 if suffix in _LOSSLESS else (500_000 if suffix in _SUFFIX_RANK else 0)
+    return tier_base + int(_SUFFIX_RANK.get(suffix, 1000)) + min(estimated_bitrate_kbps(doc), 5000) * 10
 
 
 def quality_tier(doc: Dict[str, Any]) -> str:
@@ -165,21 +172,34 @@ def variant_summary(doc: Dict[str, Any]) -> Dict[str, Any]:
     return summary
 
 
+def _safe_int(value: Any) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _safe_float(value: Any) -> float:
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+
+
 def is_better_candidate(candidate: Dict[str, Any], current: Optional[Dict[str, Any]]) -> bool:
     """Prefer higher quality, then newer source when qualities are equal."""
     if not current:
         return True
-    candidate_rank = (
-        int(candidate.get("quality_score") or 0),
-        float(candidate.get("updated_at") or candidate.get("created_at") or 0),
-        str(candidate.get("id") or ""),
-    )
-    current_rank = (
-        int(current.get("quality_score") or 0),
-        float(current.get("updated_at") or current.get("created_at") or 0),
-        str(current.get("id") or ""),
-    )
-    return candidate_rank > current_rank
+
+    def rank(doc: Dict[str, Any]):
+        timestamp = doc.get("updated_at") or doc.get("created_at") or 0
+        return (
+            _safe_int(doc.get("quality_score")),
+            _safe_float(timestamp),
+            str(doc.get("id") or ""),
+        )
+
+    return rank(candidate) > rank(current)
 
 
 def dedupe_key(doc: Dict[str, Any]) -> str:

@@ -38,10 +38,15 @@ BOT_TOKEN="123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11"
 OWNER_ID=123456789
 MUSIC_CHANNELS="-1001234567890"
 DATABASE_URL=""
-PORT=8080
+PORT=8087
+SESSION_SECRET="a-long-random-string"
 SUBSONIC_USER="admin"
-SUBSONIC_PASS="admin"
+SUBSONIC_PASS="choose-a-strong-password"
+ALLOWED_ORIGINS="https://music.example.com"
+TOKEN_ALLOWED_USERS="123456789"
 ```
+
+> **Security note:** never leave `SUBSONIC_PASS=admin` on an exposed server. `ALLOWED_ORIGINS` is the list of browser origins allowed to make credentialed cross-origin requests; leaving it empty disables cross-origin access. `TOKEN_ALLOWED_USERS` is the comma-separated list of Telegram user ids permitted to request a streaming token with `/token`.
 
 > **Note:** Add your Telegram Bot to your music channel as an administrator (or member with read messages permission).
 
@@ -58,15 +63,15 @@ pip install -r requirements.txt
 python -m Backend
 ```
 
-Open `http://localhost:8080` in your browser.
+Open `http://localhost:8087` in your browser (or the port set by `PORT`).
 
 ---
 
 ## 📱 Connecting Subsonic Apps (e.g. Symfonium / Feishin)
 
 In any Subsonic client:
-1. **Server URL:** `http://<your-server-ip>:8080/rest` (or your domain/reverse proxy)
-2. **Username:** `admin` (or whatever is set in `config.env`)
-3. **Password:** `admin` (or whatever is set in `config.env`)
+1. **Server URL:** `http://<your-server-ip>:8087/rest` (or your domain/reverse proxy)
+2. **Username:** the value of `SUBSONIC_USER` in `config.env`
+3. **Password:** the value of `SUBSONIC_PASS` in `config.env`
 
 Enjoy your private, unlimited cloud music library!

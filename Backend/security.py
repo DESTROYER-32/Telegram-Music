@@ -11,11 +11,20 @@ import hmac
 import secrets
 from functools import lru_cache
 
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
 PASSWORD_HASH_PREFIX = "pbkdf2_sha256"
 PASSWORD_HASH_ITERATIONS = 260_000
+# Bound the iteration count read from storage: a corrupted/tampered record must
+# neither downgrade the hash nor block an event-loop thread for minutes.
+MIN_PASSWORD_HASH_ITERATIONS = 10_000
+MAX_PASSWORD_HASH_ITERATIONS = 2_000_000
 TOKEN_HASH_PREFIX = "sha256"
-SECRET_ENC_PREFIX = "secretbox1"
+SECRET_ENC_PREFIX = "aesgcm1"
+LEGACY_SECRET_ENC_PREFIX = "secretbox1"
 _SECRET_CONTEXT = b"tgmusic-subsonic-token-secret-v1"
+_AESGCM_NONCE_BYTES = 12
 
 
 def _b64encode(raw: bytes) -> str:
@@ -51,23 +60,41 @@ def verify_password(password: str, stored: str) -> bool:
     if not is_hashed_password(stored):
         return hmac.compare_digest(password.encode("utf-8"), stored.encode("utf-8"))
 
-    try:
-        prefix, iterations, salt, expected = stored.split("$", 3)
-        if prefix != PASSWORD_HASH_PREFIX:
-            return False
-        digest = hashlib.pbkdf2_hmac(
-            "sha256",
-            password.encode("utf-8"),
-            _b64decode(salt),
-            int(iterations),
-        )
-        return hmac.compare_digest(digest, _b64decode(expected))
-    except (ValueError, TypeError):
+    parsed = _parse_password_hash(stored)
+    if parsed is None:
         return False
+    iterations, salt, expected = parsed
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt, iterations
+    )
+    return hmac.compare_digest(digest, expected)
+
+
+def _parse_password_hash(stored: str):
+    try:
+        prefix, iterations_str, salt, expected = stored.split("$", 3)
+        if prefix != PASSWORD_HASH_PREFIX:
+            return None
+        iterations = int(iterations_str)
+        if not MIN_PASSWORD_HASH_ITERATIONS <= iterations <= MAX_PASSWORD_HASH_ITERATIONS:
+            return None
+        salt_bytes = _b64decode(salt)
+        expected_bytes = _b64decode(expected)
+        if not salt_bytes or not expected_bytes:
+            return None
+        return iterations, salt_bytes, expected_bytes
+    except (ValueError, TypeError):
+        return None
 
 
 def password_needs_upgrade(stored: str) -> bool:
-    return bool(stored) and not is_hashed_password(stored)
+    if not stored:
+        return False
+    parsed = _parse_password_hash(stored)
+    if parsed is None:
+        # Malformed/hashes with unsafe iteration counts must be rehashed too.
+        return True
+    return parsed[0] < PASSWORD_HASH_ITERATIONS
 
 
 def hash_token(token: str) -> str:
@@ -90,10 +117,12 @@ def _secret_key(master_secret: str) -> bytes:
 
 
 def _xor_bytes(left: bytes, right: bytes) -> bytes:
+    """Only used to read secrets written by the pre-AESGCM legacy format."""
     return bytes(a ^ b for a, b in zip(left, right))
 
 
 def _keystream(key: bytes, nonce: bytes, length: int) -> bytes:
+    """Only used to read secrets written by the pre-AESGCM legacy format."""
     chunks = []
     counter = 0
     produced = 0
@@ -110,7 +139,7 @@ def _keystream(key: bytes, nonce: bytes, length: int) -> bytes:
 
 
 def encrypt_secret(value: str, master_secret: str) -> str:
-    """Encrypt a reusable Subsonic secret with an authenticated stream cipher.
+    """Encrypt a reusable Subsonic secret with AES-256-GCM.
 
     Subsonic token auth (``t``/``s``) needs the server to know the original
     password so it can compute ``MD5(password + salt)``. That value is stored
@@ -119,41 +148,51 @@ def encrypt_secret(value: str, master_secret: str) -> str:
     if not value or not master_secret:
         return ""
     key = _secret_key(master_secret)
-    nonce = secrets.token_bytes(16)
-    raw = value.encode("utf-8")
-    ciphertext = _xor_bytes(raw, _keystream(key, nonce, len(raw)))
-    mac = hmac.new(
-        key,
-        SECRET_ENC_PREFIX.encode("ascii") + b"$" + nonce + ciphertext,
-        hashlib.sha256,
-    ).digest()
+    nonce = secrets.token_bytes(_AESGCM_NONCE_BYTES)
+    ciphertext = AESGCM(key).encrypt(nonce, value.encode("utf-8"), None)
     return "$".join([
         SECRET_ENC_PREFIX,
         _b64encode(nonce),
         _b64encode(ciphertext),
-        _b64encode(mac),
     ])
 
 
+def _decrypt_legacy_secret(parts: list[str], key: bytes) -> str:
+    """Read the old custom encrypt-then-MAC format without writing it again."""
+    _prefix, nonce_b64, cipher_b64, mac_b64 = parts
+    nonce = _b64decode(nonce_b64)
+    ciphertext = _b64decode(cipher_b64)
+    expected_mac = _b64decode(mac_b64)
+    actual_mac = hmac.new(
+        key,
+        LEGACY_SECRET_ENC_PREFIX.encode("ascii") + b"$" + nonce + ciphertext,
+        hashlib.sha256,
+    ).digest()
+    if not hmac.compare_digest(actual_mac, expected_mac):
+        return ""
+    return _xor_bytes(ciphertext, _keystream(key, nonce, len(ciphertext))).decode("utf-8")
+
+
 def decrypt_secret(stored: str, master_secret: str) -> str:
-    """Reverse :func:`encrypt_secret`, returning an empty string on failure."""
+    """Reverse :func:`encrypt_secret`, returning an empty string on failure.
+
+    Legacy ``secretbox1`` values are still accepted so an in-development
+    database does not need a migration step; all new writes use AESGCM.
+    """
     if not stored or not master_secret:
         return ""
     try:
-        prefix, nonce_b64, cipher_b64, mac_b64 = stored.split("$", 3)
-        if prefix != SECRET_ENC_PREFIX:
-            return ""
-        nonce = _b64decode(nonce_b64)
-        ciphertext = _b64decode(cipher_b64)
-        expected_mac = _b64decode(mac_b64)
+        parts = stored.split("$", 3)
+        prefix = parts[0]
         key = _secret_key(master_secret)
-        actual_mac = hmac.new(
-            key,
-            SECRET_ENC_PREFIX.encode("ascii") + b"$" + nonce + ciphertext,
-            hashlib.sha256,
-        ).digest()
-        if not hmac.compare_digest(actual_mac, expected_mac):
+        if prefix == LEGACY_SECRET_ENC_PREFIX and len(parts) == 4:
+            return _decrypt_legacy_secret(parts, key)
+        if prefix != SECRET_ENC_PREFIX or len(parts) != 3:
             return ""
-        return _xor_bytes(ciphertext, _keystream(key, nonce, len(ciphertext))).decode("utf-8")
-    except (ValueError, TypeError, UnicodeDecodeError):
+        nonce = _b64decode(parts[1])
+        ciphertext = _b64decode(parts[2])
+        if len(nonce) != _AESGCM_NONCE_BYTES:
+            return ""
+        return AESGCM(key).decrypt(nonce, ciphertext, None).decode("utf-8")
+    except (ValueError, TypeError, UnicodeDecodeError, InvalidTag):
         return ""

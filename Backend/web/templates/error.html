@@ -16,7 +16,7 @@
       <a href="{{ home_url }}" class="btn-primary h-11 px-5 text-xs inline-flex items-center justify-center">
         <i class="fa-solid fa-house mr-2"></i>{{ home_label }}
       </a>
-      <button type="button" onclick="if (window.history.length > 1) window.history.back(); else window.location.href = '{{ fallback_url }}';" class="btn-ghost h-11 px-5 text-xs inline-flex items-center justify-center">
+      <button type="button" onclick="if (window.history.length > 1) window.history.back(); else window.location.href = {{ fallback_url|tojson|forceescape }};" class="btn-ghost h-11 px-5 text-xs inline-flex items-center justify-center">
         <i class="fa-solid fa-arrow-left mr-2"></i>Go back
       </button>
     </div>
