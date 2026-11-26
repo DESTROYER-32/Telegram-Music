@@ -224,8 +224,34 @@ document.addEventListener("DOMContentLoaded", async () => {
   async function probeStream(src, size) {
     const fallback = "Playback failed for this track. Verify connection or format.";
     async function failureMessage(res) {
-      const detail = await responseErrorMessage(res, "");
-      const reason = detail && !detail.startsWith("Request failed.") ? detail : `HTTP ${res.status}`;
+      let statusRes = res;
+      const initial = await responseErrorMessage(res, "");
+      let detail = initial && !initial.startsWith("Request failed.") ? initial : "";
+      // A HEAD response cannot carry an error body. Retry as a bounded Range
+      // GET so the server's reason is shown instead of only its HTTP status.
+      if (!detail) {
+        try {
+          const retryController = new AbortController();
+          const retryTimer = setTimeout(() => retryController.abort(), 2000);
+          try {
+            const retry = await fetch(src, {
+              headers: { Range: "bytes=0-0" },
+              credentials: "same-origin",
+              signal: retryController.signal,
+            });
+            if (!retry.ok) {
+              statusRes = retry;
+              const retryDetail = await responseErrorMessage(retry, "");
+              if (retryDetail && !retryDetail.startsWith("Request failed.")) detail = retryDetail;
+            }
+          } catch (_) {}
+          finally {
+            clearTimeout(retryTimer);
+            retryController.abort();
+          }
+        } catch (_) {}
+      }
+      const reason = detail || `HTTP ${statusRes.status}`;
       return `${fallback} Server reason: ${reason}`;
     }
     try {
@@ -1432,8 +1458,8 @@ document.addEventListener("DOMContentLoaded", async () => {
       tbody.innerHTML = tracks.map((t, idx) => `
         <tr onclick="setTrackFromList(currentDetailTracks, ${idx})" class="hover:bg-zinc-800/30 transition cursor-pointer">
           <td class="py-3 px-4 text-center font-mono text-zinc-500">${t.track_number || idx + 1}</td>
-          <td class="py-3 px-4 font-semibold text-white">${escapeHtml(t.title)}</td>
-          <td class="py-3 px-4 text-zinc-300">${escapeHtml(t.artist_name || artName)}</td>
+          <td class="py-3 px-4 font-semibold text-white truncate">${escapeHtml(t.title)}</td>
+          <td class="py-3 px-4 text-zinc-300 truncate">${escapeHtml(t.artist_name || artName)}</td>
           <td class="py-3 px-4 text-center"><span class="px-1.5 py-0.5 rounded text-[9px] font-mono uppercase bg-zinc-800 text-zinc-400">${escapeHtml(t.suffix || "mp3")}</span></td>
           <td class="py-3 px-4 text-right font-mono">${fmtTime(t.duration)}</td>
           <td class="py-3 px-4 text-center"><i class="fa-solid fa-play text-zinc-400 hover:text-purple-400 text-xs"></i></td>
@@ -1492,8 +1518,8 @@ document.addEventListener("DOMContentLoaded", async () => {
       tbody.innerHTML = tracks.map((t, idx) => `
         <tr onclick="setTrackFromList(currentDetailTracks, ${idx})" class="hover:bg-zinc-800/30 transition cursor-pointer">
           <td class="py-3 px-4 text-center font-mono text-zinc-500">${idx + 1}</td>
-          <td class="py-3 px-4 font-semibold text-white">${escapeHtml(t.title)}</td>
-          <td class="py-3 px-4 text-zinc-300">${escapeHtml(t.album_name || "Singles")}</td>
+          <td class="py-3 px-4 font-semibold text-white truncate">${escapeHtml(t.title)}</td>
+          <td class="py-3 px-4 text-zinc-300 truncate">${escapeHtml(t.album_name || "Singles")}</td>
           <td class="py-3 px-4 text-center"><span class="px-1.5 py-0.5 rounded text-[9px] font-mono uppercase bg-zinc-800 text-zinc-400">${escapeHtml(t.suffix || "mp3")}</span></td>
           <td class="py-3 px-4 text-right font-mono">${fmtTime(t.duration)}</td>
           <td class="py-3 px-4 text-center"><i class="fa-solid fa-play text-zinc-400 hover:text-purple-400 text-xs"></i></td>
@@ -1668,8 +1694,8 @@ document.addEventListener("DOMContentLoaded", async () => {
     tbody.innerHTML = tracks.map((t, idx) => `
       <tr onclick="setTrackFromList(currentDetailTracks, ${idx})" class="hover:bg-zinc-800/30 transition cursor-pointer">
         <td class="py-3 px-4 text-center font-mono text-zinc-500">${idx + 1}</td>
-        <td class="py-3 px-4 font-semibold text-white">${escapeHtml(t.title)}</td>
-        <td class="py-3 px-4 text-zinc-300">${escapeHtml(t.artist_name || "Unknown")}</td>
+        <td class="py-3 px-4 font-semibold text-white truncate">${escapeHtml(t.title)}</td>
+        <td class="py-3 px-4 text-zinc-300 truncate">${escapeHtml(t.artist_name || "Unknown")}</td>
         <td class="py-3 px-4 text-center"><span class="px-1.5 py-0.5 rounded text-[9px] font-mono uppercase bg-zinc-800 text-zinc-400">${escapeHtml(t.suffix || "mp3")}</span></td>
         <td class="py-3 px-4 text-right font-mono">${fmtTime(t.duration)}</td>
         <td class="py-3 px-4 text-center"><i class="fa-solid fa-play text-zinc-400 hover:text-purple-400 text-xs"></i></td>

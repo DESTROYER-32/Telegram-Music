@@ -831,8 +831,34 @@ let streamProbe = Promise.resolve(null);
 // one byte and aborted after headers, so it downloads no meaningful audio.
 async function probeStream(src, size) {
   async function failureMessage(res) {
-    const detail = await responseErrorMessage(res, "");
-    const reason = detail && !detail.startsWith("Request failed.") ? detail : `HTTP ${res.status}`;
+    let statusRes = res;
+    const initial = await responseErrorMessage(res, "");
+    let detail = initial && !initial.startsWith("Request failed.") ? initial : "";
+    // A HEAD response cannot carry an error body. Retry as a bounded Range
+    // GET so the server's reason is shown instead of only its HTTP status.
+    if (!detail) {
+      try {
+        const retryController = new AbortController();
+        const retryTimer = setTimeout(() => retryController.abort(), 2000);
+        try {
+          const retry = await fetch(src, {
+            headers: { Range: "bytes=0-0" },
+            credentials: "same-origin",
+            signal: retryController.signal,
+          });
+          if (!retry.ok) {
+            statusRes = retry;
+            const retryDetail = await responseErrorMessage(retry, "");
+            if (retryDetail && !retryDetail.startsWith("Request failed.")) detail = retryDetail;
+          }
+        } catch (_) {}
+        finally {
+          clearTimeout(retryTimer);
+          retryController.abort();
+        }
+      } catch (_) {}
+    }
+    const reason = detail || `HTTP ${statusRes.status}`;
     return `${STREAM_FALLBACK} Server reason: ${reason}`;
   }
   try {

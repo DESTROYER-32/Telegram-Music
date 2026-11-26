@@ -27,6 +27,18 @@
   color: #c084fc !important;
 }
 
+/* Utility classes used by templates but absent from the trimmed Tailwind build. */
+.bg-amber-500\/10 { background-color: rgba(245, 158, 11, 0.1); }
+.border-amber-500\/30 { border-color: rgba(245, 158, 11, 0.3); }
+.bg-rose-500\/10 { background-color: rgba(244, 63, 94, 0.1); }
+.border-rose-500\/30 { border-color: rgba(244, 63, 94, 0.3); }
+.bg-zinc-900\/98 { background-color: rgba(24, 24, 27, 0.98); }
+
+/* Toasts must stay visible above now-playing, queue, menu, and modal layers. */
+#toast-container {
+  z-index: 100 !important;
+}
+
 /* Player layout: natural flex separation between main stage and bottom player dock */
 body.player-page {
   height: 100vh !important;
