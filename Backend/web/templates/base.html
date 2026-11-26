@@ -35,6 +35,43 @@
         return nativeFetch(input, { ...init, headers });
       };
     })();
+    // Shared error formatter for non-2xx fetch responses. Child templates and
+    // app.js load after this script, so they can all call the same helper.
+    async function responseErrorMessage(res, fallback) {
+      const generic = fallback || "Request failed.";
+      if (!res || res.ok) return null;
+      let body = null;
+      try {
+        const text = await res.text();
+        if (text && text.trim()) {
+          try {
+            body = JSON.parse(text);
+          } catch (_) {
+            body = { detail: text.trim() };
+          }
+        }
+      } catch (_) {}
+      function readable(value) {
+        if (value === null || value === undefined) return "";
+        if (typeof value === "string") return value.trim();
+        if (typeof value === "number" || typeof value === "boolean") return String(value);
+        if (Array.isArray(value)) return value.map(readable).filter(Boolean).join("; ");
+        if (typeof value === "object") {
+          return Object.keys(value).map((key) => {
+            const prefix = key === "detail" || key === "msg" ? "" : `${key}: `;
+            return `${prefix}${readable(value[key])}`;
+          }).filter(Boolean).join("; ");
+        }
+        return "";
+      }
+      const detail = body && body.detail !== undefined ? readable(body.detail) : "";
+      const message = body && body.message !== undefined ? readable(body.message) : "";
+      const nested = body && body.error && body.error.message !== undefined ? readable(body.error.message) : "";
+      const reason = detail || message || nested || readable(body);
+      const status = res.status ? ` (HTTP ${res.status})` : "";
+      return reason ? `${reason}${status}` : `${generic}${status}`;
+    }
+    window.responseErrorMessage = responseErrorMessage;
     // Sign out is a state-changing POST. The fetch wrapper above supplies the
     // CSRF header, so an external page can no longer log the user out via GET.
     window.tgMusicLogout = async function () {
@@ -651,10 +688,17 @@
             credentials: 'same-origin',
             body: JSON.stringify(payload),
           });
-          if (!res.ok) return;
+          if (!res.ok) {
+            const message = await responseErrorMessage(res, "Could not save preferences.");
+            console.warn(message);
+            if (typeof window.showToast === "function") window.showToast(message, "error");
+            return;
+          }
           const data = await res.json().catch(() => ({}));
           if (data && data.profile) window.applyServerProfile(data.profile, { preserveOverrides: true });
-        } catch (_) {}
+        } catch (e) {
+          console.warn("Save preferences error:", e);
+        }
       }, 150);
     };
 
@@ -729,12 +773,18 @@
       if (!window.TG_AUTHENTICATED) return null;
       try {
         const res = await fetch('/api/profile', { credentials: 'same-origin' });
-        if (!res.ok) return null;
+        if (!res.ok) {
+          const message = await responseErrorMessage(res, "Could not load your profile.");
+          console.warn(message);
+          if (typeof window.showToast === "function") window.showToast(message, "error");
+          return null;
+        }
         const data = await res.json().catch(() => ({}));
         const profile = data && data.profile ? data.profile : null;
         window.applyServerProfile(profile);
         return profile;
-      } catch (_) {
+      } catch (e) {
+        console.warn("Load profile error:", e);
         return null;
       }
     };

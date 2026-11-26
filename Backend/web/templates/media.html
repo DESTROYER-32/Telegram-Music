@@ -23,6 +23,8 @@
     </div>
   </div>
 
+  <div id="media-error" role="alert" aria-live="polite" class="hidden px-4 py-2.5 rounded-xl border border-rose-500/30 bg-rose-500/10 text-xs text-rose-300"></div>
+
   <!-- Filters & View Switcher Toolbar -->
   <div class="flex flex-wrap items-center justify-between gap-3 pt-1">
     
@@ -142,6 +144,16 @@ let allArtists = [];
 let currentView = "tracks";
 let formatFilter = "all";
 
+function showMediaError(message) {
+  const el = document.getElementById("media-error");
+  if (!el) {
+    alert(message);
+    return;
+  }
+  el.textContent = message;
+  el.classList.remove("hidden");
+}
+
 function fmtTime(s) {
   if (!s || isNaN(s)) return "0:00";
   const m = Math.floor(s/60);
@@ -252,7 +264,7 @@ function renderTracks() {
     `;
     const btn = tr.querySelector(".btn-play-mini");
     if (btn) {
-      btn.addEventListener("click", () => playMini(t.id, t.title, t.artist_name || ""));
+      btn.addEventListener("click", () => playMini(t.id, t.title, t.artist_name || "", t.size));
     }
     tbody.appendChild(tr);
   });
@@ -319,15 +331,31 @@ function renderArtists() {
 }
 
 async function loadLibrary() {
-  const [tracksRes, albumsRes, artistsRes] = await Promise.all([
-    fetch("/api/tracks"),
-    fetch("/api/albums"),
-    fetch("/api/artists")
-  ]);
-  allTracks = await tracksRes.json();
-  allAlbums = await albumsRes.json();
-  allArtists = await artistsRes.json();
-  renderTracks();
+  const tbody = document.getElementById("media-table-body");
+  const showLoadError = (message) => {
+    if (tbody) tbody.innerHTML = `<tr><td colspan="8" class="text-center py-12 text-rose-400">${escapeHtml(message)}</td></tr>`;
+    showMediaError(message);
+  };
+  try {
+    const [tracksRes, albumsRes, artistsRes] = await Promise.all([
+      fetch("/api/tracks"),
+      fetch("/api/albums"),
+      fetch("/api/artists")
+    ]);
+    const failed = [tracksRes, albumsRes, artistsRes].find((res) => !res.ok);
+    if (failed) {
+      showLoadError(await responseErrorMessage(failed, "Could not load the media library."));
+      return;
+    }
+    allTracks = await tracksRes.json();
+    allAlbums = await albumsRes.json();
+    allArtists = await artistsRes.json();
+    const statusEl = document.getElementById("media-error");
+    if (statusEl) statusEl.classList.add("hidden");
+    renderTracks();
+  } catch (e) {
+    showLoadError("Could not load the media library: " + e);
+  }
 }
 
 document.getElementById("media-search").addEventListener("input", () => {
@@ -349,9 +377,56 @@ const pBarBg = document.getElementById("p-bar-bg");
 const pCurr = document.getElementById("p-curr");
 const pTotal = document.getElementById("p-total");
 
-function playMini(id, title, artist) {
-  audio.src = `/api/stream/${id}`;
-  audio.play();
+const STREAM_FALLBACK = "Playback failed for this track. Verify connection or format.";
+let currentStreamSrc = "";
+let streamProbe = Promise.resolve(null);
+
+// A HEAD response has no body, so one bounded Range GET reads the server's
+// error text for setup failures. Neither probe can see quota settlement or
+// transfer failures that happen after playback begins; the GET is limited to
+// one byte and aborted after headers, so it downloads no meaningful audio.
+async function probeStream(src, size) {
+  async function failureMessage(res) {
+    const detail = await responseErrorMessage(res, "");
+    const reason = detail && !detail.startsWith("Request failed.") ? detail : `HTTP ${res.status}`;
+    return `${STREAM_FALLBACK} Server reason: ${reason}`;
+  }
+  try {
+    const head = await fetch(src, { method: "HEAD", credentials: "same-origin" });
+    if (!head.ok) return await failureMessage(head);
+    // Only probe when the size is known: without it the server ignores Range
+    // and reserves a 32 MB upper bound for an unknown-length stream.
+    if (!(Number(size) > 0)) return null;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 2000);
+    try {
+      const res = await fetch(src, {
+        headers: { Range: "bytes=0-0" },
+        credentials: "same-origin",
+        signal: controller.signal,
+      });
+      if (!res.ok) return await failureMessage(res);
+      controller.abort();
+    } catch (_) {}
+    finally { clearTimeout(timer); }
+  } catch (_) {}
+  return null;
+}
+
+function playMini(id, title, artist, size) {
+  const statusEl = document.getElementById("media-error");
+  if (statusEl) statusEl.classList.add("hidden");
+  currentStreamSrc = `/api/stream/${encodeURIComponent(id)}`;
+  audio.src = currentStreamSrc;
+  streamProbe = probeStream(currentStreamSrc, size);
+  const playPromise = audio.play();
+  if (playPromise && typeof playPromise.catch === "function") {
+    playPromise.catch(() => {
+      Promise.resolve(streamProbe).then((reason) => {
+        if (reason && (audio.currentSrc || audio.src) === currentStreamSrc) showMediaError(reason);
+      });
+    });
+  }
   pTitle.textContent = title;
   pArtist.textContent = artist;
   pThumb.src = `/rest/getCoverArt?id=${id}`;
@@ -375,6 +450,15 @@ audio.addEventListener("timeupdate", () => {
   pBar.style.width = pct + "%";
   pCurr.textContent = fmtTime(audio.currentTime);
   pTotal.textContent = fmtTime(audio.duration);
+});
+audio.addEventListener("error", () => {
+  const src = audio.currentSrc || audio.src;
+  const reasonPromise = src === currentStreamSrc ? streamProbe : Promise.resolve(null);
+  Promise.resolve(reasonPromise).then((reason) => {
+    if ((audio.currentSrc || audio.src) !== src) return;
+    showMediaError(reason || STREAM_FALLBACK);
+    pIcon.className = "fa-solid fa-play text-xs ml-0.5";
+  });
 });
 pBarBg.addEventListener("click", (e) => {
   const rect = pBarBg.getBoundingClientRect();

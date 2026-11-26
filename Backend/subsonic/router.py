@@ -262,6 +262,18 @@ def _auth_client_ip(params: dict, client_ip: Optional[str]) -> Optional[str]:
     return client_ip if isinstance(client_ip, str) and client_ip.strip() else None
 
 
+def _auth_failure(params: dict, client_ip: Optional[str] = None) -> JSONResponse:
+    """Return a Subsonic auth error with rate-limit/API-key specific copy."""
+    from Backend.subsonic.auth import is_ip_rate_limited
+
+    ip = _auth_client_ip(params, client_ip)
+    if ip and is_ip_rate_limited(ip):
+        return subsonic_error(40, "Too many failed attempts. Please try again later.")
+    if params.get("apiKey"):
+        return subsonic_error(44, "Invalid or expired API key")
+    return subsonic_error(40, "Wrong username or password")
+
+
 async def check_auth(params: dict, client_ip: Optional[str] = None) -> bool:
     from Backend.subsonic.auth import verify_api_key, verify_subsonic_auth_async
     client_ip = _auth_client_ip(params, client_ip)
@@ -451,7 +463,7 @@ async def _require_admin(
 ) -> Tuple[Optional[Dict[str, Any]], Optional[JSONResponse]]:
     identity = await authenticate_subsonic(params)
     if not identity:
-        return None, subsonic_error(40, "Wrong username or password")
+        return None, _auth_failure(params)
     if not identity.get("is_admin"):
         return None, subsonic_error(50, "Administrator privileges required")
     return identity, None
@@ -630,7 +642,7 @@ async def ping(request: Request):
     if isinstance(params, JSONResponse):
         return params
     if not await check_auth(params):
-        return subsonic_error(40, "Wrong username or password")
+        return _auth_failure(params)
     return subsonic_response({})
 
 
@@ -643,7 +655,7 @@ async def get_license(request: Request):
     if isinstance(params, JSONResponse):
         return params
     if not await check_auth(params):
-        return subsonic_error(40, "Wrong username or password")
+        return _auth_failure(params)
     return subsonic_response({
         "license": {
             "valid": True,
@@ -662,7 +674,7 @@ async def get_open_subsonic_extensions(request: Request):
     if isinstance(params, JSONResponse):
         return params
     if not await check_auth(params):
-        return subsonic_error(40, "Wrong username or password")
+        return _auth_failure(params)
     return subsonic_response({
         "openSubsonicExtensions": [
             {"name": "apiKey", "versions": [1]},
@@ -683,7 +695,7 @@ async def get_user(request: Request):
         return params
     identity = await authenticate_subsonic(params)
     if not identity:
-        return subsonic_error(40, "Wrong username or password")
+        return _auth_failure(params)
     effective_user = identity["username"]
     # Token clients cannot select an identity via ``u``; the token owner is
     # the only "self" they may query without admin privileges.
@@ -900,7 +912,7 @@ async def change_password(request: Request):
         return params
     identity = await authenticate_subsonic(params)
     if not identity:
-        return subsonic_error(40, "Wrong username or password")
+        return _auth_failure(params)
     effective_user = identity["username"]
     # Token/apiKey clients cannot choose an identity via ``u``; fall back to
     # the token owner instead of trusting the client-supplied username.
@@ -947,7 +959,7 @@ async def get_music_folders(request: Request):
     if isinstance(params, JSONResponse):
         return params
     if not await check_auth(params):
-        return subsonic_error(40, "Wrong username or password")
+        return _auth_failure(params)
     return subsonic_response({
         "musicFolders": {
             "musicFolder": [
@@ -966,7 +978,7 @@ async def get_scan_status(request: Request):
     if isinstance(params, JSONResponse):
         return params
     if not await check_auth(params):
-        return subsonic_error(40, "Wrong username or password")
+        return _auth_failure(params)
     stats = await MusicDB.get_stats()
     return subsonic_response({
         "scanStatus": {
@@ -989,7 +1001,7 @@ async def get_artists(request: Request):
     if isinstance(params, JSONResponse):
         return params
     if not await check_auth(params):
-        return subsonic_error(40, "Wrong username or password")
+        return _auth_failure(params)
 
     artists_list = await MusicDB.get_artists()
     index_map: Dict[str, List[Dict[str, Any]]] = {}
@@ -1027,7 +1039,7 @@ async def get_artist(request: Request):
     if isinstance(params, JSONResponse):
         return params
     if not await check_auth(params):
-        return subsonic_error(40, "Wrong username or password")
+        return _auth_failure(params)
 
     artist_id = _id_param(params, "id")
     if not artist_id:
@@ -1070,7 +1082,7 @@ async def get_album(request: Request):
     if isinstance(params, JSONResponse):
         return params
     if not await check_auth(params):
-        return subsonic_error(40, "Wrong username or password")
+        return _auth_failure(params)
 
     album_id = _id_param(params, "id")
     if not album_id:
@@ -1108,7 +1120,7 @@ async def get_album_list(request: Request):
         return params
     identity = await authenticate_subsonic(params)
     if not identity:
-        return subsonic_error(40, "Wrong username or password")
+        return _auth_failure(params)
 
     size = bounded_count(params.get("size", MAX_LIST_COUNT))
     offset = safe_int(params.get("offset", 0), 0)
@@ -1162,7 +1174,7 @@ async def get_starred(request: Request):
         return params
     identity = await authenticate_subsonic(params)
     if not identity:
-        return subsonic_error(40, "Wrong username or password")
+        return _auth_failure(params)
     u = identity["username"]
     data = await MusicDB.get_starred(u)
     sub_songs = [_format_song(s) for s in data["songs"]]
@@ -1206,7 +1218,7 @@ async def star(request: Request):
         return params
     identity = await authenticate_subsonic(params)
     if not identity:
-        return subsonic_error(40, "Wrong username or password")
+        return _auth_failure(params)
     u = identity["username"]
     song_ids = get_param_list(params, request, "id")
     album_ids = get_param_list(params, request, "albumId")
@@ -1225,7 +1237,7 @@ async def unstar(request: Request):
         return params
     identity = await authenticate_subsonic(params)
     if not identity:
-        return subsonic_error(40, "Wrong username or password")
+        return _auth_failure(params)
     u = identity["username"]
     song_ids = get_param_list(params, request, "id")
     album_ids = get_param_list(params, request, "albumId")
@@ -1245,7 +1257,7 @@ async def get_artist_info2(request: Request):
     if isinstance(params, JSONResponse):
         return params
     if not await check_auth(params):
-        return subsonic_error(40, "Wrong username or password")
+        return _auth_failure(params)
 
     artist_id = _id_param(params, "id")
     artist = await MusicDB.get_artist(artist_id) if artist_id else None
@@ -1269,7 +1281,7 @@ async def get_album_info2(request: Request):
     if isinstance(params, JSONResponse):
         return params
     if not await check_auth(params):
-        return subsonic_error(40, "Wrong username or password")
+        return _auth_failure(params)
 
     album_id = _id_param(params, "id")
     album = await MusicDB.get_album(album_id) if album_id else None
@@ -1293,7 +1305,7 @@ async def get_similar_songs2(request: Request):
     if isinstance(params, JSONResponse):
         return params
     if not await check_auth(params):
-        return subsonic_error(40, "Wrong username or password")
+        return _auth_failure(params)
     track_id = _id_param(params, "id")
     count = bounded_count(params.get("count", 50), default=50)
     songs = []
@@ -1328,7 +1340,7 @@ async def get_lyrics(request: Request):
     if isinstance(params, JSONResponse):
         return params
     if not await check_auth(params):
-        return subsonic_error(40, "Wrong username or password")
+        return _auth_failure(params)
 
     artist = _string_param(params, "artist")
     title = _string_param(params, "title")
@@ -1360,7 +1372,7 @@ async def get_lyrics_by_song_id(request: Request):
     if isinstance(params, JSONResponse):
         return params
     if not await check_auth(params):
-        return subsonic_error(40, "Wrong username or password")
+        return _auth_failure(params)
 
     track_id = _id_param(params, "id")
     if not track_id:
@@ -1413,7 +1425,7 @@ async def get_bookmarks(request: Request):
     if isinstance(params, JSONResponse):
         return params
     if not await check_auth(params):
-        return subsonic_error(40, "Wrong username or password")
+        return _auth_failure(params)
     return subsonic_response({"bookmarks": {"bookmark": []}})
 
 
@@ -1426,7 +1438,7 @@ async def create_bookmark(request: Request):
     if isinstance(params, JSONResponse):
         return params
     if not await check_auth(params):
-        return subsonic_error(40, "Wrong username or password")
+        return _auth_failure(params)
     return subsonic_response({})
 
 
@@ -1439,7 +1451,7 @@ async def delete_bookmark(request: Request):
     if isinstance(params, JSONResponse):
         return params
     if not await check_auth(params):
-        return subsonic_error(40, "Wrong username or password")
+        return _auth_failure(params)
     return subsonic_response({})
 
 
@@ -1454,7 +1466,7 @@ async def get_podcasts(request: Request):
     if isinstance(params, JSONResponse):
         return params
     if not await check_auth(params):
-        return subsonic_error(40, "Wrong username or password")
+        return _auth_failure(params)
     return subsonic_response({"podcasts": {"channel": []}})
 
 
@@ -1467,7 +1479,7 @@ async def get_newest_podcasts(request: Request):
     if isinstance(params, JSONResponse):
         return params
     if not await check_auth(params):
-        return subsonic_error(40, "Wrong username or password")
+        return _auth_failure(params)
     return subsonic_response({"newestPodcasts": {"episode": []}})
 
 
@@ -1480,7 +1492,7 @@ async def refresh_podcasts(request: Request):
     if isinstance(params, JSONResponse):
         return params
     if not await check_auth(params):
-        return subsonic_error(40, "Wrong username or password")
+        return _auth_failure(params)
     return subsonic_response({})
 
 
@@ -1493,7 +1505,7 @@ async def create_podcast_channel(request: Request):
     if isinstance(params, JSONResponse):
         return params
     if not await check_auth(params):
-        return subsonic_error(40, "Wrong username or password")
+        return _auth_failure(params)
     return subsonic_response({})
 
 
@@ -1506,7 +1518,7 @@ async def delete_podcast_channel(request: Request):
     if isinstance(params, JSONResponse):
         return params
     if not await check_auth(params):
-        return subsonic_error(40, "Wrong username or password")
+        return _auth_failure(params)
     return subsonic_response({})
 
 
@@ -1519,7 +1531,7 @@ async def delete_podcast_episode(request: Request):
     if isinstance(params, JSONResponse):
         return params
     if not await check_auth(params):
-        return subsonic_error(40, "Wrong username or password")
+        return _auth_failure(params)
     return subsonic_response({})
 
 
@@ -1532,7 +1544,7 @@ async def download_podcast_episode(request: Request):
     if isinstance(params, JSONResponse):
         return params
     if not await check_auth(params):
-        return subsonic_error(40, "Wrong username or password")
+        return _auth_failure(params)
     return subsonic_response({})
 
 
@@ -1545,7 +1557,7 @@ async def get_now_playing(request: Request):
     if isinstance(params, JSONResponse):
         return params
     if not await check_auth(params):
-        return subsonic_error(40, "Wrong username or password")
+        return _auth_failure(params)
 
     active = StreamMonitor.get_active_streams()
     entries = []
@@ -1574,7 +1586,7 @@ async def get_song(request: Request):
     if isinstance(params, JSONResponse):
         return params
     if not await check_auth(params):
-        return subsonic_error(40, "Wrong username or password")
+        return _auth_failure(params)
 
     song_id = _id_param(params, "id")
     if not song_id:
@@ -1598,7 +1610,7 @@ async def search(request: Request):
     if isinstance(params, JSONResponse):
         return params
     if not await check_auth(params):
-        return subsonic_error(40, "Wrong username or password")
+        return _auth_failure(params)
 
     q = _string_param(params, "query")
     art_offset = safe_int(params.get("artistOffset", 0), 0)
@@ -1640,7 +1652,7 @@ async def get_genres(request: Request):
     if isinstance(params, JSONResponse):
         return params
     if not await check_auth(params):
-        return subsonic_error(40, "Wrong username or password")
+        return _auth_failure(params)
     genres = await MusicDB.get_genres()
     sub_genres = [
         {"value": g["name"], "songCount": g["songCount"], "albumCount": g["albumCount"]}
@@ -1658,7 +1670,7 @@ async def get_random_songs(request: Request):
     if isinstance(params, JSONResponse):
         return params
     if not await check_auth(params):
-        return subsonic_error(40, "Wrong username or password")
+        return _auth_failure(params)
     size = bounded_count(params.get("size", 10), default=10)
     genre = _string_param(params, "genre")
     from_year = safe_int(params.get("fromYear", 0), 0) or None
@@ -1676,7 +1688,7 @@ async def get_songs_by_genre(request: Request):
     if isinstance(params, JSONResponse):
         return params
     if not await check_auth(params):
-        return subsonic_error(40, "Wrong username or password")
+        return _auth_failure(params)
     genre = _string_param(params, "genre")
     count = bounded_count(params.get("count", 10), default=10)
     offset = safe_int(params.get("offset", 0), 0)
@@ -1693,7 +1705,7 @@ async def get_top_songs(request: Request):
     if isinstance(params, JSONResponse):
         return params
     if not await check_auth(params):
-        return subsonic_error(40, "Wrong username or password")
+        return _auth_failure(params)
     artist = _string_param(params, "artist")
     count = bounded_count(params.get("count", 50), default=50)
     tracks = await MusicDB.get_top_songs(artist_name=artist, count=count)
@@ -1710,7 +1722,7 @@ async def get_playlists(request: Request):
         return params
     identity = await authenticate_subsonic(params)
     if not identity:
-        return subsonic_error(40, "Wrong username or password")
+        return _auth_failure(params)
     playlists = await MusicDB.get_playlists(owner=_playlist_owner(identity))
 
     # Dynamic Smart Playlists
@@ -1791,7 +1803,7 @@ async def get_playlist(request: Request):
         return params
     identity = await authenticate_subsonic(params)
     if not identity or not identity.get("username"):
-        return subsonic_error(40, "Wrong username or password")
+        return _auth_failure(params)
     pl_id = _id_param(params, "id")
     if not pl_id:
         return subsonic_error(10, "Required parameter is missing: id")
@@ -1850,10 +1862,10 @@ async def create_playlist(request: Request):
         return params
     identity = await authenticate_subsonic(params)
     if not identity:
-        return subsonic_error(40, "Wrong username or password")
+        return _auth_failure(params)
     u = identity["username"]
     if not u:
-        return subsonic_error(40, "Wrong username or password")
+        return _auth_failure(params)
     name = _string_param(params, "name")
     playlist_id = _id_param(params, "playlistId")
     song_ids = get_param_list(params, request, "songId")
@@ -1905,7 +1917,7 @@ async def update_playlist(request: Request):
         return params
     identity = await authenticate_subsonic(params)
     if not identity or not identity.get("username"):
-        return subsonic_error(40, "Wrong username or password")
+        return _auth_failure(params)
     playlist_id = _id_param(params, "playlistId")
     if not playlist_id:
         return subsonic_error(10, "Required parameter is missing: playlistId")
@@ -1943,7 +1955,7 @@ async def delete_playlist(request: Request):
         return params
     identity = await authenticate_subsonic(params)
     if not identity or not identity.get("username"):
-        return subsonic_error(40, "Wrong username or password")
+        return _auth_failure(params)
     playlist_id = _id_param(params, "id")
     if not playlist_id:
         return subsonic_error(10, "Required parameter is missing: id")
@@ -1965,7 +1977,7 @@ async def get_transcode_decision(request: Request):
     if isinstance(params, JSONResponse):
         return params
     if not await check_auth(params):
-        return subsonic_error(40, "Wrong username or password")
+        return _auth_failure(params)
     return subsonic_response({
         "transcodeDecision": {
             "transcode": False
@@ -1982,7 +1994,7 @@ async def scrobble(request: Request):
     if isinstance(params, JSONResponse):
         return params
     if not await check_auth(params):
-        return subsonic_error(40, "Wrong username or password")
+        return _auth_failure(params)
     track_id = _id_param(params, "id")
     submission = params.get("submission") in ("true", "1", True)
     if track_id and submission:
@@ -2020,9 +2032,9 @@ async def _reserve_token_quota(token_value: str, reserve_bytes: int) -> float:
     if not allowed:
         if "limit_exceeded" in str(reason):
             raise HTTPException(
-                status_code=429, detail=f"Bandwidth quota exceeded: {reason}"
+                status_code=429, detail="Bandwidth quota exceeded. Please try again later."
             )
-        raise HTTPException(status_code=403, detail=f"Invalid or expired API token: {reason}")
+        raise HTTPException(status_code=403, detail="Invalid or expired API token. Please sign in again.")
     return time.time()
 
 
@@ -2115,7 +2127,7 @@ async def stream_song(
         return params
     identity = await authenticate_subsonic(params)
     if not identity:
-        raise HTTPException(status_code=403, detail="Authentication failed")
+        return _auth_failure(params)
 
     # Token-authenticated streams reserve quota atomically before any bytes are
     # sent. Password streams have no token to account to.
@@ -2498,7 +2510,7 @@ async def get_cover_art(request: Request):
     if identity is None:
         identity = await authenticate_subsonic(params)
     if not identity:
-        return subsonic_error(40, "Wrong username or password")
+        return _auth_failure(params)
 
     # Token clients must pay for the image bytes they receive. Cover art has no
     # reliable size in the database, so reserve a bounded fallback up front and

@@ -208,6 +208,14 @@ function escapeHtml(str) {
 
 let scanStatusTimer = null;
 
+function channelStatusError(data) {
+  const status = data && data.status;
+  if (status === "not_found") return "Channel not found.";
+  if (status === "not_scanning") return "No active scan is running for this channel.";
+  if (status === "already_running") return "A scan is already running for this channel.";
+  return null;
+}
+
 async function loadChannels() {
   const container = document.getElementById("channels-list");
   try {
@@ -364,11 +372,15 @@ async function saveBotPool() {
   const raw = document.getElementById("multi-tokens-input").value;
   const tokens = raw.split("\n").map(t => t.trim()).filter(Boolean);
   try {
-    await fetch("/api/settings", {
+    const res = await fetch("/api/settings", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ multi_tokens: tokens }),
     });
+    if (!res.ok) {
+      alert(await responseErrorMessage(res, "Failed to update bot pool"));
+      return;
+    }
     alert("Multi-bot pool synchronized successfully!");
     loadClients();
   } catch (e) {
@@ -389,11 +401,15 @@ async function saveServerSettings() {
   if (pass) payload.subsonic_pass = pass;
 
   try {
-    await fetch("/api/settings", {
+    const res = await fetch("/api/settings", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
+    if (!res.ok) {
+      alert(await responseErrorMessage(res, "Error saving settings"));
+      return;
+    }
     alert("Settings saved successfully!");
   } catch (e) {
     alert("Error saving settings: " + e);
@@ -402,31 +418,63 @@ async function saveServerSettings() {
 
 // Channel actions
 async function startScan(cid) {
-  await fetch(`/api/channels/${cid}/scan`, { method: "POST" });
-  loadChannels();
+  try {
+    const res = await fetch(`/api/channels/${cid}/scan`, { method: "POST" });
+    if (!res.ok) return alert(await responseErrorMessage(res, "Failed to start scan"));
+    const statusError = channelStatusError(await res.json().catch(() => ({})));
+    if (statusError) return alert(statusError);
+    loadChannels();
+  } catch (e) {
+    alert("Error starting scan: " + e);
+  }
 }
 
 async function pauseScan(cid) {
-  await fetch(`/api/channels/${cid}/pause`, { method: "POST" });
-  loadChannels();
+  try {
+    const res = await fetch(`/api/channels/${cid}/pause`, { method: "POST" });
+    if (!res.ok) return alert(await responseErrorMessage(res, "Failed to pause scan"));
+    const statusError = channelStatusError(await res.json().catch(() => ({})));
+    if (statusError) return alert(statusError);
+    loadChannels();
+  } catch (e) {
+    alert("Error pausing scan: " + e);
+  }
 }
 
 async function cancelScan(cid) {
-  await fetch(`/api/channels/${cid}/cancel`, { method: "POST" });
-  loadChannels();
+  try {
+    const res = await fetch(`/api/channels/${cid}/cancel`, { method: "POST" });
+    if (!res.ok) return alert(await responseErrorMessage(res, "Failed to cancel scan"));
+    const statusError = channelStatusError(await res.json().catch(() => ({})));
+    if (statusError) return alert(statusError);
+    loadChannels();
+  } catch (e) {
+    alert("Error cancelling scan: " + e);
+  }
 }
 
 async function deleteChannel(cid) {
   if (!confirm(`Are you sure you want to remove channel ${cid} from monitoring?`)) return;
-  await fetch(`/api/channels/${cid}`, { method: "DELETE" });
-  loadChannels();
+  try {
+    const res = await fetch(`/api/channels/${cid}`, { method: "DELETE" });
+    if (!res.ok) return alert(await responseErrorMessage(res, "Failed to remove channel"));
+    const statusError = channelStatusError(await res.json().catch(() => ({})));
+    if (statusError) return alert(statusError);
+    loadChannels();
+  } catch (e) {
+    alert("Error removing channel: " + e);
+  }
 }
 
 async function clearChannelData(cid) {
   if (!confirm(`Are you sure you want to clear all scanned tracks for channel ${cid} and reset its scan cursor to 0?\n\nThis will remove indexed tracks for this channel so you can re-index fresh.`)) return;
   try {
     const res = await fetch(`/api/channels/${cid}/clear`, { method: "POST" });
-    const data = await res.json();
+    if (!res.ok) {
+      alert(await responseErrorMessage(res, "Error clearing channel"));
+      return;
+    }
+    const data = await res.json().catch(() => ({}));
     alert(`Channel cleared! ${data.deleted_tracks || 0} tracks removed.`);
     loadChannels();
   } catch (e) {
@@ -443,7 +491,11 @@ async function confirmClearScanDatabase() {
 
   try {
     const res = await fetch("/api/scan/clear", { method: "POST" });
-    const data = await res.json();
+    if (!res.ok) {
+      alert(await responseErrorMessage(res, "Error clearing scan database"));
+      return;
+    }
+    const data = await res.json().catch(() => ({}));
     alert(`Scan database cleared successfully!\n\nDeleted:\n• ${data.deleted_tracks || 0} tracks\n• ${data.deleted_albums || 0} albums\n• ${data.deleted_artists || 0} artists`);
     loadChannels();
   } catch (e) {
@@ -473,8 +525,8 @@ async function submitAddChannel() {
       body: JSON.stringify({ channel_id: cid, title, start_scan: scanNow }),
     });
     if (!res.ok) {
-      const err = await res.json();
-      return alert(err.detail || "Failed to add channel");
+      alert(await responseErrorMessage(res, "Failed to add channel"));
+      return;
     }
     closeAddChannelModal();
     document.getElementById("modal-channel-id").value = "";

@@ -74,7 +74,7 @@
           <p class="label-caps">Profile picture</p>
           <p class="text-[11px] text-zinc-500">PNG, JPEG, or WebP up to 2 MB. Images are cropped to a square and stored privately on this server.</p>
           <div class="flex flex-col sm:flex-row sm:items-center gap-3">
-            <input id="avatar-file" type="file" accept="image/png,image/jpeg,image/webp" class="field flex-1 min-w-0 px-3 py-2.5 text-xs">
+            <input id="avatar-file" type="file" accept="image/png,image/jpeg,image/webp" onchange="previewAvatar(this)" class="field flex-1 min-w-0 px-3 py-2.5 text-xs">
             <button type="button" onclick="uploadAvatar()" class="btn-primary h-11 px-4 text-xs shrink-0">
               <i class="fa-solid fa-upload mr-2"></i>Upload
             </button>
@@ -238,25 +238,14 @@
     el.classList.remove('hidden');
   }
 
-  async function responseErrorMessage(response, fallback) {
-    let detail = '';
-    try {
-      const data = await response.clone().json();
-      detail = typeof data?.detail === 'string' ? data.detail : (typeof data?.message === 'string' ? data.message : '');
-    } catch (_) {}
-    if (!detail) {
-      if (response.status === 413) {
-        return `${fallback}: File or request is too large.`;
-      }
-      const contentType = (response.headers?.get('content-type') || '').toLowerCase();
-      if (!contentType.includes('text/html')) {
-        try {
-          const text = (await response.text()).trim();
-          if (text && !text.startsWith('<')) detail = text;
-        } catch (_) {}
-      }
+  // base.html defines the shared responseErrorMessage helper. Keep only the
+  // profile-specific 413 wording here instead of parsing responses again.
+  async function profileErrorMessage(res, fallback) {
+    const message = await window.responseErrorMessage(res, fallback);
+    if (res && res.status === 413 && !String(message).includes('File or request is too large.')) {
+      return `${message || fallback}: File or request is too large.`;
     }
-    return detail ? `${fallback}: ${detail}` : (response.status ? `${fallback} (HTTP ${response.status})` : fallback);
+    return message || fallback;
   }
 
   function fileSizeLabel(bytes) {
@@ -364,7 +353,7 @@
         credentials: 'same-origin',
         body: JSON.stringify(payload),
       });
-      if (!res.ok) throw new Error(await responseErrorMessage(res, 'Could not save profile details'));
+      if (!res.ok) throw new Error(await profileErrorMessage(res, 'Could not save profile details'));
       const data = await res.json();
       window.tgmusicProfile = data.profile;
       syncGlobalProfile(data.profile);
@@ -411,7 +400,7 @@
     body.append('file', file);
     try {
       const res = await fetch('/api/profile/avatar', { method: 'POST', body, credentials: 'same-origin' });
-      if (!res.ok) throw new Error(await responseErrorMessage(res, 'Upload failed'));
+      if (!res.ok) throw new Error(await profileErrorMessage(res, 'Upload failed'));
       const data = await res.json();
       if (avatarObjectUrl) URL.revokeObjectURL(avatarObjectUrl);
       avatarObjectUrl = null;
@@ -428,7 +417,7 @@
   async function removeAvatar() {
     try {
       const res = await fetch('/api/profile/avatar', { method: 'DELETE', credentials: 'same-origin' });
-      if (!res.ok) throw new Error(await responseErrorMessage(res, 'Could not remove profile picture'));
+      if (!res.ok) throw new Error(await profileErrorMessage(res, 'Could not remove profile picture'));
       const data = await res.json();
       if (avatarObjectUrl) URL.revokeObjectURL(avatarObjectUrl);
       avatarObjectUrl = null;
@@ -480,7 +469,7 @@
     if (!list) return;
     try {
       const res = await fetch('/api/profile/sessions', { credentials: 'same-origin' });
-      if (!res.ok) throw new Error(await responseErrorMessage(res, 'Could not load sessions'));
+      if (!res.ok) throw new Error(await profileErrorMessage(res, 'Could not load sessions'));
       const data = await res.json();
       const sessions = data.sessions || [];
       if (!sessions.length) {
@@ -512,7 +501,7 @@
       const res = await fetch(`/api/profile/sessions/${encodeURIComponent(sessionId)}`, {
         method: 'DELETE', credentials: 'same-origin',
       });
-      if (!res.ok) throw new Error(await responseErrorMessage(res, 'Could not revoke session'));
+      if (!res.ok) throw new Error(await profileErrorMessage(res, 'Could not revoke session'));
       setProfileStatus('Session revoked.');
       await loadSessions();
     } catch (error) {
@@ -526,7 +515,7 @@
       const res = await fetch('/api/profile/sessions/revoke-all', {
         method: 'POST', credentials: 'same-origin',
       });
-      if (!res.ok) throw new Error(await responseErrorMessage(res, 'Could not sign out other devices'));
+      if (!res.ok) throw new Error(await profileErrorMessage(res, 'Could not sign out other devices'));
       const data = await res.json();
       setProfileStatus(`Signed out ${data.revoked || 0} other session(s).`);
       await loadSessions();
@@ -560,7 +549,7 @@
           current_password: current, new_password: next, confirm_password: confirm,
         }),
       });
-      if (!res.ok) throw new Error(await responseErrorMessage(res, 'Could not change password'));
+      if (!res.ok) throw new Error(await profileErrorMessage(res, 'Could not change password'));
       const data = await res.json();
       ['current-password', 'new-password', 'confirm-password'].forEach((id) => {
         const el = document.getElementById(id);
@@ -578,7 +567,7 @@
     if (!list) return;
     try {
       const res = await fetch('/api/profile/tokens', { credentials: 'same-origin' });
-      if (!res.ok) throw new Error(await responseErrorMessage(res, 'Could not load tokens'));
+      if (!res.ok) throw new Error(await profileErrorMessage(res, 'Could not load tokens'));
       const data = await res.json();
       const tokens = data.tokens || [];
       if (!tokens.length) {
@@ -620,7 +609,7 @@
         credentials: 'same-origin',
         body: JSON.stringify({ name, expires_days: Number(expiryInput && expiryInput.value || 0) }),
       });
-      if (!res.ok) throw new Error(await responseErrorMessage(res, 'Could not create token'));
+      if (!res.ok) throw new Error(await profileErrorMessage(res, 'Could not create token'));
       const data = await res.json();
       const panel = document.getElementById('new-token-panel');
       const value = document.getElementById('new-token-value');
@@ -655,7 +644,7 @@
       const res = await fetch(`/api/profile/tokens/${encodeURIComponent(tokenId)}`, {
         method: 'DELETE', credentials: 'same-origin',
       });
-      if (!res.ok) throw new Error(await responseErrorMessage(res, 'Could not revoke token'));
+      if (!res.ok) throw new Error(await profileErrorMessage(res, 'Could not revoke token'));
       setProfileStatus('Token revoked.');
       await loadProfileTokens();
     } catch (error) {

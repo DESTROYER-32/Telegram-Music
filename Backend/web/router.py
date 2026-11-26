@@ -241,7 +241,7 @@ def quota_denial(reason: str) -> HTTPException:
     if reason == "expired":
         return HTTPException(status_code=403, detail="Subscription / Access token has expired")
     if "limit_exceeded" in reason:
-        return HTTPException(status_code=429, detail=f"Bandwidth quota exceeded: {reason}")
+        return HTTPException(status_code=429, detail="Bandwidth quota exceeded. Please try again later.")
     return HTTPException(status_code=401, detail="Invalid API token")
 
 
@@ -277,7 +277,7 @@ async def require_stream_access(request: Request):
         if reason == "expired":
             raise HTTPException(status_code=403, detail="Subscription / Access token has expired")
         if "limit_exceeded" in reason:
-            raise HTTPException(status_code=429, detail=f"Bandwidth quota exceeded: {reason}")
+            raise HTTPException(status_code=429, detail="Bandwidth quota exceeded. Please try again later.")
         raise HTTPException(status_code=401, detail="Invalid API token")
 
     # 2. Subsonic Query Param Check
@@ -395,8 +395,8 @@ async def login_get(request: Request):
 @web_router.post("/login", response_class=HTMLResponse)
 async def login_post(
     request: Request,
-    username: str = Form(...),
-    password: str = Form(...),
+    username: str = Form(""),
+    password: str = Form(""),
 ):
     client_ip = extract_client_ip(request)
     if is_ip_rate_limited(client_ip):
@@ -412,6 +412,13 @@ async def login_post(
     expected_user, expected_pass = get_effective_subsonic_creds()
     clean_username = username.strip()
     clean_password = password.strip()
+    if not clean_username or not clean_password:
+        return templates.TemplateResponse(
+            request=request,
+            name="login.html",
+            context=_login_context(request, "Username and password are required."),
+            status_code=400,
+        )
     env_user_match = safe_str_compare(clean_username.lower(), expected_user.lower())
 
     # Local accounts take priority once a password has been set in the app.

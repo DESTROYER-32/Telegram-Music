@@ -305,8 +305,7 @@ async function submitCreateToken(e) {
     if (res.ok) {
       window.location.reload();
     } else {
-      const err = await res.json();
-      alert(err.detail || 'Failed to create token');
+      alert(await responseErrorMessage(res, 'Failed to create token'));
     }
   } catch (err) {
     alert('Error creating token: ' + err);
@@ -318,10 +317,7 @@ async function deleteToken(tokenId) {
   try {
     const res = await fetch(`/api/tokens/id/${encodeURIComponent(tokenId)}`, { method: 'DELETE' });
     if (res.ok) window.location.reload();
-    else {
-      const err = await res.json().catch(() => ({}));
-      alert(err.detail || 'Failed to revoke token');
-    }
+    else alert(await responseErrorMessage(res, 'Failed to revoke token'));
   } catch (err) {
     alert('Error deleting token: ' + err);
   }
@@ -342,8 +338,7 @@ async function submitCreateUser(e) {
     if (res.ok) {
       window.location.reload();
     } else {
-      const err = await res.json();
-      alert(err.detail || 'Failed to create user');
+      alert(await responseErrorMessage(res, 'Failed to create user'));
     }
   } catch (err) {
     alert('Error creating user: ' + err);
@@ -355,15 +350,19 @@ async function deleteUser(username) {
   try {
     const res = await fetch(`/api/users/${username}`, { method: 'DELETE' });
     if (res.ok) window.location.reload();
+    else alert(await responseErrorMessage(res, 'Failed to delete user'));
   } catch (err) {
     alert('Error deleting user: ' + err);
   }
 }
 
-function copyToClipboard(text, msg) {
-  navigator.clipboard.writeText(text).then(() => {
+async function copyToClipboard(text, msg) {
+  try {
+    await navigator.clipboard.writeText(text);
     alert(msg || 'Copied to clipboard!');
-  });
+  } catch (err) {
+    alert('Failed to copy to clipboard: ' + err);
+  }
 }
 </script>
 {% endblock %}

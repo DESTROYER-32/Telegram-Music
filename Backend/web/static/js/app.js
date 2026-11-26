@@ -212,6 +212,44 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   window.streamUrlFor = streamUrlFor;
 
+  // HEAD probes let the audio error handler show the server's reason even
+  // though HTMLMediaElement error events do not carry a fetch Response.
+  // A HEAD response has no body, so one bounded Range GET reads the server's
+  // error text for setup failures. Neither probe can see quota settlement or
+  // transfer failures that happen after playback begins; the GET is limited to
+  // one byte and aborted after headers, so it downloads no meaningful audio.
+  let currentStreamSrc = "";
+  let streamProbe = Promise.resolve(null);
+
+  async function probeStream(src, size) {
+    const fallback = "Playback failed for this track. Verify connection or format.";
+    async function failureMessage(res) {
+      const detail = await responseErrorMessage(res, "");
+      const reason = detail && !detail.startsWith("Request failed.") ? detail : `HTTP ${res.status}`;
+      return `${fallback} Server reason: ${reason}`;
+    }
+    try {
+      const head = await fetch(src, { method: "HEAD", credentials: "same-origin" });
+      if (!head.ok) return await failureMessage(head);
+      // Only probe when the size is known: without it the server ignores Range
+      // and reserves a 32 MB upper bound for an unknown-length stream.
+      if (!(Number(size) > 0)) return null;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 2000);
+      try {
+        const res = await fetch(src, {
+          headers: { Range: "bytes=0-0" },
+          credentials: "same-origin",
+          signal: controller.signal,
+        });
+        if (!res.ok) return await failureMessage(res);
+        controller.abort();
+      } catch (_) {}
+      finally { clearTimeout(timer); }
+    } catch (_) {}
+    return null;
+  }
+
   window.applyStreamQuality = function(mode) {
     const modes = window.STREAM_QUALITY_MODES || ["auto", "balanced", "data-saver", "lossless"];
     if (!modes.includes(mode)) return;
@@ -224,9 +262,17 @@ document.addEventListener("DOMContentLoaded", async () => {
       try { audio.currentTime = Math.min(position, audio.duration || position); } catch (_) {}
     };
     audio.addEventListener("loadedmetadata", restorePosition, { once: true });
-    audio.src = streamUrlFor(track);
+    currentStreamSrc = streamUrlFor(track);
+    audio.src = currentStreamSrc;
+    streamProbe = probeStream(currentStreamSrc, track.size);
     updateTrackUI(track);
-    if (wasPlaying) audio.play().catch(() => {});
+    if (wasPlaying) {
+      audio.play().catch(() => {
+        Promise.resolve(streamProbe).then((reason) => {
+          if (reason && (audio.currentSrc || audio.src) === currentStreamSrc) showToast(reason, "error");
+        });
+      });
+    }
   };
 
   document.addEventListener("tgmusic-quality-change", (event) => {
@@ -478,7 +524,9 @@ document.addEventListener("DOMContentLoaded", async () => {
         try {
           const ids = parsedQueue.map((t) => t && t.id).filter(Boolean);
           const res = await fetch(`/api/resolve-tracks?ids=${encodeURIComponent(ids.join(","))}`);
-          if (res.ok) {
+          if (!res.ok) {
+            showToast(await responseErrorMessage(res, "Could not upgrade the saved queue."), "error");
+          } else {
             const resolvedMap = new Map(
               (await res.json()).map((item) => [item.requested_id, item.track])
             );
@@ -488,7 +536,10 @@ document.addEventListener("DOMContentLoaded", async () => {
               return resolved || t;
             });
           }
-        } catch (_) {}
+        } catch (e) {
+          console.debug("Resolve saved tracks error:", e);
+          showToast("Could not upgrade the saved queue: " + e, "error");
+        }
       }
 
       queue = uniqueTracks(parsedQueue);
@@ -608,13 +659,18 @@ document.addEventListener("DOMContentLoaded", async () => {
     updateEffectiveVolume(t);
 
     // Direct stream endpoint, using the quality variant chosen by this browser.
-    audio.src = streamUrlFor(t);
+    currentStreamSrc = streamUrlFor(t);
+    audio.src = currentStreamSrc;
+    streamProbe = probeStream(currentStreamSrc, t.size);
     const coverUrl = `/rest/getCoverArt?id=${encodeURIComponent(t.id)}`;
     if (autoPlay) {
       const playPromise = audio.play();
       if (playPromise !== undefined) {
         playPromise.catch((e) => {
           console.warn("Autoplay notice:", e);
+          Promise.resolve(streamProbe).then((reason) => {
+            if (reason && (audio.currentSrc || audio.src) === currentStreamSrc) showToast(reason, "error");
+          });
         });
       }
     }
@@ -657,15 +713,18 @@ document.addEventListener("DOMContentLoaded", async () => {
   async function loadStarredList() {
     try {
       const res = await fetch("/api/starred");
-      if (res.ok) {
-        const data = await res.json();
-        currentStarredIds = new Set((data.songs || []).map((s) => s.id));
-        if (currentIndex >= 0 && queue[currentIndex]) {
-          updateLikeButtonState(queue[currentIndex].id);
-        }
+      if (!res.ok) {
+        showToast(await responseErrorMessage(res, "Could not load liked songs."), "error");
+        return;
+      }
+      const data = await res.json();
+      currentStarredIds = new Set((data.songs || []).map((s) => s.id));
+      if (currentIndex >= 0 && queue[currentIndex]) {
+        updateLikeButtonState(queue[currentIndex].id);
       }
     } catch (e) {
       console.error("Failed to load starred:", e);
+      showToast("Could not load liked songs: " + e, "error");
     }
   }
 
@@ -684,24 +743,21 @@ document.addEventListener("DOMContentLoaded", async () => {
     const t = queue[currentIndex];
     const isStarred = currentStarredIds.has(t.id);
     try {
-      if (isStarred) {
-        await fetch("/api/starred", {
-          method: "DELETE",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ song_id: t.id }),
-        });
-        currentStarredIds.delete(t.id);
-      } else {
-        await fetch("/api/starred", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ song_id: t.id }),
-        });
-        currentStarredIds.add(t.id);
+      const res = await fetch("/api/starred", {
+        method: isStarred ? "DELETE" : "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ song_id: t.id }),
+      });
+      if (!res.ok) {
+        showToast(await responseErrorMessage(res, "Could not update liked songs."), "error");
+        return;
       }
+      if (isStarred) currentStarredIds.delete(t.id);
+      else currentStarredIds.add(t.id);
       updateLikeButtonState(t.id);
     } catch (e) {
       console.error("Failed to toggle star:", e);
+      showToast("Could not update liked songs: " + e, "error");
     }
   };
 
@@ -724,11 +780,15 @@ document.addEventListener("DOMContentLoaded", async () => {
         const data = await res.json();
         currentLyrics = normalizeLyrics(data);
         renderLyrics(currentLyrics);
-      } else {
+      } else if (res.status === 404) {
         setLyricsHtml('<div class="py-10 text-xs text-zinc-400">No synchronized lyrics found for this track.</div>');
+      } else {
+        const reason = await responseErrorMessage(res, "Could not fetch lyrics.");
+        setLyricsHtml(`<div class="py-10 text-xs text-rose-400">${escapeHtml(reason)}</div>`);
       }
     } catch (e) {
-      setLyricsHtml('<div class="py-10 text-xs text-zinc-400">Could not fetch lyrics.</div>');
+      setLyricsHtml('<div class="py-10 text-xs text-rose-400">Could not fetch lyrics.</div>');
+      showToast("Could not fetch lyrics: " + e, "error");
     }
   }
 
@@ -1134,7 +1194,10 @@ document.addEventListener("DOMContentLoaded", async () => {
   async function loadHomeFeed() {
     try {
       const res = await fetch("/api/home");
-      if (!res.ok) return;
+      if (!res.ok) {
+        showToast(await responseErrorMessage(res, "Could not load the home feed."), "error");
+        return;
+      }
       const data = await res.json();
       data.recently_added = uniqueTracks(data.recently_added || []);
       data.top_tracks = uniqueTracks(data.top_tracks || []);
@@ -1269,6 +1332,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       }
     } catch (e) {
       console.error("Home feed error:", e);
+      showToast("Could not load the home feed: " + e, "error");
     }
   }
 
@@ -1347,7 +1411,10 @@ document.addEventListener("DOMContentLoaded", async () => {
   window.openAlbumDetail = async function(albumId) {
     try {
       const res = await fetch(`/api/tracks?album_id=${encodeURIComponent(albumId)}`);
-      if (!res.ok) return;
+      if (!res.ok) {
+        showToast(await responseErrorMessage(res, "Could not load album details."), "error");
+        return;
+      }
       const tracks = uniqueTracks(await res.json());
       if (!tracks.length) return;
 
@@ -1380,18 +1447,22 @@ document.addEventListener("DOMContentLoaded", async () => {
       switchStageView("detail");
     } catch (e) {
       console.error("Open album error:", e);
+      showToast("Could not load album details: " + e, "error");
     }
   };
 
   window.playAlbumDirect = async function(albumId) {
     try {
       const res = await fetch(`/api/tracks?album_id=${encodeURIComponent(albumId)}`);
-      if (res.ok) {
-        const tracks = uniqueTracks(await res.json());
-        if (tracks.length) window.playTrackList(tracks, 0);
+      if (!res.ok) {
+        showToast(await responseErrorMessage(res, "Could not play this album."), "error");
+        return;
       }
+      const tracks = uniqueTracks(await res.json());
+      if (tracks.length) window.playTrackList(tracks, 0);
     } catch (e) {
       console.error("Play album direct error:", e);
+      showToast("Could not play this album: " + e, "error");
     }
   };
 
@@ -1401,6 +1472,8 @@ document.addEventListener("DOMContentLoaded", async () => {
         fetch(`/api/artists/${encodeURIComponent(artistId)}/info`),
         fetch(`/api/albums?artist_id=${encodeURIComponent(artistId)}`),
       ]);
+      if (!artRes.ok) showToast(await responseErrorMessage(artRes, "Could not load artist details."), "error");
+      if (!albRes.ok) showToast(await responseErrorMessage(albRes, "Could not load albums for this artist."), "error");
       const artData = artRes.ok ? await artRes.json() : {};
       const albums = albRes.ok ? await albRes.json() : [];
 
@@ -1412,6 +1485,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
       // Fetch tracks by this artist
       const tracksRes = await fetch(`/api/tracks?q=${encodeURIComponent(artName)}&limit=100`);
+      if (!tracksRes.ok) showToast(await responseErrorMessage(tracksRes, "Could not load tracks for this artist."), "error");
       const tracks = tracksRes.ok ? await tracksRes.json() : [];
 
       const tbody = document.getElementById("detail-tracks-body");
@@ -1433,6 +1507,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       switchStageView("detail");
     } catch (e) {
       console.error("Open artist error:", e);
+      showToast("Could not load artist details: " + e, "error");
     }
   };
 
@@ -1440,12 +1515,15 @@ document.addEventListener("DOMContentLoaded", async () => {
   async function loadUserPlaylists() {
     try {
       const res = await fetch("/api/playlists");
-      if (res.ok) {
-        userPlaylists = await res.json();
-        renderPlaylistsSidebar();
+      if (!res.ok) {
+        showToast(await responseErrorMessage(res, "Could not load playlists."), "error");
+        return;
       }
+      userPlaylists = await res.json();
+      renderPlaylistsSidebar();
     } catch (e) {
       console.error("Load playlists error:", e);
+      showToast("Could not load playlists: " + e, "error");
     }
   }
 
@@ -1501,13 +1579,16 @@ document.addEventListener("DOMContentLoaded", async () => {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ name }),
       });
-      if (res.ok) {
-        input.value = "";
-        closeNewPlaylistModal();
-        await loadUserPlaylists();
+      if (!res.ok) {
+        showToast(await responseErrorMessage(res, "Failed to create playlist."), "error");
+        return;
       }
+      input.value = "";
+      closeNewPlaylistModal();
+      await loadUserPlaylists();
     } catch (e) {
-      alert("Failed to create playlist: " + e);
+      console.error("Create playlist error:", e);
+      showToast("Failed to create playlist: " + e, "error");
     }
   };
 
@@ -1515,27 +1596,39 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (!confirm("Delete this playlist?")) return;
     try {
       const res = await fetch(`/api/playlists/${id}`, { method: "DELETE" });
-      if (res.ok) await loadUserPlaylists();
+      if (!res.ok) {
+        showToast(await responseErrorMessage(res, "Failed to delete playlist."), "error");
+        return;
+      }
+      await loadUserPlaylists();
     } catch (e) {
-      alert("Delete playlist error: " + e);
+      console.error("Delete playlist error:", e);
+      showToast("Failed to delete playlist: " + e, "error");
     }
   };
 
   window.loadSmartPlaylist = async function(smartId) {
     try {
       const res = await fetch(`/api/playlists/smart/${smartId}`);
-      if (!res.ok) return;
+      if (!res.ok) {
+        showToast(await responseErrorMessage(res, "Could not load this playlist."), "error");
+        return;
+      }
       const pl = await res.json();
       displayPlaylistTracks(pl);
     } catch (e) {
       console.error("Load smart playlist error:", e);
+      showToast("Could not load this playlist: " + e, "error");
     }
   };
 
   window.loadStarredPlaylist = async function() {
     try {
       const res = await fetch("/api/starred");
-      if (!res.ok) return;
+      if (!res.ok) {
+        showToast(await responseErrorMessage(res, "Could not load liked songs."), "error");
+        return;
+      }
       const data = await res.json();
       const songs = data.songs || [];
       displayPlaylistTracks({
@@ -1545,17 +1638,22 @@ document.addEventListener("DOMContentLoaded", async () => {
       });
     } catch (e) {
       console.error("Load starred playlist error:", e);
+      showToast("Could not load liked songs: " + e, "error");
     }
   };
 
   window.openPlaylistDetail = async function(plId) {
     try {
       const res = await fetch(`/api/playlists/${encodeURIComponent(plId)}`);
-      if (!res.ok) return;
+      if (!res.ok) {
+        showToast(await responseErrorMessage(res, "Could not load this playlist."), "error");
+        return;
+      }
       const pl = await res.json();
       displayPlaylistTracks(pl);
     } catch (e) {
       console.error("Open playlist detail error:", e);
+      showToast("Could not load this playlist: " + e, "error");
     }
   };
 
@@ -1592,25 +1690,30 @@ document.addEventListener("DOMContentLoaded", async () => {
     cont.innerHTML = '<div class="col-span-full py-12 text-center text-zinc-500"><i class="fa-solid fa-spinner fa-spin mr-2"></i>Loading albums...</div>';
     try {
       const res = await fetch("/api/albums");
-      if (res.ok) {
-        const albums = await res.json();
-        cont.innerHTML = albums.map((alb) => `
-          <div onclick="openAlbumDetail('${alb.id}')" class="glass-card p-2 sm:p-3 rounded-2xl cursor-pointer group space-y-2">
-            <div class="relative rounded-xl overflow-hidden aspect-square bg-zinc-800">
-              <img src="/rest/getCoverArt?id=${encodeURIComponent(alb.id)}" class="w-full h-full object-cover group-hover:scale-105 transition duration-300" onerror="this.onerror=null;this.src='/rest/getCoverArt?id=default'">
-              <button onclick="event.stopPropagation(); playAlbumDirect('${alb.id}')" class="play-overlay-btn absolute bottom-2 right-2 w-11 h-11 rounded-full bg-purple-500 text-white flex items-center justify-center shadow-lg shadow-purple-500/30 hover:scale-110" aria-label="Play album">
-                <i class="fa-solid fa-play ml-0.5 text-xs"></i>
-              </button>
-            </div>
-            <div class="space-y-0.5 truncate">
-              <div class="text-xs font-bold text-white truncate">${escapeHtml(alb.title)}</div>
-              <div class="text-[11px] text-zinc-400 truncate">${escapeHtml(alb.artist_name || "")}</div>
-            </div>
-          </div>
-        `).join("");
+      if (!res.ok) {
+        showToast(await responseErrorMessage(res, "Could not load albums."), "error");
+        cont.innerHTML = '<div class="col-span-full py-12 text-center text-rose-400">Failed to load albums.</div>';
+        return;
       }
+      const albums = await res.json();
+      cont.innerHTML = albums.map((alb) => `
+        <div onclick="openAlbumDetail('${alb.id}')" class="glass-card p-2 sm:p-3 rounded-2xl cursor-pointer group space-y-2">
+          <div class="relative rounded-xl overflow-hidden aspect-square bg-zinc-800">
+            <img src="/rest/getCoverArt?id=${encodeURIComponent(alb.id)}" class="w-full h-full object-cover group-hover:scale-105 transition duration-300" onerror="this.onerror=null;this.src='/rest/getCoverArt?id=default'">
+            <button onclick="event.stopPropagation(); playAlbumDirect('${alb.id}')" class="play-overlay-btn absolute bottom-2 right-2 w-11 h-11 rounded-full bg-purple-500 text-white flex items-center justify-center shadow-lg shadow-purple-500/30 hover:scale-110" aria-label="Play album">
+              <i class="fa-solid fa-play ml-0.5 text-xs"></i>
+            </button>
+          </div>
+          <div class="space-y-0.5 truncate">
+            <div class="text-xs font-bold text-white truncate">${escapeHtml(alb.title)}</div>
+            <div class="text-[11px] text-zinc-400 truncate">${escapeHtml(alb.artist_name || "")}</div>
+          </div>
+        </div>
+      `).join("");
     } catch (e) {
-      cont.innerHTML = '<div class="col-span-full py-12 text-center text-zinc-500">Failed to load albums.</div>';
+      console.error("Load albums error:", e);
+      cont.innerHTML = '<div class="col-span-full py-12 text-center text-rose-400">Failed to load albums.</div>';
+      showToast("Could not load albums: " + e, "error");
     }
   }
 
@@ -1620,22 +1723,27 @@ document.addEventListener("DOMContentLoaded", async () => {
     cont.innerHTML = '<div class="col-span-full py-12 text-center text-zinc-500"><i class="fa-solid fa-spinner fa-spin mr-2"></i>Loading artists...</div>';
     try {
       const res = await fetch("/api/artists");
-      if (res.ok) {
-        const artists = await res.json();
-        cont.innerHTML = artists.map((art) => `
-          <div onclick="openArtistDetail('${art.id}')" class="glass-card p-2 sm:p-3 rounded-2xl cursor-pointer group text-center space-y-2">
-            <div class="w-16 h-16 sm:w-24 sm:h-24 mx-auto rounded-full overflow-hidden bg-zinc-800 border-2 border-zinc-700/60 shadow-lg">
-              <img src="/rest/getCoverArt?id=${encodeURIComponent(art.id)}" class="w-full h-full object-cover group-hover:scale-105 transition duration-300" onerror="this.onerror=null;this.src='/rest/getCoverArt?id=default'">
-            </div>
-            <div class="space-y-0.5 truncate">
-              <div class="text-xs font-bold text-white truncate">${escapeHtml(art.name)}</div>
-              <div class="text-[10px] text-zinc-400">${art.album_count || 1} albums</div>
-            </div>
-          </div>
-        `).join("");
+      if (!res.ok) {
+        showToast(await responseErrorMessage(res, "Could not load artists."), "error");
+        cont.innerHTML = '<div class="col-span-full py-12 text-center text-rose-400">Failed to load artists.</div>';
+        return;
       }
+      const artists = await res.json();
+      cont.innerHTML = artists.map((art) => `
+        <div onclick="openArtistDetail('${art.id}')" class="glass-card p-2 sm:p-3 rounded-2xl cursor-pointer group text-center space-y-2">
+          <div class="w-16 h-16 sm:w-24 sm:h-24 mx-auto rounded-full overflow-hidden bg-zinc-800 border-2 border-zinc-700/60 shadow-lg">
+            <img src="/rest/getCoverArt?id=${encodeURIComponent(art.id)}" class="w-full h-full object-cover group-hover:scale-105 transition duration-300" onerror="this.onerror=null;this.src='/rest/getCoverArt?id=default'">
+          </div>
+          <div class="space-y-0.5 truncate">
+            <div class="text-xs font-bold text-white truncate">${escapeHtml(art.name)}</div>
+            <div class="text-[10px] text-zinc-400">${art.album_count || 1} albums</div>
+          </div>
+        </div>
+      `).join("");
     } catch (e) {
-      cont.innerHTML = '<div class="col-span-full py-12 text-center text-zinc-500">Failed to load artists.</div>';
+      console.error("Load artists error:", e);
+      cont.innerHTML = '<div class="col-span-full py-12 text-center text-rose-400">Failed to load artists.</div>';
+      showToast("Could not load artists: " + e, "error");
     }
   }
 
@@ -1648,15 +1756,21 @@ document.addEventListener("DOMContentLoaded", async () => {
     try {
       const url = query ? `/api/tracks?q=${encodeURIComponent(query)}&limit=500` : "/api/tracks?limit=500";
       const res = await fetch(url);
-      if (res.ok) {
-        fullLibrary = uniqueTracks(await res.json());
-        window.fullLibrary = fullLibrary;
-        window.renderedLibraryTracks = fullLibrary;
-        renderLibraryTable(fullLibrary);
+      if (!res.ok) {
+        showToast(await responseErrorMessage(res, "Could not load the library."), "error");
+        tbody.innerHTML = '<tr><td colspan="7" class="text-center py-12 text-rose-400">Failed to load tracks.</td></tr>';
+        if (mobileList) mobileList.innerHTML = '<div class="py-10 text-center text-xs text-rose-400">Failed to load tracks.</div>';
+        return;
       }
+      fullLibrary = uniqueTracks(await res.json());
+      window.fullLibrary = fullLibrary;
+      window.renderedLibraryTracks = fullLibrary;
+      renderLibraryTable(fullLibrary);
     } catch (e) {
-      tbody.innerHTML = '<tr><td colspan="7" class="text-center py-12 text-zinc-500">Failed to load tracks.</td></tr>';
-      if (mobileList) mobileList.innerHTML = '<div class="py-10 text-center text-xs text-zinc-500">Failed to load tracks.</div>';
+      console.error("Load library error:", e);
+      tbody.innerHTML = '<tr><td colspan="7" class="text-center py-12 text-rose-400">Failed to load tracks.</td></tr>';
+      if (mobileList) mobileList.innerHTML = '<div class="py-10 text-center text-xs text-rose-400">Failed to load tracks.</div>';
+      showToast("Could not load the library: " + e, "error");
     }
   }
 
@@ -1895,9 +2009,14 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   audio.addEventListener("error", (e) => {
     console.error("Audio playback error event:", e, audio.error);
-    showToast("Playback failed for this track. Verify connection or format.", "error");
-    updatePlayIcons(false);
-    document.body.classList.remove("is-playing");
+    const src = audio.currentSrc || audio.src;
+    const reasonPromise = src === currentStreamSrc ? streamProbe : Promise.resolve(null);
+    Promise.resolve(reasonPromise).then((reason) => {
+      if ((audio.currentSrc || audio.src) !== src) return;
+      showToast(reason || "Playback failed for this track. Verify connection or format.", "error");
+      updatePlayIcons(false);
+      document.body.classList.remove("is-playing");
+    });
   });
 
   // --- Keyboard Shortcuts ---

@@ -8,6 +8,7 @@ from typing import Any, Callable, cast
 import uvicorn
 from pyrogram import idle
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -27,7 +28,7 @@ from Backend.telegram.clients import (
 )
 from Backend.telegram.scanner import register_channel_listeners
 from Backend.subsonic.auth import validate_effective_subsonic_credentials
-from Backend.subsonic.router import router as subsonic_router
+from Backend.subsonic.router import router as subsonic_router, subsonic_error
 from Backend.web.router import web_router
 
 app = FastAPI(
@@ -98,16 +99,30 @@ def _response_has_cookie(response, name: str) -> bool:
     return False
 
 
-def _csrf_rejection() -> JSONResponse:
-    response = JSONResponse(status_code=403, content={"detail": "CSRF token missing or invalid"})
+def _wants_login_html(request: Request) -> bool:
+    """Whether a rejected request came from the native, server-rendered login form."""
+    path = getattr(getattr(request, "url", None), "path", "") or ""
+    if path != "/login":
+        return False
+    return "text/html" in request.headers.get("accept", "").lower()
+
+
+def _json_error(status_code: int, detail: str):
+    response = JSONResponse(status_code=status_code, content={"detail": detail})
     response.headers[NOSNIFF_HEADER_NAME] = "nosniff"
     return response
 
 
-def _login_form_too_large() -> JSONResponse:
-    response = JSONResponse(status_code=413, content={"detail": "Login form is too large"})
-    response.headers[NOSNIFF_HEADER_NAME] = "nosniff"
-    return response
+async def _csrf_rejection(request: Request):
+    if _wants_login_html(request):
+        return await _login_html_error(request, "CSRF token missing or invalid", 403)
+    return _json_error(403, "CSRF token missing or invalid")
+
+
+async def _login_form_too_large(request: Request):
+    if _wants_login_html(request):
+        return await _login_html_error(request, "Login form is too large", 413)
+    return _json_error(413, "Login form is too large")
 
 
 async def _read_bounded_login_body(request: Request) -> tuple[bytes, bool]:
@@ -194,10 +209,10 @@ class CSRFMiddleware(BaseHTTPMiddleware):
             # when the header token is valid: a valid header must not bypass
             # the 413 guard.
             if not csrf_cookie:
-                return _csrf_rejection()
+                return await _csrf_rejection(request)
             _, too_large = await _read_bounded_login_body(request)
             if too_large:
-                return _login_form_too_large()
+                return await _login_form_too_large(request)
             if not header_valid:
                 form_token, _ = await _login_form_csrf_token(request)
                 login_token_valid = bool(
@@ -205,9 +220,9 @@ class CSRFMiddleware(BaseHTTPMiddleware):
                 )
 
         if (api_write or logout_write) and not header_valid:
-            return _csrf_rejection()
+            return await _csrf_rejection(request)
         if login_write and not login_token_valid:
-            return _csrf_rejection()
+            return await _csrf_rejection(request)
 
         response = await call_next(request)
         response.headers[NOSNIFF_HEADER_NAME] = "nosniff"
@@ -258,6 +273,54 @@ ERROR_COPY = {
 }
 
 
+async def _login_html_error(request: Request, message: str, status_code: int):
+    """Render the styled login banner for middleware-level login rejections."""
+    from Backend.web.router import LOGIN_CSRF_COOKIE_NAME, _login_context
+
+    context = _login_context(request, message, plant_csrf=True)
+    response = error_templates.TemplateResponse(
+        request=request,
+        name="login.html",
+        context=context,
+        status_code=status_code,
+    )
+    if context["csrf_token"] and not _response_has_cookie(response, LOGIN_CSRF_COOKIE_NAME):
+        response.set_cookie(
+            LOGIN_CSRF_COOKIE_NAME,
+            context["csrf_token"],
+            httponly=False,  # readable by the same-origin fetch wrapper
+            secure=_cookies_need_secure_flag(request),
+            samesite="lax",
+            path="/",
+        )
+    response.headers[NOSNIFF_HEADER_NAME] = "nosniff"
+    return response
+
+
+def _rest_error_code(status_code: int) -> int:
+    """Map an HTTP failure to the repo's Subsonic error-code conventions."""
+    return {
+        400: 10,
+        401: 40,
+        403: 40,
+        404: 70,
+        405: 50,
+        503: 0,
+    }.get(status_code, 0)
+
+
+def _public_rest_detail(status_code: int, detail: Any) -> str:
+    """Keep deliberate messages, but never expose exception internals."""
+    if status_code == 500:
+        return "Internal server error"
+    if isinstance(detail, (dict, list)):
+        return "The request could not be completed"
+    text = str(detail or "").strip()
+    if not text:
+        return "Internal server error" if status_code >= 500 else "The request could not be completed"
+    return text
+
+
 def _wants_json_error(request) -> bool:
     path = getattr(getattr(request, "url", None), "path", "") or ""
     return path.startswith(("/api/", "/rest/", "/static/"))
@@ -290,6 +353,12 @@ def _error_context(request, status_code: int, detail: str = "") -> dict:
 
 @app.exception_handler(StarletteHTTPException)
 async def http_exception_handler(request, exc: StarletteHTTPException):
+    path = getattr(getattr(request, "url", None), "path", "") or ""
+    if path.startswith("/rest/"):
+        return subsonic_error(
+            _rest_error_code(exc.status_code),
+            _public_rest_detail(exc.status_code, exc.detail),
+        )
     if _wants_json_error(request):
         detail = exc.detail if exc.status_code < 500 else "Internal server error"
         return JSONResponse(
@@ -305,9 +374,42 @@ async def http_exception_handler(request, exc: StarletteHTTPException):
     )
 
 
+def _validation_error_message(exc: RequestValidationError) -> str:
+    """Flatten FastAPI's raw validation arrays into one readable message."""
+    parts = []
+    for error in exc.errors()[:3]:
+        location = ".".join(
+            str(part) for part in error.get("loc", ()) if part not in ("body", "query", "path")
+        )
+        message = str(error.get("msg") or "Invalid value")
+        parts.append(f"{location}: {message}" if location else message)
+    return "Invalid request: " + ("; ".join(parts) if parts else "check the submitted values")
+
+
+@app.exception_handler(RequestValidationError)
+async def request_validation_error_handler(request, exc: RequestValidationError):
+    message = _validation_error_message(exc)
+    path = getattr(getattr(request, "url", None), "path", "") or ""
+    if path.startswith("/rest/"):
+        return subsonic_error(10, message)
+    if path == "/login" and _wants_login_html(request):
+        return await _login_html_error(request, message, 422)
+    if _wants_json_error(request):
+        return JSONResponse(status_code=422, content={"detail": message})
+    return error_templates.TemplateResponse(
+        request=request,
+        name="error.html",
+        context=_error_context(request, 400, message),
+        status_code=400,
+    )
+
+
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(request, exc: Exception):
     LOGGER.exception("Unhandled error on %s %s", request.method, request.url.path, exc_info=exc)
+    path = getattr(getattr(request, "url", None), "path", "") or ""
+    if path.startswith("/rest/"):
+        return subsonic_error(0, "Internal server error")
     if _wants_json_error(request):
         return JSONResponse(status_code=500, content={"detail": "Internal server error"})
     return error_templates.TemplateResponse(

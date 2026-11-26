@@ -4,6 +4,7 @@
 
 {% block content %}
 <div class="max-w-7xl mx-auto px-4 lg:px-8 py-8 space-y-8 pb-32">
+  <div id="dashboard-status" role="status" aria-live="polite" class="hidden px-4 py-2.5 rounded-xl border border-amber-500/30 bg-amber-500/10 text-xs text-amber-300"></div>
 
   <!-- Welcome / Status Header -->
   <div class="flex flex-col md:flex-row md:items-center justify-between gap-4">
@@ -217,7 +218,7 @@
         <span class="label-caps block mb-1">Server URL</span>
         <div class="flex items-center justify-between">
           <code class="text-xs font-mono text-purple-300 truncate" id="subsonic-url-display"></code>
-          <button onclick="copyToClipboard(document.getElementById('subsonic-url-display').textContent)" class="text-zinc-400 hover:text-white p-1" title="Copy">
+          <button onclick="copyToClipboard(subsonicUrl())" class="text-zinc-400 hover:text-white p-1" title="Copy">
             <i class="fa-solid fa-copy text-xs"></i>
           </button>
         </div>
@@ -325,6 +326,8 @@
   <div class="w-full shrink-0 pointer-events-none" style="height: 5rem;" aria-hidden="true"></div>
 </div>
 
+<div id="dashboard-player-error" role="alert" aria-live="polite" class="fixed bottom-20 left-1/2 -translate-x-1/2 z-50 hidden max-w-[90vw] px-4 py-2.5 rounded-xl border border-rose-500/30 bg-rose-500/10 text-xs text-rose-300"></div>
+
 <!-- Mini Floating Audio Player -->
 <div id="mini-player" class="fixed bottom-0 left-0 right-0 h-20 bg-zinc-900/95 backdrop-blur-xl border-t border-zinc-800 px-6 hidden items-center justify-between z-50">
   <div class="flex items-center space-x-3 w-1/3">
@@ -371,16 +374,57 @@ function escapeHtml(str) {
     .replace(/'/g, "&#039;");
 }
 
-function copyToClipboard(text) {
-  navigator.clipboard.writeText(text);
-  alert("Copied to clipboard: " + text);
+function subsonicUrl() {
+  return window.location.origin + "/rest";
+}
+
+let dashboardStatusVisible = false;
+function showDashboardStatus(message) {
+  const el = document.getElementById("dashboard-status");
+  if (!el) return;
+  if (message) {
+    el.textContent = message;
+    el.classList.remove("hidden");
+    dashboardStatusVisible = true;
+  } else if (dashboardStatusVisible) {
+    el.textContent = "";
+    el.classList.add("hidden");
+    dashboardStatusVisible = false;
+  }
+}
+
+async function copyToClipboard(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    alert("Copied to clipboard: " + text);
+  } catch (e) {
+    alert("Failed to copy to clipboard: " + e);
+  }
+}
+
+function channelStatusError(data) {
+  const status = data && data.status;
+  if (status === "not_found") return "Channel not found.";
+  if (status === "not_scanning") return "No active scan is running for this channel.";
+  if (status === "already_running") return "A scan is already running for this channel.";
+  return null;
 }
 
 async function triggerScan() {
   const btn = document.getElementById("scan-btn-text");
   btn.textContent = "Scanning...";
   try {
-    await fetch("/api/scan", { method: "POST" });
+    const res = await fetch("/api/scan", { method: "POST" });
+    if (!res.ok) {
+      alert(await responseErrorMessage(res, "Error starting scan"));
+      return;
+    }
+    const data = await res.json().catch(() => ({}));
+    const statusError = channelStatusError(data);
+    if (statusError) {
+      alert(statusError);
+      return;
+    }
     alert("Channel scan started in background! Check logs or refresh in a few seconds.");
   } catch(e) {
     alert("Error starting scan: " + e);
@@ -398,7 +442,11 @@ async function confirmClearScanDatabase() {
 
   try {
     const res = await fetch("/api/scan/clear", { method: "POST" });
-    const data = await res.json();
+    if (!res.ok) {
+      alert(await responseErrorMessage(res, "Error clearing scan database"));
+      return;
+    }
+    const data = await res.json().catch(() => ({}));
     alert(`Scan database cleared successfully!\n\nDeleted:\n• ${data.deleted_tracks || 0} tracks\n• ${data.deleted_albums || 0} albums\n• ${data.deleted_artists || 0} artists`);
     window.location.reload();
   } catch(e) {
@@ -424,15 +472,19 @@ async function pollStreamMonitor() {
       fetch("/api/streams/recent?limit=8")
     ]);
 
+    const failed = [streamsRes, analyticsRes, recentRes].find((res) => !res.ok);
+    if (failed) throw new Error(await responseErrorMessage(failed, "Could not refresh live telemetry."));
     const activeStreams = await streamsRes.json();
     const analytics = await analyticsRes.json();
     const recentStreams = await recentRes.json();
 
+    showDashboardStatus("");
     updateActiveStreamsUI(activeStreams);
     updateAnalyticsUI(analytics);
     updateRecentStreamsUI(recentStreams);
   } catch (err) {
     console.debug("Telemetry poll error:", err);
+    showDashboardStatus("Live telemetry unavailable: " + err);
   }
 }
 
@@ -638,43 +690,48 @@ function updateRecentStreamsUI(recentStreams) {
 }
 
 async function loadRecent() {
-  const res = await fetch("/api/tracks");
-  const tracks = await res.json();
   const tbody = document.getElementById("recent-tracks-body");
-  if (!tracks.length) {
-    tbody.innerHTML = `<tr><td colspan="6" class="text-center py-6 text-zinc-500">No tracks indexed yet. Click 'Rescan Library'.</td></tr>`;
-    return;
-  }
-  tbody.innerHTML = "";
-  tracks.slice(0, 10).forEach((t, i) => {
-    const tr = document.createElement("tr");
-    tr.className = "hover:bg-zinc-800/40 transition";
-    const sizeMb = (t.size / (1024*1024)).toFixed(1);
-    const fmt = (t.suffix || 'mp3').toUpperCase();
-    const isFlac = fmt === 'FLAC';
-    tr.innerHTML = `
-      <td class="py-3 px-4 text-center font-mono text-zinc-500">${i + 1}</td>
-      <td class="py-3 px-4 font-medium text-white flex items-center space-x-2.5">
-        <img src="/rest/getCoverArt?id=${encodeURIComponent(t.id)}" class="w-7 h-7 rounded bg-zinc-800 object-cover" onerror="this.onerror=null;this.src='/rest/getCoverArt?id=default'">
-        <span class="truncate">${escapeHtml(t.title)}</span>
-      </td>
-      <td class="py-3 px-4 text-zinc-300 truncate">${escapeHtml(t.artist_name || 'Unknown')}</td>
-      <td class="py-3 px-4">
-        <span class="px-2 py-0.5 rounded text-[10px] font-mono ${isFlac ? 'bg-purple-500/20 text-purple-300 border border-purple-500/30' : 'bg-zinc-800 text-zinc-400'}">${escapeHtml(fmt)}</span>
-      </td>
-      <td class="py-3 px-4 text-right font-mono text-zinc-400">${sizeMb} MB</td>
-      <td class="py-3 px-4 text-center">
-        <button class="btn-play-recent w-7 h-7 rounded-full bg-purple-600 hover:bg-purple-500 text-white flex items-center justify-center transition">
-          <i class="fa-solid fa-play text-[10px] ml-0.5"></i>
-        </button>
-      </td>
-    `;
-    const btn = tr.querySelector(".btn-play-recent");
-    if (btn) {
-      btn.addEventListener("click", () => playMini(t.id, t.title, t.artist_name || ""));
+  try {
+    const res = await fetch("/api/tracks");
+    if (!res.ok) throw new Error(await responseErrorMessage(res, "Could not load recent tracks"));
+    const tracks = await res.json();
+    if (!tracks.length) {
+      tbody.innerHTML = `<tr><td colspan="6" class="text-center py-6 text-zinc-500">No tracks indexed yet. Click 'Rescan Library'.</td></tr>`;
+      return;
     }
-    tbody.appendChild(tr);
-  });
+    tbody.innerHTML = "";
+    tracks.slice(0, 10).forEach((t, i) => {
+      const tr = document.createElement("tr");
+      tr.className = "hover:bg-zinc-800/40 transition";
+      const sizeMb = (t.size / (1024*1024)).toFixed(1);
+      const fmt = (t.suffix || 'mp3').toUpperCase();
+      const isFlac = fmt === 'FLAC';
+      tr.innerHTML = `
+        <td class="py-3 px-4 text-center font-mono text-zinc-500">${i + 1}</td>
+        <td class="py-3 px-4 font-medium text-white flex items-center space-x-2.5">
+          <img src="/rest/getCoverArt?id=${encodeURIComponent(t.id)}" class="w-7 h-7 rounded bg-zinc-800 object-cover" onerror="this.onerror=null;this.src='/rest/getCoverArt?id=default'">
+          <span class="truncate">${escapeHtml(t.title)}</span>
+        </td>
+        <td class="py-3 px-4 text-zinc-300 truncate">${escapeHtml(t.artist_name || 'Unknown')}</td>
+        <td class="py-3 px-4">
+          <span class="px-2 py-0.5 rounded text-[10px] font-mono ${isFlac ? 'bg-purple-500/20 text-purple-300 border border-purple-500/30' : 'bg-zinc-800 text-zinc-400'}">${escapeHtml(fmt)}</span>
+        </td>
+        <td class="py-3 px-4 text-right font-mono text-zinc-400">${sizeMb} MB</td>
+        <td class="py-3 px-4 text-center">
+          <button class="btn-play-recent w-7 h-7 rounded-full bg-purple-600 hover:bg-purple-500 text-white flex items-center justify-center transition">
+            <i class="fa-solid fa-play text-[10px] ml-0.5"></i>
+          </button>
+        </td>
+      `;
+      const btn = tr.querySelector(".btn-play-recent");
+      if (btn) {
+        btn.addEventListener("click", () => playMini(t.id, t.title, t.artist_name || "", t.size));
+      }
+      tbody.appendChild(tr);
+    });
+  } catch (e) {
+    tbody.innerHTML = `<tr><td colspan="6" class="text-center py-6 text-rose-400">Could not load recent tracks: ${escapeHtml(String(e))}</td></tr>`;
+  }
 }
 
 const audio = document.getElementById("global-audio");
@@ -696,9 +753,66 @@ function fmtTime(s) {
   return `${m}:${sec < 10 ? '0' : ''}${sec}`;
 }
 
-function playMini(id, title, artist) {
-  audio.src = `/api/stream/${id}`;
-  audio.play();
+function showDashboardPlayerError(message) {
+  const el = document.getElementById("dashboard-player-error");
+  if (!el) {
+    alert(message);
+    return;
+  }
+  el.textContent = message;
+  el.classList.remove("hidden");
+}
+
+const STREAM_FALLBACK = "Playback failed for this track. Verify connection or format.";
+let currentStreamSrc = "";
+let streamProbe = Promise.resolve(null);
+
+// A HEAD response has no body, so one bounded Range GET reads the server's
+// error text for setup failures. Neither probe can see quota settlement or
+// transfer failures that happen after playback begins; the GET is limited to
+// one byte and aborted after headers, so it downloads no meaningful audio.
+async function probeStream(src, size) {
+  async function failureMessage(res) {
+    const detail = await responseErrorMessage(res, "");
+    const reason = detail && !detail.startsWith("Request failed.") ? detail : `HTTP ${res.status}`;
+    return `${STREAM_FALLBACK} Server reason: ${reason}`;
+  }
+  try {
+    const head = await fetch(src, { method: "HEAD", credentials: "same-origin" });
+    if (!head.ok) return await failureMessage(head);
+    // Only probe when the size is known: without it the server ignores Range
+    // and reserves a 32 MB upper bound for an unknown-length stream.
+    if (!(Number(size) > 0)) return null;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 2000);
+    try {
+      const res = await fetch(src, {
+        headers: { Range: "bytes=0-0" },
+        credentials: "same-origin",
+        signal: controller.signal,
+      });
+      if (!res.ok) return await failureMessage(res);
+      controller.abort();
+    } catch (_) {}
+    finally { clearTimeout(timer); }
+  } catch (_) {}
+  return null;
+}
+
+function playMini(id, title, artist, size) {
+  const statusEl = document.getElementById("dashboard-player-error");
+  if (statusEl) statusEl.classList.add("hidden");
+  currentStreamSrc = `/api/stream/${encodeURIComponent(id)}`;
+  audio.src = currentStreamSrc;
+  streamProbe = probeStream(currentStreamSrc, size);
+  const playPromise = audio.play();
+  if (playPromise && typeof playPromise.catch === "function") {
+    playPromise.catch(() => {
+      Promise.resolve(streamProbe).then((reason) => {
+        if (reason && (audio.currentSrc || audio.src) === currentStreamSrc) showDashboardPlayerError(reason);
+      });
+    });
+  }
   pTitle.textContent = title;
   pArtist.textContent = artist;
   pThumb.src = `/rest/getCoverArt?id=${id}`;
@@ -716,6 +830,15 @@ audio.addEventListener("play", () => {
 });
 audio.addEventListener("pause", () => {
   pIcon.className = "fa-solid fa-play text-xs ml-0.5";
+});
+audio.addEventListener("error", () => {
+  const src = audio.currentSrc || audio.src;
+  const reasonPromise = src === currentStreamSrc ? streamProbe : Promise.resolve(null);
+  Promise.resolve(reasonPromise).then((reason) => {
+    if ((audio.currentSrc || audio.src) !== src) return;
+    showDashboardPlayerError(reason || STREAM_FALLBACK);
+    pIcon.className = "fa-solid fa-play text-xs ml-0.5";
+  });
 });
 audio.addEventListener("timeupdate", () => {
   if (!audio.duration) return;
@@ -738,6 +861,7 @@ async function loadDashboardChannels() {
   if (!container) return;
   try {
     const res = await fetch("/api/channels");
+    if (!res.ok) throw new Error(await responseErrorMessage(res, "Could not load channels"));
     const channels = await res.json();
     if (!channels.length) {
       container.innerHTML = `
@@ -833,7 +957,7 @@ async function loadDashboardChannels() {
       `;
     }).join("");
   } catch (e) {
-    container.innerHTML = `<div class="p-4 text-xs text-red-400">Error loading channels: ${e}</div>`;
+    container.innerHTML = `<div class="p-4 text-xs text-rose-400">Error loading channels: ${escapeHtml(String(e))}</div>`;
   }
 }
 
@@ -859,8 +983,8 @@ async function submitDashAddChannel() {
       body: JSON.stringify({ channel_id: cid, title, start_scan: scanNow }),
     });
     if (!res.ok) {
-      const err = await res.json();
-      return alert(err.detail || "Failed to add channel");
+      alert(await responseErrorMessage(res, "Failed to add channel"));
+      return;
     }
     closeDashAddChannelModal();
     document.getElementById("dash-modal-channel-id").value = "";
@@ -872,25 +996,50 @@ async function submitDashAddChannel() {
 }
 
 async function dashStartScan(cid) {
-  await fetch(`/api/channels/${cid}/scan`, { method: "POST" });
-  loadDashboardChannels();
+  try {
+    const res = await fetch(`/api/channels/${cid}/scan`, { method: "POST" });
+    if (!res.ok) return alert(await responseErrorMessage(res, "Failed to start scan"));
+    const statusError = channelStatusError(await res.json().catch(() => ({})));
+    if (statusError) return alert(statusError);
+    loadDashboardChannels();
+  } catch (e) {
+    alert("Error starting scan: " + e);
+  }
 }
 
 async function dashPauseScan(cid) {
-  await fetch(`/api/channels/${cid}/pause`, { method: "POST" });
-  loadDashboardChannels();
+  try {
+    const res = await fetch(`/api/channels/${cid}/pause`, { method: "POST" });
+    if (!res.ok) return alert(await responseErrorMessage(res, "Failed to pause scan"));
+    const statusError = channelStatusError(await res.json().catch(() => ({})));
+    if (statusError) return alert(statusError);
+    loadDashboardChannels();
+  } catch (e) {
+    alert("Error pausing scan: " + e);
+  }
 }
 
 async function dashCancelScan(cid) {
-  await fetch(`/api/channels/${cid}/cancel`, { method: "POST" });
-  loadDashboardChannels();
+  try {
+    const res = await fetch(`/api/channels/${cid}/cancel`, { method: "POST" });
+    if (!res.ok) return alert(await responseErrorMessage(res, "Failed to cancel scan"));
+    const statusError = channelStatusError(await res.json().catch(() => ({})));
+    if (statusError) return alert(statusError);
+    loadDashboardChannels();
+  } catch (e) {
+    alert("Error cancelling scan: " + e);
+  }
 }
 
 async function dashClearChannel(cid) {
   if (!confirm(`Are you sure you want to clear all scanned tracks for channel ${cid} and reset its scan cursor to 0?\n\nThis will remove indexed tracks for this channel so you can re-index fresh.`)) return;
   try {
     const res = await fetch(`/api/channels/${cid}/clear`, { method: "POST" });
-    const data = await res.json();
+    if (!res.ok) {
+      alert(await responseErrorMessage(res, "Error clearing channel"));
+      return;
+    }
+    const data = await res.json().catch(() => ({}));
     alert(`Channel cleared! ${data.deleted_tracks || 0} tracks removed.`);
     loadDashboardChannels();
   } catch (e) {
@@ -903,9 +1052,11 @@ async function dashDeleteChannel(cid) {
   try {
     const res = await fetch(`/api/channels/${cid}`, { method: "DELETE" });
     if (!res.ok) {
-      const err = await res.json();
-      return alert(err.detail || "Failed to remove channel");
+      alert(await responseErrorMessage(res, "Failed to remove channel"));
+      return;
     }
+    const statusError = channelStatusError(await res.json().catch(() => ({})));
+    if (statusError) return alert(statusError);
     loadDashboardChannels();
   } catch (e) {
     alert("Error removing channel: " + e);
@@ -914,7 +1065,7 @@ async function dashDeleteChannel(cid) {
 
 // Initial boot
 const urlDisplay = document.getElementById("subsonic-url-display");
-if (urlDisplay) urlDisplay.textContent = window.location.origin;
+if (urlDisplay) urlDisplay.textContent = subsonicUrl();
 loadRecent();
 loadDashboardChannels();
 pollStreamMonitor();
@@ -922,12 +1073,16 @@ setInterval(pollStreamMonitor, 2500);
 setInterval(async () => {
   try {
     const res = await fetch("/api/channels/scan_status");
+    if (!res.ok) throw new Error(await responseErrorMessage(res, "Could not check scan status"));
     const statusMap = await res.json();
+    showDashboardStatus("");
     const hasActive = Object.values(statusMap).some(s => s.status === "scanning");
     if (hasActive) {
       loadDashboardChannels();
     }
-  } catch (_) {}
+  } catch (err) {
+    showDashboardStatus("Scan status unavailable: " + err);
+  }
 }, 3000);
 </script>
 {% endblock %}
