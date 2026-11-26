@@ -29,6 +29,8 @@
       {% endif %}
 
       <form method="post" action="/login" class="space-y-4">
+        <!-- Double-submit CSRF token for the native form (no JS required). -->
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <div>
           <label class="label-caps block mb-1.5">Username</label>
           <input type="text" name="username" required autocomplete="username" spellcheck="false"

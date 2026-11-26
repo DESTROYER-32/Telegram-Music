@@ -15,6 +15,9 @@ FROM python:3.12-slim
 
 WORKDIR /app
 
+# Matches the default in Backend/config.py and the pinned PORT in docker-compose.yaml.
+ENV PORT=8087
+
 COPY --from=builder /install /usr/local
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \

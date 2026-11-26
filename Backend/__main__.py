@@ -1,8 +1,10 @@
 import asyncio
 import hmac
+import inspect
 import os
 import secrets
 import signal
+from typing import Any, Callable, cast
 import uvicorn
 from pyrogram import idle
 from fastapi import FastAPI, Request
@@ -14,12 +16,17 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.sessions import SessionMiddleware
 
-from Backend.config import Config
+from Backend.config import Config, is_insecure_subsonic_password
 from Backend.database.db import init_db
 from Backend.logger import LOGGER
 from Backend.telegram.bot import StreamBot, init_bot
-from Backend.telegram.clients import initialize_clients, multi_clients
+from Backend.telegram.clients import (
+    initialize_clients,
+    mark_reload_shutdown,
+    multi_clients,
+)
 from Backend.telegram.scanner import register_channel_listeners
+from Backend.subsonic.auth import validate_effective_subsonic_credentials
 from Backend.subsonic.router import router as subsonic_router
 from Backend.web.router import web_router
 
@@ -55,42 +62,175 @@ app.add_middleware(
 CSRF_COOKIE_NAME = "tgmusic_csrf"
 CSRF_HEADER_NAME = "X-CSRF-Token"
 SESSION_COOKIE_NAME = "session"
+NOSNIFF_HEADER_NAME = "X-Content-Type-Options"
+LOGIN_FORM_MAX_BYTES = 64 * 1024
+
+
+def _cookies_need_secure_flag(request: Request) -> bool:
+    """Whether cookies set on this response must carry ``Secure``."""
+    if Config.BASE_URL.lower().startswith("https://") or request.url.scheme.lower() == "https":
+        return True
+    forwarded = request.headers.get("x-forwarded-proto", "")
+    if forwarded.split(",")[0].strip().lower() == "https":
+        trusted: set[str] = getattr(Config, "TRUSTED_PROXY_IPS", set()) or set()
+        peer = request.client.host if request.client else ""
+        if peer in trusted:
+            return True
+    return False
+
+
+def _mark_secure_cookies(response, names: set[bytes]) -> None:
+    """Add ``Secure`` to session/CSRF cookies set by inner middleware."""
+    for index, (name, value) in enumerate(response.raw_headers):
+        if name.lower() != b"set-cookie":
+            continue
+        cookie_name = value.split(b"=", 1)[0].strip().lower()
+        if cookie_name in names and b"; secure" not in value.lower():
+            response.raw_headers[index] = (name, value + b"; Secure")
+
+
+def _response_has_cookie(response, name: str) -> bool:
+    """Whether the inner app already planted ``name`` on this response."""
+    target = name.lower().encode()
+    for header_name, value in response.raw_headers:
+        if header_name.lower() == b"set-cookie" and value.split(b"=", 1)[0].strip().lower() == target:
+            return True
+    return False
+
+
+def _csrf_rejection() -> JSONResponse:
+    response = JSONResponse(status_code=403, content={"detail": "CSRF token missing or invalid"})
+    response.headers[NOSNIFF_HEADER_NAME] = "nosniff"
+    return response
+
+
+def _login_form_too_large() -> JSONResponse:
+    response = JSONResponse(status_code=413, content={"detail": "Login form is too large"})
+    response.headers[NOSNIFF_HEADER_NAME] = "nosniff"
+    return response
+
+
+async def _read_bounded_login_body(request: Request) -> tuple[bytes, bool]:
+    """Read a login POST incrementally, enforcing a hard byte cap.
+
+    Content-Length is attacker controlled (and absent for chunked bodies), so
+    it is never trusted as the size check: every byte is counted while it is
+    read. The buffered body is installed on Starlette's ``_CachedRequest`` so
+    ``form()`` here and the downstream route both parse exactly what we
+    measured, instead of an already-consumed stream.
+    """
+    chunks: list[bytes] = []
+    total = 0
+    too_large = False
+    try:
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total > LOGIN_FORM_MAX_BYTES:
+                too_large = True
+                break
+            chunks.append(chunk)
+    except Exception:
+        # A disconnect leaves no usable token; the CSRF check fails closed.
+        pass
+    body = b"".join(chunks)
+    cast(Any, request)._body = body
+    return body, too_large
+
+
+async def _login_form_csrf_token(request: Request) -> tuple[str, bool]:
+    """Return the native login form's CSRF token from the buffered body.
+
+    The size guard runs in ``_read_bounded_login_body`` for every login POST,
+    including requests with a valid header token, so this helper only parses
+    the already measured bytes. The boolean is kept in the return signature for
+    callers that still expect the historical ``(token, too_large)`` shape.
+    """
+    content_type = request.headers.get("content-type", "").lower()
+    if (
+        "application/x-www-form-urlencoded" not in content_type
+        and "multipart/form-data" not in content_type
+    ):
+        return "", False
+    try:
+        form = await request.form()
+    except Exception:
+        return "", False
+    return str(form.get("csrf_token") or ""), False
 
 
 class CSRFMiddleware(BaseHTTPMiddleware):
-    """Require a double-submit token for cookie-authenticated API writes."""
+    """Require double-submit tokens for cookie-authenticated state changes."""
 
     SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
     WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
     UNPROTECTED_PREFIXES = ("/api/", "/rest/", "/static/")
+    PROTECTED_PATHS = ("/login", "/logout")
 
     async def dispatch(self, request: Request, call_next):
         path = request.url.path
-        if (
+        csrf_cookie = request.cookies.get(CSRF_COOKIE_NAME, "")
+        has_session_cookie = bool(request.cookies.get(SESSION_COOKIE_NAME))
+        supplied = request.headers.get(CSRF_HEADER_NAME, "")
+        header_valid = bool(
+            csrf_cookie and supplied and hmac.compare_digest(csrf_cookie, supplied)
+        )
+
+        api_write = (
             path.startswith("/api/")
             and request.method in self.WRITE_METHODS
-            and request.cookies.get(SESSION_COOKIE_NAME)
-        ):
-            expected = request.cookies.get(CSRF_COOKIE_NAME, "")
-            supplied = request.headers.get(CSRF_HEADER_NAME, "")
-            if not expected or not supplied or not hmac.compare_digest(expected, supplied):
-                return JSONResponse(status_code=403, content={"detail": "CSRF token missing or invalid"})
+            and has_session_cookie
+        )
+        logout_write = (
+            path == "/logout" and request.method in self.WRITE_METHODS and has_session_cookie
+        )
+        # GET /login plants the cookie; a cross-site POST cannot read it. Enforce
+        # the token even when no cookie exists so an attacker cannot skip the
+        # check by sending a direct POST without ever visiting /login.
+        login_write = path == "/login" and request.method == "POST"
+        login_token_valid = header_valid
+        if login_write:
+            # Without the cookie there is no token to match, so reject before
+            # touching the request body. Otherwise the byte cap applies even
+            # when the header token is valid: a valid header must not bypass
+            # the 413 guard.
+            if not csrf_cookie:
+                return _csrf_rejection()
+            _, too_large = await _read_bounded_login_body(request)
+            if too_large:
+                return _login_form_too_large()
+            if not header_valid:
+                form_token, _ = await _login_form_csrf_token(request)
+                login_token_valid = bool(
+                    form_token and hmac.compare_digest(csrf_cookie, form_token)
+                )
+
+        if (api_write or logout_write) and not header_valid:
+            return _csrf_rejection()
+        if login_write and not login_token_valid:
+            return _csrf_rejection()
 
         response = await call_next(request)
+        response.headers[NOSNIFF_HEADER_NAME] = "nosniff"
+        secure_cookies = _cookies_need_secure_flag(request)
         content_type = response.headers.get("content-type", "")
         if (
             request.method in self.SAFE_METHODS
             and not path.startswith(self.UNPROTECTED_PREFIXES)
-            and not request.cookies.get(CSRF_COOKIE_NAME)
+            and not csrf_cookie
+            and not _response_has_cookie(response, CSRF_COOKIE_NAME)
             and "text/html" in content_type
         ):
             response.set_cookie(
                 CSRF_COOKIE_NAME,
                 secrets.token_urlsafe(32),
                 httponly=False,  # readable by the same-origin fetch wrapper
-                secure=Config.BASE_URL.lower().startswith("https://"),
+                secure=secure_cookies,
                 samesite="lax",
                 path="/",
+            )
+        if secure_cookies:
+            _mark_secure_cookies(
+                response, {SESSION_COOKIE_NAME.encode(), CSRF_COOKIE_NAME.encode()}
             )
         return response
 
@@ -188,6 +328,9 @@ def _install_shutdown_handlers():
 
     def handle_sigterm():
         LOGGER.info("SIGTERM received; shutting down gracefully...")
+        # Stop deferred reload watchers before the loop starts cancelling
+        # tasks; otherwise their finally block spawns orphan replacements.
+        mark_reload_shutdown()
         if server is not None:
             server.should_exit = True
 
@@ -201,10 +344,56 @@ def _install_shutdown_handlers():
             LOGGER.warning("Could not install a SIGTERM handler; relying on uvicorn's own handling.")
 
 
+async def _initialize_database() -> None:
+    """Initialise Mongo, skipping weak env-credential seeding when it is stale.
+
+    ``init_db`` owns the seeding of a configured Subsonic password into Mongo.
+    When the environment still holds a known placeholder, seeding it first
+    would lock out a strong password saved later through settings; the DB layer
+    therefore gets an explicit skip flag. The signature check keeps lightweight
+    test doubles (and older DB layers) working without changing the call for
+    the real implementation.
+    """
+    init_db_call = cast(Callable[..., Any], init_db)
+    if is_insecure_subsonic_password(Config.SUBSONIC_PASS):
+        try:
+            accepts_skip = "skip_weak_credential_seed" in inspect.signature(init_db).parameters
+        except (TypeError, ValueError):
+            accepts_skip = False
+        if accepts_skip:
+            await init_db_call(skip_weak_credential_seed=True)
+            return
+    await init_db_call()
+
+
+def build_uvicorn_config() -> uvicorn.Config:
+    """Build the HTTP server config without leaking credentials into logs.
+
+    Subsonic clients legitimately send ``u``/``p``/``t`` in the query string.
+    Uvicorn's access log would record those values verbatim, so access logging
+    is disabled while application/error logging stays at ``info``.
+
+    Proxy headers are deliberately not trusted here: Uvicorn's
+    ProxyHeadersMiddleware would rewrite ``request.client.host`` from XFF on a
+    loopback peer, defeating the app's explicit TRUSTED_PROXY_IPS opt-in and
+    allowing identity/bucket spoofing (including a forged ``testclient``
+    exemption). The app must always see the raw peer address.
+    """
+    return uvicorn.Config(
+        app=app,
+        host=Config.HOST,
+        port=Config.PORT,
+        log_level="info",
+        timeout_keep_alive=60,
+        access_log=False,
+        proxy_headers=False,
+        forwarded_allow_ips=[],
+    )
+
+
 async def start_services():
     global server, server_task, idle_task
     LOGGER.info("Starting Telegram Music Server...")
-    await init_db()
     missing_bot_config = [
         name
         for name, value in (
@@ -231,13 +420,7 @@ async def start_services():
             "Set strong credentials in config.env before exposing this server."
         )
 
-    config = uvicorn.Config(
-        app=app,
-        host=Config.HOST,
-        port=Config.PORT,
-        log_level="info",
-        timeout_keep_alive=60,
-    )
+    config = build_uvicorn_config()
     server = uvicorn.Server(config)
     server_task = asyncio.create_task(server.serve())
     idle_task = asyncio.create_task(idle())
@@ -251,6 +434,9 @@ async def start_services():
 async def stop_services():
     global server_task, idle_task
     LOGGER.info("Shutting down Telegram Music Server...")
+    # Mark shutdown before any cancellation so a deferred-reload watcher does
+    # not replace itself while the loop is being torn down.
+    mark_reload_shutdown()
     if server:
         server.should_exit = True
     if idle_task is not None and not idle_task.done():
@@ -277,9 +463,29 @@ async def stop_services():
             pass
 
 
+async def run_startup_security_checks() -> None:
+    """Fail fast on insecure runtime/subsonic settings after DB initialisation."""
+    try:
+        Config.validate_runtime_security()
+    except RuntimeError as exc:
+        # A leftover sample in config.env must not block a strong password that
+        # is actually in effect from Mongo. Retry without the env-only check;
+        # the effective-credential validator below is the final authority.
+        if "SUBSONIC_PASS" not in str(exc):
+            raise
+        Config.validate_runtime_security(check_subsonic_pass=False)
+    # Imported directly at module load: a missing validator must break startup
+    # rather than silently disabling the credential check.
+    await validate_effective_subsonic_credentials()
+
+
 async def main():
     _install_shutdown_handlers()
     try:
+        # Database settings back the effective Subsonic credentials, so startup
+        # validation must run after init_db() has loaded them.
+        await _initialize_database()
+        await run_startup_security_checks()
         await start_services()
     finally:
         await stop_services()

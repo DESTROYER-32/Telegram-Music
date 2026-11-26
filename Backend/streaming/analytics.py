@@ -1,5 +1,6 @@
 import asyncio
 import ipaddress
+import os
 import time
 from collections import deque
 from typing import Any, Deque, Dict, List, Optional, Set
@@ -10,12 +11,15 @@ from Backend.logger import LOGGER
 
 # Active streams mapped by unique stream_id
 ACTIVE_STREAMS: Dict[str, Dict[str, Any]] = {}
+# Hard bound: abandoned sessions must not grow this map without limit.
+MAX_ACTIVE_STREAMS = 1000
 
 # Recent completed or disconnected streams buffer
 RECENT_STREAMS: Deque[Dict[str, Any]] = deque(maxlen=50)
 
-# Stale stream threshold in seconds. Large/slow streams can legitimately go
-# without a chunk for several minutes; 90s used to finalise active streams.
+# Large or slow streams can legitimately go several minutes without a chunk
+# (e.g. a paused player or a slow DC), so 120s finalised healthy streams.
+# MAX_ACTIVE_STREAMS bounds how long abandoned sessions can occupy memory.
 STALE_THRESHOLD_SECONDS = 600
 
 _CLEANER_TASK: Optional[asyncio.Task] = None
@@ -67,29 +71,110 @@ _DEVICE_MAP = [
 ]
 
 
+# Stable, non-exempt identity for requests whose real peer cannot be verified.
+# With no TRUSTED_PROXY_IPS configured, every untrusted loopback peer shares
+# this one bucket: forwarding headers are ignored, so rotating them cannot
+# evade throttling or grow the failure-attempt map without bound. Operators
+# must configure TRUSTED_PROXY_IPS to get per-client limiting behind a proxy.
+_UNTRUSTED_PROXY_CLIENT = "untrusted-proxy-peer"
+_TESTCLIENT_PEER = "testclient"
+
+# Vendor headers such as CF-Connecting-IP / X-Real-IP are only used when an
+# operator explicitly opts in via Config.TRUSTED_PROXY_HEADERS. X-Forwarded-For
+# is the primary chain: its rightmost untrusted hop is the peer the trusted
+# proxy actually saw.
+def _trusted_forward_headers() -> Set[str]:
+    """Normalize the operator's optional list of trustworthy forwarding headers."""
+    configured: Any = getattr(Config, "TRUSTED_PROXY_HEADERS", None)
+    if configured is None:
+        # config.py is shared code; allow the env opt-in here as a fallback.
+        configured = os.getenv("TRUSTED_PROXY_HEADERS", "")
+    configured = configured or set()
+    if isinstance(configured, str):
+        configured = configured.split(",")
+    return {str(header).strip().lower() for header in configured if str(header).strip()}
+
+
+def _valid_client_ip(value: str) -> Optional[str]:
+    try:
+        return str(ipaddress.ip_address(value.strip()))
+    except (ValueError, AttributeError):
+        return None
+
+
+def _is_loopback(value: str) -> bool:
+    if not isinstance(value, str):
+        return False
+    cleaned = value.strip().lower()
+    if cleaned in ("localhost", "testclient"):
+        return True
+    try:
+        return ipaddress.ip_address(cleaned).is_loopback
+    except ValueError:
+        return False
+
+
+def is_loopback_exempt_ip(ip: str) -> bool:
+    """Whether an identity is a verified local caller exempt from throttling.
+
+    A loopback address may be an untrusted local reverse proxy (no forwarding
+    headers) or the proxy hop itself (TRUSTED_PROXY_IPS configured). Neither
+    proves a local caller, so loopback always fails closed. The explicit
+    ``testclient`` sentinel keeps in-process tests exempt.
+    """
+    return isinstance(ip, str) and ip.strip().lower() == _TESTCLIENT_PEER
+
+
 def extract_client_ip(request) -> str:
-    """Extract the client IP, trusting forwarding headers only from known proxies."""
+    """Extract the client IP, trusting forwarding headers only from known proxies.
+
+    Operators must configure TRUSTED_PROXY_IPS to get per-client limiting behind
+    a proxy. Without it, untrusted loopback peers all use one stable bucket.
+    """
     if request is None:
-        return "127.0.0.1"
-    peer = request.client.host if request.client else "127.0.0.1"
+        # No peer to verify: never claim a local (and therefore exempt) address.
+        return _UNTRUSTED_PROXY_CLIENT
+    client = getattr(request, "client", None)
+    peer = getattr(client, "host", "") or _UNTRUSTED_PROXY_CLIENT
     headers = getattr(request, "headers", {}) or {}
-    if peer not in Config.TRUSTED_PROXY_IPS:
+    trusted: Set[str] = getattr(Config, "TRUSTED_PROXY_IPS", set()) or set()
+    if peer not in trusted:
+        if isinstance(peer, str) and peer.strip().lower() == _TESTCLIENT_PEER:
+            # In-process ASGI test client: keep its historical exemption.
+            return peer
+        if _is_loopback(peer):
+            # An untrusted local proxy hides every client behind 127.0.0.1.
+            # No configured proxy means no forwarding header can be verified,
+            # so use one stable, non-exempt bucket and ignore all headers.
+            return _UNTRUSTED_PROXY_CLIENT
         return peer
 
-    candidates: List[str] = []
-    for header in ("cf-connecting-ip", "x-real-ip"):
+    trusted_headers = _trusted_forward_headers()
+    # Vendor headers are attacker-controlled unless the operator explicitly
+    # declared them trustworthy. Even then, take their rightmost valid address.
+    for header in sorted(trusted_headers):
         val = headers.get(header)
-        if val:
-            candidates.extend(part.strip() for part in str(val).split(","))
+        if not val:
+            continue
+        for part in reversed(str(val).split(",")):
+            candidate = _valid_client_ip(part)
+            if candidate is not None:
+                return candidate
+
     xff = headers.get("x-forwarded-for")
     if xff:
-        candidates.extend(part.strip() for part in str(xff).split(","))
-    for candidate in candidates:
-        # X-Forwarded-For is a chain: the first valid address is the client.
-        try:
-            return str(ipaddress.ip_address(candidate))
-        except ValueError:
-            continue
+        # X-Forwarded-For is a chain appended right-to-left by successive
+        # proxies. Everything left of the rightmost untrusted hop can be
+        # forged by the client, so scan from the right and skip trusted
+        # proxies in a chain. This also keeps the identity bucket bounded:
+        # rotating left-hand entries cannot mint new rate-limit identities.
+        for part in reversed(str(xff).split(",")):
+            candidate = _valid_client_ip(part)
+            if candidate is None:
+                continue
+            if part.strip() in trusted or candidate in trusted:
+                continue
+            return candidate
     return peer
 
 
@@ -170,6 +255,16 @@ class StreamMonitor:
             "_recent_chunks": deque(maxlen=4),  # (bytes, timestamp)
         }
 
+        while ACTIVE_STREAMS and len(ACTIVE_STREAMS) >= MAX_ACTIVE_STREAMS:
+            # Finalise the oldest session (by start time) before inserting a
+            # new one. It may still be active: finish_stream() is idempotent
+            # and records it in history instead of silently losing its monitor.
+            oldest_id = min(
+                ACTIVE_STREAMS,
+                key=lambda sid: ACTIVE_STREAMS[sid].get("start_time", 0),
+            )
+            StreamMonitor.finish_stream(oldest_id, reason="evicted")
+            ACTIVE_STREAMS.pop(oldest_id, None)  # defensive: guarantees progress
         ACTIVE_STREAMS[stream_id] = session
         StreamMonitor.ensure_cleaner_started()
         LOGGER.info(

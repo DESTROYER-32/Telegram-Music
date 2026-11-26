@@ -1,8 +1,8 @@
-from collections import OrderedDict
+from collections import OrderedDict, deque
 import mimetypes
 import re
 import time
-from typing import Any, Dict, Generic, List, Optional, Tuple, TypeVar
+from typing import Any, Deque, Dict, Generic, List, Optional, Tuple, TypeVar
 import urllib.parse
 from fastapi import HTTPException
 
@@ -208,21 +208,168 @@ def normalize_audio_mime(filename: str, raw_mime: Optional[str] = None) -> str:
     return guess_audio_mime(filename)
 
 
-def _picture_block_invalid(body: bytes) -> bool:
+# A PICTURE header needs 12 + mime_len + desc_len + 20 bytes before its data.
+# 1 KB covers typical real-world MIME types and descriptions while keeping the
+# streaming buffer bounded; longer headers cannot be validated and are left
+# untouched rather than guessing on a valid file.
+_PICTURE_PREFIX_BYTES = 1024
+
+
+def _picture_block_invalid(body: bytes, declared_length: Optional[int] = None) -> bool:
     # PICTURE layout: type(4) mime_len(4) mime desc_len(4) desc width(4)
     # height(4) depth(4) colors(4) data_len(4) data
+    total = len(body) if declared_length is None else declared_length
+    if total < 8:
+        return True
     if len(body) < 8:
-        return True
+        return False  # prefix too short to decide; never guess on valid files
     mime_len = int.from_bytes(body[4:8], "big")
-    if mime_len == 0 or 8 + mime_len + 4 > len(body):
+    if mime_len == 0 or 8 + mime_len + 4 > total:
         return True
+    if len(body) < 8 + mime_len + 4:
+        return False
     p = 8 + mime_len
     desc_len = int.from_bytes(body[p:p + 4], "big")
     p += 4 + desc_len
-    if p + 20 > len(body):
+    if p + 20 > total:
         return True
+    if len(body) < p + 20:
+        return False
     data_len = int.from_bytes(body[p + 16:p + 20], "big")
-    return p + 20 + data_len != len(body)
+    return p + 20 + data_len != total
+
+
+def _flac_marker_offset(chunk: bytes) -> Optional[int]:
+    """Return the offset of 'fLaC', allowing one valid leading ID3v2 tag."""
+    if chunk.startswith(b"fLaC"):
+        return 0
+    if len(chunk) < 10 or chunk[:3] != b"ID3" or chunk[3] not in (2, 3, 4):
+        return None
+    # ID3v2 sizes are synchsafe: the high bit of each byte must be clear.
+    size_bytes = chunk[6:10]
+    if any(b & 0x80 for b in size_bytes):
+        return None
+    tag_size = (
+        (size_bytes[0] << 21)
+        | (size_bytes[1] << 14)
+        | (size_bytes[2] << 7)
+        | size_bytes[3]
+    )
+    # ID3v2.4 may append a 10-byte footer (flag 0x10).
+    start = 10 + tag_size + (10 if chunk[5] & 0x10 else 0)
+    return start if chunk[start:start + 4] == b"fLaC" else None
+
+
+def _flac_marker_decision(buffer: bytes, max_offset: int) -> Tuple[bool, Optional[int]]:
+    """Return (decided, marker offset) for a file prefix still being streamed."""
+    if len(buffer) < 4:
+        return False, None
+    if buffer.startswith(b"fLaC"):
+        return True, 0
+    if buffer[:3] != b"ID3":
+        return True, None
+    if len(buffer) < 10:
+        return False, None
+    if buffer[3] not in (2, 3, 4):
+        return True, None
+    size_bytes = buffer[6:10]
+    if any(b & 0x80 for b in size_bytes):
+        return True, None
+    tag_size = (
+        (size_bytes[0] << 21) | (size_bytes[1] << 14) | (size_bytes[2] << 7) | size_bytes[3]
+    )
+    start = 10 + tag_size + (10 if buffer[5] & 0x10 else 0)
+    if start > max_offset:
+        # Absurd or very large ID3 tag: do not buffer unbounded data for it.
+        return True, None
+    if start + 4 > len(buffer):
+        return False, None
+    return (True, start) if buffer[start:start + 4] == b"fLaC" else (True, None)
+
+
+class FlacMetadataRepairer:
+    """Repair malformed FLAC PICTURE blocks in a stream starting at offset 0.
+
+    ``feed()`` accepts consecutive chunks and returns at most one same-length
+    chunk per call (``b""`` while it needs lookahead); ``flush()`` drains the
+    tail when the producer finishes. Only metadata block *type* bytes change,
+    so byte counts, HTTP ranges and quota accounting stay exact. A PICTURE
+    block larger than one chunk is validated from its declared length and a
+    small prefix, then patched in whichever chunk holds its header.
+    """
+
+    LOOKAHEAD_BYTES = 4 + _PICTURE_PREFIX_BYTES
+    # 24-bit block length plus header and prefix: covers any single block.
+    MAX_SCAN_BYTES = 16 * 1024 * 1024 + 4 + _PICTURE_PREFIX_BYTES
+
+    def __init__(self) -> None:
+        self._buf = bytearray()
+        self._base = 0  # absolute file offset of _buf[0]
+        self._marker: Optional[int] = None  # absolute offset of 'fLaC'
+        self._next_block = 0  # absolute offset of the next metadata header
+        self._scan_pos = 0
+        self._finished = False
+        self._chunk_sizes: Deque[int] = deque()
+
+    def feed(self, chunk: bytes) -> bytes:
+        if not chunk:
+            return b""
+        self._buf.extend(chunk)
+        self._chunk_sizes.append(len(chunk))
+        emit_at = self._base + self._chunk_sizes[0] + self.LOOKAHEAD_BYTES
+        if not self._finished:
+            self._scan(emit_at)
+        if self._finished or self._scan_pos >= emit_at:
+            return self._emit()
+        return b""
+
+    def flush(self) -> List[bytes]:
+        if not self._finished:
+            self._scan(self._base + len(self._buf))
+        drained = [self._emit() for _ in range(len(self._chunk_sizes))]
+        self._finished = True
+        return drained
+
+    def _emit(self) -> bytes:
+        size = self._chunk_sizes.popleft()
+        out = bytes(self._buf[:size])
+        del self._buf[:size]
+        self._base += size
+        return out
+
+    def _scan(self, limit: int) -> None:
+        while not self._finished and self._scan_pos < limit:
+            if self._marker is None:
+                decided, marker = _flac_marker_decision(bytes(self._buf), self.MAX_SCAN_BYTES)
+                if not decided:
+                    return
+                if marker is None or self._base + marker > self.MAX_SCAN_BYTES:
+                    self._finished = True
+                    return
+                self._marker = self._base + marker
+                self._next_block = self._marker + 4
+                self._scan_pos = self._next_block
+                continue
+
+            pos = self._next_block - self._base
+            if pos < 0 or pos + 4 > len(self._buf):
+                return
+            hdr = self._buf[pos]
+            btype = hdr & 0x7F
+            length = int.from_bytes(self._buf[pos + 1:pos + 4], "big")
+            if btype == 6:
+                prefix_len = min(length, _PICTURE_PREFIX_BYTES)
+                body_pos = pos + 4
+                if body_pos + prefix_len > len(self._buf):
+                    return  # need more bytes before deciding; keep the chunk held
+                if _picture_block_invalid(
+                    bytes(self._buf[body_pos:body_pos + prefix_len]), declared_length=length
+                ):
+                    self._buf[pos] = (hdr & 0x80) | 1  # PADDING, same length
+            self._next_block += 4 + length
+            self._scan_pos = self._next_block
+            if (hdr & 0x80) or self._next_block - self._base > self.MAX_SCAN_BYTES:
+                self._finished = True
 
 
 def repair_flac_metadata(chunk: bytes) -> bytes:
@@ -231,13 +378,14 @@ def repair_flac_metadata(chunk: bytes) -> bytes:
     by some taggers) into PADDING in-place. Chromium rejects the whole file
     on an invalid PICTURE block while ffmpeg/GStreamer tolerate it. Block
     lengths are preserved so file size and HTTP range offsets stay valid.
-    Must be called on a chunk starting at file offset 0; blocks extending
-    past the chunk are left untouched.
+    Must be called on a chunk starting at file offset 0 (ID3v2-prefixed FLAC
+    is supported); blocks extending past the chunk are left untouched.
     """
-    if not chunk.startswith(b"fLaC"):
+    marker = _flac_marker_offset(chunk)
+    if marker is None:
         return chunk
     buf = bytearray(chunk)
-    pos = 4
+    pos = marker + 4
     n = len(buf)
     changed = False
     while pos + 4 <= n:

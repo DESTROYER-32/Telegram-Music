@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import inspect
 import re
 import secrets
 import time
@@ -8,13 +9,18 @@ from typing import Any, Dict, List, Optional, Tuple
 from bson.errors import InvalidId
 from bson.objectid import ObjectId
 from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorGridFSBucket
-from Backend.config import Config
+from Backend.config import (
+    Config,
+    is_insecure_subsonic_password,
+    normalize_admin_role,
+)
 from Backend.logger import LOGGER
 from Backend.security import (
     decrypt_secret,
     encrypt_secret,
     hash_password,
     hash_token,
+    password_needs_upgrade,
     verify_password,
 )
 from Backend.metadata.dedupe import (
@@ -32,9 +38,41 @@ _db: Any = None
 # Per-song locks prevent concurrent ingest workers from racing on is_best.
 _best_locks: Dict[str, asyncio.Lock] = {}
 
+# Set by init_db() so settings seeding can avoid persisting a weak env password
+# before startup validation has had a chance to reject it.
+_skip_weak_credential_seed = False
 
-async def init_db():
-    global _client, _db
+# Persisted scanner retry state is kept bounded: one document per
+# (channel, message) and a TTL retention window for abandoned failures.
+SCAN_FAILURE_RETENTION_SECONDS = 86400 * 7
+SCAN_FAILURE_MAX_DUE = 500
+# Permanent audit records skip TTL, so cap them explicitly per channel.
+SCAN_FAILURE_MAX_PERMANENT = 5000
+# Settlement ids are retried after ambiguous commits; keep only a recent tail.
+TOKEN_SETTLEMENT_ID_MAX = 200
+
+def _normalize_admin_role(value: Any) -> bool:
+    """Coerce a persisted/admin-supplied role to a real bool, fail closed."""
+    return normalize_admin_role(value)
+
+
+def _normalized_admin_username(value: Any) -> str:
+    """Normalise an effective/config username for the docless admin fallback."""
+    return str(value or "").strip().lower()
+
+
+async def init_db(*, skip_weak_credential_seed: bool = False):
+    """Connect and initialise collections, seeding safe defaults.
+
+    ``skip_weak_credential_seed`` lets startup defer validation of an insecure
+    env password until after settings are loaded: the weak env values are not
+    written to Mongo, so an operator can still supply strong stored settings.
+    """
+    global _client, _db, _skip_weak_credential_seed
+    _skip_weak_credential_seed = bool(
+        skip_weak_credential_seed
+        and is_insecure_subsonic_password(Config.SUBSONIC_PASS)
+    )
     if _client is not None:
         return
     try:
@@ -75,6 +113,15 @@ async def init_db():
         await _db.sessions.create_index([("expires_at", 1)], expireAfterSeconds=0)
         await _db.playback_history.create_index([("timestamp", 1)], expireAfterSeconds=86400 * 365)
         await _db.scan_state.create_index([("channel_id", 1)], unique=True)
+        await _db.scan_failures.create_index(
+            [("channel_id", 1), ("message_id", 1)], unique=True
+        )
+        await _db.scan_failures.create_index(
+            [("expires_at", 1)], expireAfterSeconds=0
+        )
+        await _db.scan_failures.create_index(
+            [("channel_id", 1), ("permanent_failure", 1), ("created_at", 1)]
+        )
 
         # Seed initial channels from Config if collection is empty
         channel_count = await _db.channels.count_documents({})
@@ -107,6 +154,7 @@ async def init_db():
             _client.close()
         _client = None
         _db = None
+        _skip_weak_credential_seed = False
         MusicDB._settings_cache = None
         raise
 
@@ -638,6 +686,10 @@ class MusicDB:
                 }}
             )
             await _db.scan_state.delete_many({"channel_id": cid})
+            # Permanent audit records are part of a full reindex: leaving them
+            # behind would permanently skip messages that are about to be
+            # scanned again.
+            await MusicDB.clear_scan_failures(cid, include_permanent=True)
 
             # Check if any tracks remain globally
             remaining = await _db.tracks.count_documents({})
@@ -676,6 +728,7 @@ class MusicDB:
         res_artists = await _db.artists.delete_many({})
         await _db.playback_history.delete_many({})
         await _db.scan_state.delete_many({})
+        await MusicDB.clear_scan_failures(include_permanent=True)
         await _db.playlists.update_many({}, {"$set": {"tracks": [], "song_count": 0, "duration": 0}})
         await _db.channels.update_many(
             {},
@@ -703,6 +756,257 @@ class MusicDB:
             "deleted_artists": res_artists.deleted_count,
         }
 
+    # --- Persisted scanner retries ---
+
+    @staticmethod
+    async def record_scan_failure(
+        channel_id: int, message_id: int, attempts: int, next_retry_at: float
+    ) -> None:
+        """Persist one retry state per scanned message, replacing older attempts.
+
+        Backoff is chosen by the caller; this layer only stores the next retry
+        time. ``expires_at`` gives the collection a TTL so abandoned failures
+        cannot accumulate forever. Permanent audit records are the exception:
+        a conditional pipeline keeps their TTL unset and their marker intact.
+        """
+        if _db is None:
+            return
+        cid = int(channel_id)
+        mid = int(message_id)
+        try:
+            count = max(0, int(attempts))
+        except (TypeError, ValueError):
+            count = 0
+        now = time.time()
+        try:
+            retry_at = float(next_retry_at)
+        except (TypeError, ValueError):
+            retry_at = now
+        expires_at = max(retry_at, now) + SCAN_FAILURE_RETENTION_SECONDS
+        await _db.scan_failures.update_one(
+            {"channel_id": cid, "message_id": mid},
+            [{
+                "$set": {
+                    "channel_id": cid,
+                    "message_id": mid,
+                    "attempts": count,
+                    "next_retry_at": retry_at,
+                    # $$REMOVE keeps permanent records out of the TTL index;
+                    # the marker itself is never touched by a retry.
+                    "expires_at": {
+                        "$cond": [
+                            {"$ifNull": ["$permanent_failure", False]},
+                            "$$REMOVE",
+                            expires_at,
+                        ]
+                    },
+                    "updated_at": now,
+                    "created_at": {"$ifNull": ["$created_at", now]},
+                }
+            }],
+            upsert=True,
+        )
+
+    @staticmethod
+    async def get_due_scan_failures(
+        channel_id: int, now: float, max_attempts: int = 3
+    ) -> List[Dict[str, Any]]:
+        """Return due failures oldest-first, each with its attempt count.
+
+        Records are only eligible once their backoff has elapsed, before their
+        retention expiry, and while they still have retry budget left. Callers
+        use ``attempts`` to seed their budget instead of restarting at zero.
+        """
+        if _db is None:
+            return []
+        try:
+            now_ts = float(now)
+        except (TypeError, ValueError):
+            now_ts = time.time()
+        try:
+            attempt_limit = int(max_attempts)
+        except (TypeError, ValueError):
+            attempt_limit = 3
+        cursor = _db.scan_failures.find(
+            {
+                "channel_id": int(channel_id),
+                "next_retry_at": {"$lte": now_ts},
+                "expires_at": {"$gt": now_ts},
+                "permanent_failure": {"$ne": True},
+                # Legacy rows were stored with only id/timestamp fields and
+                # therefore have no ``attempts`` to compare against the limit.
+                "$or": [
+                    {"attempts": {"$lt": attempt_limit}},
+                    {"attempts": {"$exists": False}},
+                ],
+            },
+            {
+                "_id": 0,
+                "message_id": 1,
+                "attempts": 1,
+                "next_retry_at": 1,
+                "expires_at": 1,
+                "permanent_failure": 1,
+            },
+        )
+        cursor.sort("next_retry_at", 1)
+        cursor.limit(SCAN_FAILURE_MAX_DUE)
+        docs = await cursor.to_list(SCAN_FAILURE_MAX_DUE)
+        due: List[Dict[str, Any]] = []
+        for doc in docs:
+            if doc.get("permanent_failure"):
+                continue
+            message_id = doc.get("message_id")
+            if message_id is None:
+                continue
+            # The query already applies these bounds; re-checking them here
+            # keeps callers safe if a stale or hand-built record slips through.
+            # Both fields must be projected or these checks silently do nothing.
+            retry_at = doc.get("next_retry_at")
+            if retry_at is not None:
+                try:
+                    if float(retry_at) > now_ts:
+                        continue
+                except (TypeError, ValueError):
+                    continue
+            expires_at = doc.get("expires_at")
+            if expires_at is not None:
+                try:
+                    if float(expires_at) <= now_ts:
+                        continue
+                except (TypeError, ValueError):
+                    continue
+            try:
+                attempts = max(0, int(doc.get("attempts") or 0))
+            except (TypeError, ValueError):
+                attempts = 0
+            if attempts >= attempt_limit:
+                continue
+            try:
+                mid = int(message_id)
+            except (TypeError, ValueError):
+                # One corrupt legacy row must not abort the whole retry batch.
+                continue
+            due.append({"message_id": mid, "attempts": attempts})
+        return due
+
+    @staticmethod
+    async def get_permanent_scan_failures(channel_id: int) -> List[int]:
+        """Return permanently failed message IDs, oldest-first and bounded.
+
+        Called on every scanner start, so a single corrupt legacy row must not
+        abort the whole batch. The collection query stays bounded as well.
+        """
+        if _db is None:
+            return []
+        try:
+            cid = int(channel_id)
+        except (TypeError, ValueError):
+            return []
+        cursor = _db.scan_failures.find(
+            {"channel_id": cid, "permanent_failure": True},
+            {"_id": 0, "message_id": 1, "permanent_failure": 1},
+        )
+        cursor.sort("created_at", 1)
+        cursor.limit(SCAN_FAILURE_MAX_PERMANENT)
+        docs = await cursor.to_list(SCAN_FAILURE_MAX_PERMANENT)
+        ids: List[int] = []
+        for doc in docs:
+            if not doc.get("permanent_failure"):
+                continue
+            try:
+                ids.append(int(doc["message_id"]))
+            except (KeyError, TypeError, ValueError):
+                # One malformed legacy row cannot skip the remaining messages.
+                continue
+        return ids
+
+    @staticmethod
+    async def _prune_permanent_scan_failures(channel_id: int) -> None:
+        """Keep permanent audit records bounded, deleting the oldest first."""
+        if _db is None:
+            return
+        try:
+            cid = int(channel_id)
+        except (TypeError, ValueError):
+            return
+        count = await _db.scan_failures.count_documents(
+            {"channel_id": cid, "permanent_failure": True}
+        )
+        try:
+            excess = int(count) - SCAN_FAILURE_MAX_PERMANENT
+        except (TypeError, ValueError):
+            return
+        if excess <= 0:
+            return
+        cursor = _db.scan_failures.find(
+            {"channel_id": cid, "permanent_failure": True}, {"_id": 1}
+        )
+        cursor.sort("created_at", 1)
+        cursor.limit(excess)
+        old_docs = await cursor.to_list(excess)
+        old_ids = [doc["_id"] for doc in old_docs if doc.get("_id") is not None]
+        if old_ids:
+            await _db.scan_failures.delete_many({"_id": {"$in": old_ids}})
+
+    @staticmethod
+    async def clear_scan_failure(channel_id: int, message_id: int) -> None:
+        """Remove retry state after a message was ingested successfully."""
+        if _db is None:
+            return
+        await _db.scan_failures.delete_one(
+            {"channel_id": int(channel_id), "message_id": int(message_id)}
+        )
+
+    @staticmethod
+    async def mark_scan_failure_permanent(channel_id: int, message_id: int) -> None:
+        """Retain a failure record permanently instead of letting TTL evict it.
+
+        The TTL field is removed so the audit record survives, and the marker
+        keeps it out of ``get_due_scan_failures()`` even though its backoff and
+        expiry timestamps may still look due.
+        """
+        if _db is None:
+            return
+        now = time.time()
+        cid = int(channel_id)
+        await _db.scan_failures.update_one(
+            {"channel_id": cid, "message_id": int(message_id)},
+            {
+                "$set": {"permanent_failure": True, "updated_at": now},
+                "$unset": {"expires_at": ""},
+            },
+        )
+        await MusicDB._prune_permanent_scan_failures(cid)
+
+    @staticmethod
+    async def clear_scan_failures(
+        channel_id: Optional[int] = None, include_permanent: bool = True
+    ) -> int:
+        """Delete persisted scan failures and return the number removed.
+
+        ``include_permanent=True`` is the default and is required by a full
+        clear/reindex: permanent audit records must not survive to skip the
+        messages that are about to be indexed again. Passing
+        ``include_permanent=False`` clears only transient retry state.
+        """
+        if _db is None:
+            return 0
+        query: Dict[str, Any] = {}
+        if channel_id is not None:
+            try:
+                query["channel_id"] = int(channel_id)
+            except (TypeError, ValueError):
+                return 0
+        if not include_permanent:
+            query["permanent_failure"] = {"$ne": True}
+        result = _db.scan_failures.delete_many(query)
+        # Motor returns an awaitable; lightweight in-process doubles may return
+        # the result directly. Both shapes are handled without losing the count.
+        if inspect.isawaitable(result):
+            result = await result
+        return int(getattr(result, "deleted_count", 0) or 0)
+
     # --- Settings Management ---
 
     @classmethod
@@ -711,10 +1015,18 @@ class MusicDB:
             return cls._settings_cache
         doc = await _db.settings.find_one({"_id": "app_settings"}, {"_id": 0})
         if not doc:
+            # Startup may call init_db(skip_weak_credential_seed=True) before
+            # validating env credentials. Never persist those placeholders;
+            # all unrelated defaults are still seeded normally.
+            credential_defaults: Dict[str, Any] = {}
+            if not _skip_weak_credential_seed:
+                credential_defaults = {
+                    "subsonic_user": Config.SUBSONIC_USER,
+                    "subsonic_pass": Config.SUBSONIC_PASS,
+                }
             doc = {
                 "multi_tokens": [],
-                "subsonic_user": Config.SUBSONIC_USER,
-                "subsonic_pass": Config.SUBSONIC_PASS,
+                **credential_defaults,
                 "base_url": Config.BASE_URL,
                 "streaming_chunk_size_kb": 512,
                 "prefetch_chunks": 4,
@@ -950,16 +1262,33 @@ class MusicDB:
         return playlist_id
 
     @staticmethod
+    def _playlist_query(playlist_id: str, owner: Optional[str] = None) -> Dict[str, Any]:
+        """Build the shared query used by web and Subsonic playlist access.
+
+        ``owner=None`` is the admin/unfiltered form. Supplying an owner limits
+        the result to that owner's playlists or any public playlist.
+        """
+        query: Dict[str, Any] = {"id": playlist_id}
+        if owner is not None:
+            clean_owner = owner.lower().strip()
+            query["$or"] = [{"owner": clean_owner}, {"public": True}]
+        return query
+
+    @staticmethod
     async def get_playlists(owner: Optional[str] = None) -> List[Dict[str, Any]]:
-        query = {}
+        query: Dict[str, Any] = {}
         if owner:
-            query = {"$or": [{"owner": owner}, {"public": True}]}
+            query = {"$or": [{"owner": owner.lower().strip()}, {"public": True}]}
         cursor = _db.playlists.find(query, {"_id": 0}).sort("updated_at", -1)
         return await cursor.to_list(500)
 
     @staticmethod
-    async def get_playlist(playlist_id: str) -> Optional[Dict[str, Any]]:
-        return await _db.playlists.find_one({"id": playlist_id}, {"_id": 0})
+    async def get_playlist(
+        playlist_id: str, owner: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        return await _db.playlists.find_one(
+            MusicDB._playlist_query(playlist_id, owner), {"_id": 0}
+        )
 
     @staticmethod
     async def update_playlist(
@@ -969,8 +1298,11 @@ class MusicDB:
         public: Optional[bool] = None,
         song_ids_to_add: Optional[List[str]] = None,
         song_indices_to_remove: Optional[List[int]] = None,
+        *,
+        owner: Optional[str] = None,
     ) -> bool:
-        pl = await _db.playlists.find_one({"id": playlist_id})
+        query = MusicDB._playlist_query(playlist_id, owner)
+        pl = await _db.playlists.find_one(query)
         if not pl:
             return False
 
@@ -1005,12 +1337,16 @@ class MusicDB:
         if public is not None:
             updates["public"] = public
 
-        await _db.playlists.update_one({"id": playlist_id}, {"$set": updates})
+        await _db.playlists.update_one(query, {"$set": updates})
         return True
 
     @staticmethod
-    async def delete_playlist(playlist_id: str) -> bool:
-        res = await _db.playlists.delete_one({"id": playlist_id})
+    async def delete_playlist(
+        playlist_id: str, *, owner: Optional[str] = None
+    ) -> bool:
+        res = await _db.playlists.delete_one(
+            MusicDB._playlist_query(playlist_id, owner)
+        )
         return res.deleted_count > 0
 
     @staticmethod
@@ -1328,8 +1664,8 @@ class MusicDB:
             "password_changed_at": now if password else 0,
             "email": user_data.get("email", f"{username}@local"),
             "scrobblingEnabled": bool(user_data.get("scrobblingEnabled", True)),
-            "adminRole": bool(user_data.get("adminRole", False)),
-            "settingsRole": bool(user_data.get("settingsRole", False)),
+            "adminRole": _normalize_admin_role(user_data.get("adminRole", False)),
+            "settingsRole": _normalize_admin_role(user_data.get("settingsRole", False)),
             "downloadRole": bool(user_data.get("downloadRole", True)),
             "uploadRole": bool(user_data.get("uploadRole", False)),
             "playlistRole": bool(user_data.get("playlistRole", True)),
@@ -1354,6 +1690,54 @@ class MusicDB:
         return username
 
     @staticmethod
+    async def ensure_local_user_document(
+        username: str, fields: Dict[str, Any]
+    ) -> bool:
+        """Ensure a minimal local user document exists for ``username``.
+
+        Used when an environment-only administrator is demoted: creating a
+        document with an explicit non-admin role removes the env-admin shortcut
+        without inventing a password. Every field is applied with
+        ``$setOnInsert``, so an existing password/hash (and any concurrent
+        credential update) can never be overwritten. Credential fields supplied
+        by the caller are discarded even on insert.
+        """
+        if _db is None:
+            return False
+        u = (username or "").lower().strip()
+        if not u:
+            return False
+        now = time.time()
+        doc: Dict[str, Any] = {
+            "username": u,
+            "email": f"{u}@local",
+            "adminRole": False,
+            "settingsRole": False,
+            "streamRole": True,
+            "created_at": now,
+            "updated_at": now,
+        }
+        forbidden = {
+            "_id", "username", "user_id", "password", "password_hash",
+            "password_source", "password_changed_at", "subsonic_secret_enc",
+            "created_at",
+        }
+        for key, value in (fields or {}).items():
+            if key in forbidden:
+                continue
+            if key in ("owner", "username"):
+                value = str(value or "").lower().strip()
+            elif key in ("adminRole", "settingsRole"):
+                value = _normalize_admin_role(value)
+            doc[key] = value
+        res = await _db.users.update_one(
+            {"username": u}, {"$setOnInsert": doc}, upsert=True
+        )
+        return bool(
+            getattr(res, "upserted_id", None) or getattr(res, "matched_count", 0)
+        )
+
+    @staticmethod
     async def authenticate_user(username: str, password: str) -> Tuple[Optional[Dict[str, Any]], bool]:
         """Return (user document, needs_password_upgrade) for valid credentials."""
         doc = await MusicDB.get_user(username)
@@ -1363,7 +1747,9 @@ class MusicDB:
         stored_hash = str(doc.get("password_hash") or "")
         if stored_hash:
             if verify_password(password, stored_hash):
-                return doc, False
+                # Weak/legacy PBKDF2 parameters are rehashed on successful
+                # sign-in, just like plaintext legacy passwords.
+                return doc, password_needs_upgrade(stored_hash)
             return None, False
 
         legacy = str(doc.get("password") or "")
@@ -1430,15 +1816,27 @@ class MusicDB:
 
     @staticmethod
     async def update_user(username: str, updates: Dict[str, Any]) -> bool:
+        if _db is None:
+            return False
         clean = {k: v for k, v in updates.items() if k in USER_MUTABLE_FIELDS}
-        password = clean.pop("password", None) if "password" in updates else None
-        if password is not None:
-            clean["password_hash"] = hash_password(str(password))
-            clean["subsonic_secret_enc"] = MusicDB.encrypt_subsonic_secret(str(password))
+        # A role supplied by a JSON/form payload may be "false"/"0"/None etc.
+        # Normalise it server-side so a truthy string can never grant admin and
+        # the literal string "false" is never persisted as a role.
+        if "adminRole" in clean:
+            clean["adminRole"] = _normalize_admin_role(clean["adminRole"])
+        # Password is deliberately not in USER_MUTABLE_FIELDS: the raw value must
+        # never be copied verbatim into the user document. Read it from the
+        # original payload and derive the stored fields server-side instead.
+        password = updates.get("password")
+        unset: Dict[str, Any] = {}
+        if password is not None and str(password):
+            password_text = str(password)
+            clean["password_hash"] = hash_password(password_text)
+            clean["subsonic_secret_enc"] = MusicDB.encrypt_subsonic_secret(password_text)
             clean["password_source"] = "db"
             clean["password_changed_at"] = time.time()
+            unset["password"] = ""
         clean["updated_at"] = time.time()
-        unset = {"password": ""} if password is not None else {}
         res = await _db.users.update_one(
             {"username": username.lower().strip()},
             {"$set": clean, **({"$unset": unset} if unset else {})},
@@ -1451,7 +1849,13 @@ class MusicDB:
         res = await _db.users.delete_one({"username": u})
         if res.deleted_count:
             await _db.sessions.delete_many({"username": u})
-            await _db.api_tokens.delete_many({"username": u})
+            # Legacy token documents can hold mixed-case or padded owners. Use
+            # the same anchored, case-insensitive match as token revocation so
+            # deleting "bob" also purges a token owned by " Bob ".
+            if u:
+                await _db.api_tokens.delete_many({
+                    "username": {"$regex": rf"^\s*{re.escape(u)}\s*$", "$options": "i"},
+                })
             # Remove user-owned data as well; leaving it behind is a privacy
             # issue and can resurface in another account's views.
             await _db.stars.delete_many({"username": u})
@@ -1477,6 +1881,7 @@ class MusicDB:
         auth_method: str = "password",
         ip: str = "",
         user_agent: str = "",
+        auth_token: str = "",
     ) -> Dict[str, Any]:
         now = time.time()
         doc = {
@@ -1486,6 +1891,9 @@ class MusicDB:
             "auth_method": auth_method,
             "ip": ip or "",
             "user_agent": (user_agent or "")[:400],
+            # Retained server-side so token logins can be revalidated against
+            # the token document (expiry, quotas, revocation) on each request.
+            "auth_token": auth_token or "",
             "created_at": now,
             "last_seen": now,
             # Mirror SessionMiddleware's max_age so server-side sessions expire too.
@@ -1502,12 +1910,20 @@ class MusicDB:
         return await _db.sessions.find_one({"session_id": session_id}, {"_id": 0})
 
     @staticmethod
-    async def is_session_valid(session_id: str, username: str, *, touch: bool = True) -> bool:
+    async def is_session_valid(
+        session_id: str,
+        username: str,
+        *,
+        touch: bool = True,
+        expected_admin: Optional[bool] = None,
+        admin_username: Optional[str] = None,
+    ) -> bool:
         # Fail closed: an uninitialised database must never authorise a session.
         if _db is None or not session_id:
             return False
         doc = await MusicDB.get_session(session_id)
-        if not doc or doc.get("username") != (username or "").lower().strip():
+        clean_username = (username or "").lower().strip()
+        if not doc or doc.get("username") != clean_username:
             return False
         now = time.time()
         # Legacy sessions predate expires_at; fall back to created_at + 30 days.
@@ -1516,13 +1932,38 @@ class MusicDB:
         )
         if expires_at and now > expires_at:
             return False
+        if expected_admin:
+            # A signed cookie (and the server-side session) may still claim
+            # admin after the account was demoted. Re-check the database so a
+            # demotion cannot be bypassed with an old session.
+            if not bool(doc.get("is_admin", False)):
+                return False
+            user = await MusicDB.get_user(clean_username)
+            # Callers that resolved the effective (possibly Mongo-backed) admin
+            # can pass it explicitly; otherwise the configured env name is used.
+            # Both are normalised before comparison.
+            admin_name = (
+                _normalized_admin_username(admin_username)
+                if admin_username is not None
+                else _normalized_admin_username(Config.SUBSONIC_USER)
+            )
+            if user is not None and "adminRole" in user:
+                # An explicit local role is authoritative. Legacy string roles
+                # are coerced, so a stored "false" cannot grant admin.
+                if not _normalize_admin_role(user.get("adminRole")):
+                    return False
+            elif not admin_name or clean_username != admin_name:
+                # No local override (no document, or a profile-only document):
+                # only the effective/config admin may keep admin. A docless
+                # non-env account must never be granted admin.
+                return False
         if touch and now - float(doc.get("last_seen") or 0) > 60:
             await MusicDB.touch_session(session_id, username)
         return True
 
     @staticmethod
     async def touch_session(session_id: str, username: str) -> None:
-        if not session_id:
+        if not session_id or _db is None:
             return
         now = time.time()
         await _db.sessions.update_one(
@@ -1532,13 +1973,15 @@ class MusicDB:
 
     @staticmethod
     async def delete_session(session_id: str) -> bool:
-        if not session_id:
+        if not session_id or _db is None:
             return False
         res = await _db.sessions.delete_one({"session_id": session_id})
         return res.deleted_count > 0
 
     @staticmethod
     async def delete_user_sessions(username: str, *, except_session_id: str = "") -> int:
+        if _db is None:
+            return 0
         query: Dict[str, Any] = {"username": (username or "").lower().strip()}
         if except_session_id:
             query["session_id"] = {"$ne": except_session_id}
@@ -1547,10 +1990,15 @@ class MusicDB:
 
     @staticmethod
     async def list_user_sessions(username: str) -> List[Dict[str, Any]]:
+        if _db is None:
+            return []
         cursor = _db.sessions.find(
             {"username": (username or "").lower().strip()},
-            {"_id": 0},
-        ).sort("last_seen", -1)
+            # Raw token secrets are retained server-side for revalidation but
+            # must never be returned by the profile sessions endpoint.
+            {"_id": 0, "auth_token": 0},
+        )
+        cursor.sort("last_seen", -1)
         return await cursor.to_list(100)
 
     # --- User Profiles (web account preferences, avatars, identity) ---
@@ -2017,17 +2465,64 @@ class MusicDB:
         return res.matched_count > 0
 
     @staticmethod
-    async def record_token_usage(token_str: str, bytes_streamed: int) -> None:
-        if not token_str or bytes_streamed <= 0:
-            return
-        tok = await MusicDB.get_api_token(token_str)
-        if not tok:
-            return
-        now = time.time()
-        query = {"id": tok["id"]} if tok.get("id") else MusicDB._token_query(token_str)
+    async def revoke_admin_tokens(username: str) -> int:
+        """Strip admin privileges from every API token owned by ``username``."""
+        u = (username or "").lower().strip()
+        if not u or _db is None:
+            return 0
+        # Legacy documents may hold mixed-case or padded usernames. An anchored
+        # case-insensitive regex still scopes the write to this one account.
+        res = await _db.api_tokens.update_many(
+            {
+                "username": {"$regex": rf"^\s*{re.escape(u)}\s*$", "$options": "i"},
+                "is_admin": True,
+            },
+            {"$set": {"is_admin": False, "updated_at": time.time()}},
+        )
+        return int(getattr(res, "modified_count", 0) or 0)
 
-        # Conditional resets happen atomically in the same round trip as the
-        # increment below, so concurrent streams cannot lose usage counters.
+    @staticmethod
+    async def deactivate_tokens_for_username(username: str) -> int:
+        """Deactivate every API token owned by ``username``.
+
+        Called after a password change so tokens issued under the old secret
+        cannot keep working. Mixed-case and padded legacy usernames must match
+        the same account; an uninitialised database is a no-op.
+        """
+        u = (username or "").lower().strip()
+        if not u or _db is None:
+            return 0
+        res = await _db.api_tokens.update_many(
+            {
+                "username": {"$regex": rf"^\s*{re.escape(u)}\s*$", "$options": "i"},
+            },
+            {"$set": {"is_active": False, "updated_at": time.time()}},
+        )
+        return int(getattr(res, "modified_count", 0) or 0)
+
+    @staticmethod
+    async def revoke_tokens_by_user_id(user_id: str) -> int:
+        """Deactivate and purge all personal tokens bound to a stable user id."""
+        uid = str(user_id or "")
+        if not uid or _db is None:
+            return 0
+        query = {"user_id": uid, "is_personal": True}
+        res = await _db.api_tokens.update_many(
+            query,
+            {"$set": {"is_active": False, "updated_at": time.time()}},
+        )
+        deleted = await _db.api_tokens.delete_many(query)
+        modified = int(getattr(res, "modified_count", 0) or 0)
+        removed = int(getattr(deleted, "deleted_count", 0) or 0)
+        return max(modified, removed)
+
+    @staticmethod
+    async def _reset_token_windows(query: Dict[str, Any], now: float) -> None:
+        """Reset stale quota windows with a single conditional write per window."""
+        if _db is None:
+            # Fail-closed callers can still validate tokens when the database is
+            # not initialised; there is no window state to reset in that case.
+            return
         for field, window in (("daily", 86400.0), ("monthly", 2592000.0)):
             reset_query = {
                 "$and": [
@@ -2043,32 +2538,275 @@ class MusicDB:
                 {"$set": {
                     f"usage.{field}_bytes": 0,
                     f"usage.last_{field}_reset": now,
+                    # Settlement reads these starts first; writing both keeps a
+                    # reset visible even when it lands between reserve/settle.
+                    f"usage.{field}_start": now,
                 }},
             )
 
-        # Atomic increment across daily, monthly, and total bandwidth counters
-        await _db.api_tokens.update_one(
-            query,
+    @staticmethod
+    def _token_quota_reason(
+        token: Optional[Dict[str, Any]], now: float, reserve_bytes: int = 0
+    ) -> str:
+        """Classify why a token cannot carry ``reserve_bytes`` more traffic."""
+        if not token or not token.get("is_active", True):
+            return "invalid_token"
+        expires_at = token.get("expires_at")
+        if expires_at:
+            try:
+                if now > float(expires_at):
+                    return "expired"
+            except (TypeError, ValueError):
+                return "expired"
+        usage = token.get("usage") or {}
+        reserve = max(0, int(reserve_bytes))
+        daily_limit = float(token.get("daily_limit_gb") or 0.0)
+        monthly_limit = float(token.get("monthly_limit_gb") or 0.0)
+        if daily_limit > 0:
+            current = float(usage.get("daily_bytes") or 0)
+            if current + reserve > daily_limit * 1024 ** 3:
+                return "daily_limit_exceeded"
+        if monthly_limit > 0:
+            current = float(usage.get("monthly_bytes") or 0)
+            if current + reserve > monthly_limit * 1024 ** 3:
+                return "monthly_limit_exceeded"
+        return ""
+
+    @staticmethod
+    async def check_and_reserve_token_quota(
+        token_str: str, reserve_bytes: int
+    ) -> Tuple[bool, str]:
+        """Atomically reserve bandwidth for a token before streaming it.
+
+        Returns ``(True, "")`` when usage counters were incremented, otherwise
+        ``(False, reason)`` with an auth/quota reason for the caller to map to
+        an HTTP status. The check and increment share one guarded MongoDB write
+        so concurrent streams cannot both pass the same quota check.
+        """
+        if _db is None:
+            # No persistent quota state exists: fail closed instead of allowing
+            # an unmetered stream or raising inside the request path.
+            return False, "invalid_token"
+        token_query = MusicDB._token_query(token_str)
+        now = time.time()
+        await MusicDB._reset_token_windows(token_query, now)
+
+        reserve = max(0, int(reserve_bytes))
+        token = await MusicDB.get_api_token(token_str)
+        reason = MusicDB._token_quota_reason(token, now, reserve)
+        if reason:
+            return False, reason
+        assert token is not None  # _token_quota_reason rejects missing tokens.
+
+        limit_bytes = 1024 ** 3
+        daily_limit = float(token.get("daily_limit_gb") or 0.0) * limit_bytes
+        monthly_limit = float(token.get("monthly_limit_gb") or 0.0) * limit_bytes
+        guarded: List[Dict[str, Any]] = [
+            token_query,
+            {"$or": [{"is_active": True}, {"is_active": {"$exists": False}}]},
+            {"$or": [
+                {"expires_at": None},
+                {"expires_at": {"$exists": False}},
+                {"expires_at": {"$gt": now}},
+            ]},
+        ]
+        if daily_limit > 0:
+            guarded.append({"$or": [
+                {"usage.daily_bytes": {"$exists": False}},
+                {"usage.daily_bytes": {"$lte": daily_limit - reserve}},
+            ]})
+        if monthly_limit > 0:
+            guarded.append({"$or": [
+                {"usage.monthly_bytes": {"$exists": False}},
+                {"usage.monthly_bytes": {"$lte": monthly_limit - reserve}},
+            ]})
+
+        result = await _db.api_tokens.update_one(
+            {"$and": guarded},
             {
                 "$inc": {
-                    "usage.daily_bytes": bytes_streamed,
-                    "usage.monthly_bytes": bytes_streamed,
-                    "usage.total_bytes": bytes_streamed,
+                    "usage.daily_bytes": reserve,
+                    "usage.monthly_bytes": reserve,
+                    "usage.total_bytes": reserve,
                 },
                 "$set": {"last_active": now, "usage.last_used_at": now},
-            }
+            },
         )
+        if getattr(result, "matched_count", 0) > 0:
+            return True, ""
+
+        # Something changed between validation and the guarded write; classify
+        # once more rather than allowing the stream through uncharged.
+        fresh = await MusicDB.get_api_token(token_str)
+        return False, MusicDB._token_quota_reason(fresh, now, reserve) or "invalid_token"
+
+    @staticmethod
+    def _token_window_starts(token: Dict[str, Any]) -> Tuple[float, float]:
+        """Read the daily/monthly window starts from a token document."""
+        usage = token.get("usage") or {}
+        if not isinstance(usage, dict):
+            usage = {}
+
+        def start(*keys: str) -> float:
+            for key in keys:
+                value = usage.get(key, token.get(key))
+                if value is None or value == "":
+                    continue
+                try:
+                    return float(value)
+                except (TypeError, ValueError):
+                    continue
+            return 0.0
+
+        return start("daily_start", "last_daily_reset"), start(
+            "monthly_start", "last_monthly_reset"
+        )
+
+    @staticmethod
+    async def record_token_usage(
+        token: str,
+        bytes_streamed: int,
+        reserved_bytes: int = 0,
+        reserved_at: float = 0.0,
+        settlement_id: Optional[str] = None,
+    ) -> None:
+        """Settle a finished stream against its earlier bandwidth reservation.
+
+        The reservation already counted ``reserved_bytes`` in each window.
+        Settle each counter independently: a window reset after ``reserved_at``
+        no longer holds that reservation, so it bills the full amount without
+        refunding bytes from the fresh window. ``total_bytes`` is never reset,
+        so it always settles ``actual - reserved``, even when both windows
+        rolled. Every counter is clamped at zero in one atomic pipeline update,
+        and the rollover comparison reads the live window start inside that
+        update, so a reset landing between the token read and the write cannot
+        make the settlement undercharge.
+
+        When ``settlement_id`` is supplied, the id guard lives in the same
+        update's filter: a retry after an ambiguous commit matches no document
+        and therefore cannot double-charge or double-refund. Successful ids are
+        kept in a bounded per-token tail inside the same atomic write.
+        """
+        token_value = (token or "").strip()
+        if not token_value or _db is None:
+            return
+        actual = max(0, int(bytes_streamed))
+        reserved = max(0, int(reserved_bytes))
+        now = time.time()
+        query = MusicDB._token_query(token_value)
+
+        # Reset stale windows before reading the token: a rollover that happens
+        # during settlement must be visible to the reservation check below.
+        await MusicDB._reset_token_windows(query, now)
+
+        tok = await MusicDB.get_api_token(token_value)
+        if not tok:
+            return
+        if tok.get("id"):
+            query = {"id": tok["id"]}
+
+        try:
+            reserved_time = float(reserved_at)
+        except (TypeError, ValueError):
+            reserved_time = 0.0
+
+        # Decide rollover inside the write, not from the pre-read token: a
+        # concurrent reset can land between the read and the pipeline. The
+        # expression prefers ``daily_start``/``monthly_start`` and falls back to
+        # the legacy ``last_*_reset`` fields, mirroring ``_token_window_starts``.
+        def window_start(field: str) -> Any:
+            return {
+                "$ifNull": [
+                    {"$ifNull": [
+                        f"$usage.{field}_start",
+                        f"$usage.last_{field}_reset",
+                    ]},
+                    {"$ifNull": [
+                        f"${field}_start",
+                        {"$ifNull": [f"$last_{field}_reset", 0.0]},
+                    ]},
+                ]
+            }
+
+        def rolled(field: str) -> Dict[str, Any]:
+            return {"$and": [
+                {"$gt": [reserved_time, 0]},
+                {"$gt": [window_start(field), reserved_time]},
+            ]}
+
+        def delta(field: str) -> Any:
+            if field == "total_bytes":
+                # Lifetime usage is never reset: the reservation is still in
+                # this counter regardless of daily/monthly rollover.
+                return actual - reserved
+            window = field.removesuffix("_bytes")
+            return {
+                "$subtract": [
+                    actual,
+                    {"$cond": [rolled(window), 0, reserved]},
+                ]
+            }
+
+        deltas: Dict[str, Any] = {
+            field: delta(field)
+            for field in ("daily_bytes", "monthly_bytes", "total_bytes")
+        }
+        # A rolled window bills the whole stream; an intact window settles
+        # actual - reserved. All clamps happen in the same atomic pipeline.
+        adjusted: Dict[str, Any] = {
+            f"usage.{field}": {
+                "$max": [
+                    0,
+                    {"$add": [{"$ifNull": [f"$usage.{field}", 0]}, d]},
+                ]
+            }
+            for field, d in deltas.items()
+        }
+        adjusted["last_active"] = now
+        adjusted["usage.last_used_at"] = now
+        settlement = (
+            str(settlement_id).strip()[:TOKEN_SETTLEMENT_ID_MAX]
+            if settlement_id is not None else ""
+        )
+        if settlement:
+            # The id guard is part of the atomic update filter, so two callers
+            # retrying the same settlement cannot both match the token.
+            query = {"$and": [
+                query,
+                {"usage.settlement_ids": {"$ne": settlement}},
+            ]}
+            adjusted["usage.settlement_ids"] = {
+                "$slice": [
+                    {
+                        "$concatArrays": [
+                            {
+                                "$cond": [
+                                    {"$isArray": "$usage.settlement_ids"},
+                                    {"$ifNull": ["$usage.settlement_ids", []]},
+                                    [],
+                                ]
+                            },
+                            [settlement],
+                        ]
+                    },
+                    -TOKEN_SETTLEMENT_ID_MAX,
+                ]
+            }
+        await _db.api_tokens.update_one(query, [{"$set": adjusted}])
 
     @staticmethod
     async def verify_token_access(token_str: str) -> Dict[str, Any]:
         """Verify token validity, expiration, and daily/monthly quotas."""
+        now = time.time()
+        # Roll stale windows forward before reading counters, otherwise a token
+        # that once hit a limit would stay denied forever after the window ends.
+        await MusicDB._reset_token_windows(MusicDB._token_query(token_str), now)
         tok = await MusicDB.get_api_token(token_str)
         if not tok or not tok.get("is_active", True):
             return {"valid": False, "reason": "invalid_token"}
 
         # Admin tokens are subject to the same expiry and quota rules as any
         # other token; admin privileges are checked separately after validity.
-        now = time.time()
         if tok.get("expires_at") and now > float(tok["expires_at"]):
             return {"valid": False, "reason": "expired", "token": tok}
 
@@ -2126,3 +2864,28 @@ class MusicDB:
             "flac_showcase": flac_showcase,
             "stats": stats,
         }
+
+
+# Module-level entry points for callers that access the database module
+# directly (rather than through ``MusicDB``). Both delegate to the same
+# guarded implementations, so fail-closed behaviour is identical.
+async def ensure_local_user_document(
+    username: str, fields: Dict[str, Any]
+) -> bool:
+    return await MusicDB.ensure_local_user_document(username, fields)
+
+
+async def mark_scan_failure_permanent(channel_id: int, message_id: int) -> None:
+    await MusicDB.mark_scan_failure_permanent(channel_id, message_id)
+
+
+async def get_permanent_scan_failures(channel_id: int) -> List[int]:
+    return await MusicDB.get_permanent_scan_failures(channel_id)
+
+
+async def clear_scan_failures(
+    channel_id: Optional[int] = None, include_permanent: bool = True
+) -> int:
+    return await MusicDB.clear_scan_failures(
+        channel_id, include_permanent=include_permanent
+    )

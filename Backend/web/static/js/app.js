@@ -825,7 +825,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       .map((t, idx) => `
         ${idx === currentIndex ? '<div class="md:hidden text-[9px] font-bold uppercase tracking-[0.2em] text-purple-300 px-2 pt-1">Now Playing</div>' : ""}
         <div onclick="setTrack(${idx}, true)" class="queue-item p-2 rounded-xl flex items-center space-x-2.5 cursor-pointer hover:bg-zinc-800/60 transition ${idx === currentIndex ? "is-current bg-purple-600/20 border border-purple-500/30 text-purple-300" : "text-zinc-300"}">
-          <img src="/rest/getCoverArt?id=${encodeURIComponent(t.id)}" class="w-9 h-9 md:w-8 md:h-8 rounded-lg bg-zinc-800 object-cover shrink-0" onerror="this.src='/rest/getCoverArt?id=default'">
+          <img src="/rest/getCoverArt?id=${encodeURIComponent(t.id)}" class="w-9 h-9 md:w-8 md:h-8 rounded-lg bg-zinc-800 object-cover shrink-0" onerror="this.onerror=null;this.src='/rest/getCoverArt?id=default'">
           <div class="truncate flex-1 min-w-0">
             <div class="text-xs font-semibold truncate ${idx === currentIndex ? "text-purple-300" : "text-white"}">${escapeHtml(t.title)}</div>
             <div class="text-[10px] text-zinc-500 truncate">${escapeHtml(t.artist_name || "Unknown")}</div>
@@ -1108,7 +1108,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     const isCurrent = currentIndex >= 0 && queue[currentIndex] && queue[currentIndex].id === t.id;
     return `
       <div class="mobile-track-row${isCurrent ? " is-playing" : ""}" role="button" tabindex="0" onclick="setTrackFromList('${listName}', ${idx})" onkeydown="if(event.key==='Enter'){event.preventDefault();setTrackFromList('${listName}',${idx})}">
-        <img src="/rest/getCoverArt?id=${encodeURIComponent(t.id)}" class="mobile-track-art" alt="" onerror="this.src='/rest/getCoverArt?id=default'">
+        <img src="/rest/getCoverArt?id=${encodeURIComponent(t.id)}" class="mobile-track-art" alt="" onerror="this.onerror=null;this.src='/rest/getCoverArt?id=default'">
         <div class="min-w-0 flex-1">
           <div class="text-xs font-bold text-white truncate">${escapeHtml(t.title)}</div>
           <div class="text-[11px] text-zinc-400 truncate">${escapeHtml(t.artist_name || "Unknown")}</div>
@@ -1154,7 +1154,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       if (qpGrid && data.top_albums) {
         qpGrid.innerHTML = data.top_albums.slice(0, 6).map((alb) => `
           <div onclick="openAlbumDetail('${alb.id}')" class="glass-card p-2.5 rounded-xl flex items-center space-x-3 cursor-pointer group relative overflow-hidden">
-            <img src="/rest/getCoverArt?id=${encodeURIComponent(alb.id)}" class="w-11 h-11 sm:w-12 sm:h-12 rounded-lg bg-zinc-800 object-cover shrink-0 shadow" onerror="this.src='/rest/getCoverArt?id=default'">
+            <img src="/rest/getCoverArt?id=${encodeURIComponent(alb.id)}" class="w-11 h-11 sm:w-12 sm:h-12 rounded-lg bg-zinc-800 object-cover shrink-0 shadow" onerror="this.onerror=null;this.src='/rest/getCoverArt?id=default'">
             <div class="truncate flex-1 min-w-0">
               <div class="text-xs font-bold text-white truncate">${escapeHtml(alb.title)}</div>
               <div class="text-[11px] text-zinc-400 truncate">${escapeHtml(alb.artist_name || "")}</div>
@@ -1172,7 +1172,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         recentCarousel.innerHTML = data.recently_added.map((t, idx) => `
           <div onclick="setTrackFromList(dataRecentlyAdded, ${idx})" class="glass-card p-2 sm:p-3 rounded-2xl cursor-pointer group space-y-2">
             <div class="relative rounded-xl overflow-hidden aspect-square bg-zinc-800">
-              <img src="/rest/getCoverArt?id=${encodeURIComponent(t.id)}" class="w-full h-full object-cover group-hover:scale-105 transition duration-300" onerror="this.src='/rest/getCoverArt?id=default'">
+              <img src="/rest/getCoverArt?id=${encodeURIComponent(t.id)}" class="w-full h-full object-cover group-hover:scale-105 transition duration-300" onerror="this.onerror=null;this.src='/rest/getCoverArt?id=default'">
               <button onclick="event.stopPropagation(); setTrackFromList(dataRecentlyAdded, ${idx})" class="play-overlay-btn absolute bottom-2 right-2 w-11 h-11 rounded-full bg-purple-500 text-white flex items-center justify-center shadow-lg shadow-purple-500/30 hover:scale-110" aria-label="Play track">
                 <i class="fa-solid fa-play ml-0.5 text-sm"></i>
               </button>
@@ -1192,7 +1192,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         albumsGrid.innerHTML = data.top_albums.map((alb) => `
           <div onclick="openAlbumDetail('${alb.id}')" class="glass-card p-2 sm:p-3 rounded-2xl cursor-pointer group space-y-2">
             <div class="relative rounded-xl overflow-hidden aspect-square bg-zinc-800">
-              <img src="/rest/getCoverArt?id=${encodeURIComponent(alb.id)}" class="w-full h-full object-cover group-hover:scale-105 transition duration-300" onerror="this.src='/rest/getCoverArt?id=default'">
+              <img src="/rest/getCoverArt?id=${encodeURIComponent(alb.id)}" class="w-full h-full object-cover group-hover:scale-105 transition duration-300" onerror="this.onerror=null;this.src='/rest/getCoverArt?id=default'">
               <button onclick="event.stopPropagation(); playAlbumDirect('${alb.id}')" class="play-overlay-btn absolute bottom-2 right-2 w-11 h-11 rounded-full bg-purple-500 text-white flex items-center justify-center shadow-lg shadow-purple-500/30 hover:scale-110" aria-label="Play album">
                 <i class="fa-solid fa-play ml-0.5 text-sm"></i>
               </button>
@@ -1211,7 +1211,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         artistsGrid.innerHTML = data.popular_artists.map((art) => `
           <div onclick="openArtistDetail('${art.id}')" class="glass-card p-2 sm:p-3 rounded-2xl cursor-pointer group text-center space-y-2">
             <div class="w-16 h-16 sm:w-24 sm:h-24 mx-auto rounded-full overflow-hidden bg-zinc-800 border-2 border-zinc-700/60 shadow-lg">
-              <img src="/rest/getCoverArt?id=${encodeURIComponent(art.id)}" class="w-full h-full object-cover group-hover:scale-105 transition duration-300" onerror="this.src='/rest/getCoverArt?id=default'">
+              <img src="/rest/getCoverArt?id=${encodeURIComponent(art.id)}" class="w-full h-full object-cover group-hover:scale-105 transition duration-300" onerror="this.onerror=null;this.src='/rest/getCoverArt?id=default'">
             </div>
             <div class="space-y-0.5 truncate">
               <div class="text-xs font-bold text-white truncate">${escapeHtml(art.name)}</div>
@@ -1597,7 +1597,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         cont.innerHTML = albums.map((alb) => `
           <div onclick="openAlbumDetail('${alb.id}')" class="glass-card p-2 sm:p-3 rounded-2xl cursor-pointer group space-y-2">
             <div class="relative rounded-xl overflow-hidden aspect-square bg-zinc-800">
-              <img src="/rest/getCoverArt?id=${encodeURIComponent(alb.id)}" class="w-full h-full object-cover group-hover:scale-105 transition duration-300" onerror="this.src='/rest/getCoverArt?id=default'">
+              <img src="/rest/getCoverArt?id=${encodeURIComponent(alb.id)}" class="w-full h-full object-cover group-hover:scale-105 transition duration-300" onerror="this.onerror=null;this.src='/rest/getCoverArt?id=default'">
               <button onclick="event.stopPropagation(); playAlbumDirect('${alb.id}')" class="play-overlay-btn absolute bottom-2 right-2 w-11 h-11 rounded-full bg-purple-500 text-white flex items-center justify-center shadow-lg shadow-purple-500/30 hover:scale-110" aria-label="Play album">
                 <i class="fa-solid fa-play ml-0.5 text-xs"></i>
               </button>
@@ -1625,7 +1625,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         cont.innerHTML = artists.map((art) => `
           <div onclick="openArtistDetail('${art.id}')" class="glass-card p-2 sm:p-3 rounded-2xl cursor-pointer group text-center space-y-2">
             <div class="w-16 h-16 sm:w-24 sm:h-24 mx-auto rounded-full overflow-hidden bg-zinc-800 border-2 border-zinc-700/60 shadow-lg">
-              <img src="/rest/getCoverArt?id=${encodeURIComponent(art.id)}" class="w-full h-full object-cover group-hover:scale-105 transition duration-300" onerror="this.src='/rest/getCoverArt?id=default'">
+              <img src="/rest/getCoverArt?id=${encodeURIComponent(art.id)}" class="w-full h-full object-cover group-hover:scale-105 transition duration-300" onerror="this.onerror=null;this.src='/rest/getCoverArt?id=default'">
             </div>
             <div class="space-y-0.5 truncate">
               <div class="text-xs font-bold text-white truncate">${escapeHtml(art.name)}</div>

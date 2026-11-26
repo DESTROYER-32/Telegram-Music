@@ -41,12 +41,13 @@ DATABASE_URL=""
 PORT=8087
 SESSION_SECRET="a-long-random-string"
 SUBSONIC_USER="admin"
-SUBSONIC_PASS="choose-a-strong-password"
+SUBSONIC_PASS="REPLACE_WITH_A_LONG_RANDOM_PASSWORD"
+ALLOW_INSECURE_DEFAULTS=0
 ALLOWED_ORIGINS="https://music.example.com"
 TOKEN_ALLOWED_USERS="123456789"
 ```
 
-> **Security note:** never leave `SUBSONIC_PASS=admin` on an exposed server. `ALLOWED_ORIGINS` is the list of browser origins allowed to make credentialed cross-origin requests; leaving it empty disables cross-origin access. `TOKEN_ALLOWED_USERS` is the comma-separated list of Telegram user ids permitted to request a streaming token with `/token`.
+> **Security note:** `SUBSONIC_USER="admin"` is the shipped default username and is fine to keep; it is the **password** that must be long, random, and unique. Replace the sample `SUBSONIC_PASS` value (`REPLACE_WITH_A_LONG_RANDOM_PASSWORD`) before exposing the server. Startup is fail-closed in both env and Mongo-stored settings: a known placeholder password (such as `admin`, `change-me`, `changeme`, `password`, or the sample value), or a `SESSION_SECRET` left unset, refuses to start. `SESSION_SECRET=""` also auto-generates a random secret, but still counts as an unset default for this check. `ALLOW_INSECURE_DEFAULTS=1` is an explicit opt-in for **local development only** — never use it in production. `ALLOWED_ORIGINS` is the list of browser origins allowed to make credentialed cross-origin requests; leaving it empty disables cross-origin access unless `BASE_URL` is set, in which case `BASE_URL` becomes the sole allowed origin. `TOKEN_ALLOWED_USERS` is the comma-separated list of Telegram user ids permitted to request a streaming token with `/token`.
 
 > **Note:** Add your Telegram Bot to your music channel as an administrator (or member with read messages permission).
 
@@ -63,7 +64,7 @@ pip install -r requirements.txt
 python -m Backend
 ```
 
-Open `http://localhost:8087` in your browser (or the port set by `PORT`).
+Open `http://localhost:8087` in your browser. `8087` is both the application default (`PORT`) and the port exposed and health-checked by the Docker image. For a local Python run you can change `PORT` in `config.env`; the provided `docker-compose.yaml` pins `PORT=8087` and maps `8087:8087`, so container deployments keep using 8087 unless you also edit the Compose file.
 
 ---
 

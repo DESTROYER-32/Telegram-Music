@@ -245,11 +245,18 @@
       detail = typeof data?.detail === 'string' ? data.detail : (typeof data?.message === 'string' ? data.message : '');
     } catch (_) {}
     if (!detail) {
-      try {
-        detail = (await response.text()).trim();
-      } catch (_) {}
+      if (response.status === 413) {
+        return `${fallback}: File or request is too large.`;
+      }
+      const contentType = (response.headers?.get('content-type') || '').toLowerCase();
+      if (!contentType.includes('text/html')) {
+        try {
+          const text = (await response.text()).trim();
+          if (text && !text.startsWith('<')) detail = text;
+        } catch (_) {}
+      }
     }
-    return detail ? `${fallback}: ${detail}` : fallback;
+    return detail ? `${fallback}: ${detail}` : (response.status ? `${fallback} (HTTP ${response.status})` : fallback);
   }
 
   function fileSizeLabel(bytes) {

@@ -35,6 +35,15 @@
         return nativeFetch(input, { ...init, headers });
       };
     })();
+    // Sign out is a state-changing POST. The fetch wrapper above supplies the
+    // CSRF header, so an external page can no longer log the user out via GET.
+    window.tgMusicLogout = async function () {
+      try {
+        await fetch('/logout', { method: 'POST', credentials: 'same-origin' });
+      } finally {
+        window.location.href = '/login';
+      }
+    };
     // Apply theme immediately to prevent FOUT
     (function() {
       const mode = localStorage.getItem('tgmusic_theme') || 'dark';
@@ -469,10 +478,10 @@
       </span>
       {% endif %}
 
-      <a href="/logout" class="btn-ghost px-2.5 lg:px-3.5 py-1.5 text-xs text-zinc-400 hover:text-rose-400 hover:border-rose-500/30" title="Sign out">
+      <button type="button" onclick="tgMusicLogout()" class="btn-ghost px-2.5 lg:px-3.5 py-1.5 text-xs text-zinc-400 hover:text-rose-400 hover:border-rose-500/30" title="Sign out">
         <i class="fa-solid fa-arrow-right-from-bracket"></i>
         <span class="hidden sm:inline">Sign out</span>
-      </a>
+      </button>
     </div>
   </header>
   {% endif %}

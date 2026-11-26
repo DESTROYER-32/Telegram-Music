@@ -1,6 +1,7 @@
 import io
 import math
 import os
+import secrets
 import time
 from typing import Any, Dict, Optional
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Request, Response, UploadFile
@@ -8,8 +9,9 @@ from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Stre
 from fastapi.templating import Jinja2Templates
 from PIL import Image, ImageOps, UnidentifiedImageError
 
-from Backend.config import Config
+from Backend.config import Config, normalize_admin_role, validate_subsonic_password_strength
 from Backend.database.db import MusicDB
+from Backend.logger import LOGGER
 from Backend.metadata.enricher import LyricsEngine, MetadataEngine
 from Backend.telegram import bot
 from Backend.security import verify_password
@@ -38,6 +40,15 @@ templates = Jinja2Templates(directory=template_dir)
 
 web_router = APIRouter(tags=["Web Console"])
 
+# When a track has no persisted size and no Range length is available, charge
+# a conservative upper bound instead of letting an unlimited stream bypass a
+# token's bandwidth quota.
+UNKNOWN_STREAM_RESERVE_BYTES = 32 * 1024 * 1024
+
+# Mirrors Backend.__main__.CSRF_COOKIE_NAME; kept here so GET /login can plant
+# the token on its own response without importing the ASGI module (cycle).
+LOGIN_CSRF_COOKIE_NAME = "tgmusic_csrf"
+
 
 def is_authenticated(request: Request) -> bool:
     return bool(request.session.get("authenticated"))
@@ -65,10 +76,124 @@ def current_session_id(request: Request) -> str:
     return str(request.session.get("session_id") or "")
 
 
+async def _session_auth_token(request: Request) -> str:
+    """Return the raw API token backing this web session, if there is one."""
+    if not is_authenticated(request):
+        return ""
+    cached = getattr(request.state, "auth_token_value", None)
+    if cached is not None:
+        return str(cached or "")
+    token = ""
+    session_id = current_session_id(request)
+    if session_id:
+        doc = await MusicDB.get_session(session_id)
+        token = str((doc or {}).get("auth_token") or "")
+    request.state.auth_token_value = token
+    return token
+
+
+async def _admin_identity(username: str) -> tuple[bool, Optional[Dict[str, Any]]]:
+    """Resolve live admin status and return the user document that decided it.
+
+    Login and :func:`get_effective_subsonic_creds` prefer Mongo-backed settings,
+    so a renamed admin must not be locked out by a stale ``Config.SUBSONIC_USER``
+    nor may an old configured name retain admin on a docless account. A user
+    document without an ``adminRole`` key (e.g. created by a profile upsert) is
+    not an explicit demotion and still falls back to the env identity.
+    """
+    clean = str(username or "").strip().lower()
+    if not clean:
+        return False, None
+    user_doc = await MusicDB.get_user(clean)
+    if user_doc is not None and "adminRole" in user_doc:
+        # An explicit role is authoritative: adminRole:false denies even the
+        # env admin, and adminRole:true promotes a local account.
+        return normalize_admin_role(user_doc["adminRole"]), user_doc
+    effective_admin, _ = get_effective_subsonic_creds()
+    env_admin = str(effective_admin or "").strip().lower()
+    # No document at all, or a profile/avatar upsert that created one without
+    # a role field: neither is an explicit demotion of the effective env admin.
+    return bool(env_admin) and clean == env_admin, user_doc
+
+
+async def _identity_allows_admin(username: str) -> bool:
+    allowed, _ = await _admin_identity(username)
+    return allowed
+
+
+async def _token_owner_is_admin(token_doc: Dict[str, Any]) -> bool:
+    """Re-check the token owner's live adminRole instead of trusting the token.
+
+    Admin tokens can outlive a role change. The token document is only evidence
+    that the token was *minted* with admin privileges; the user document is the
+    authority for whether those privileges still exist. The effective environment
+    admin has no user document until a local password is set; only that exact
+    owner may fall back to the environment role.
+    """
+    owner = str(
+        token_doc.get("username") or token_doc.get("owner") or ""
+    ).strip().lower()
+    return await _identity_allows_admin(owner)
+
+
 async def session_is_valid(request: Request) -> bool:
     if not is_authenticated(request):
         return False
-    return await MusicDB.is_session_valid(current_session_id(request), session_username(request))
+
+    username = session_username(request)
+    token = await _session_auth_token(request)
+    if token:
+        # Token-as-password sessions inherit the token's lifetime, revocation,
+        # and quota. A stale is_admin cookie must never outrank the token, and
+        # neither may an admin token outrank a demoted user document.
+        verdict = await MusicDB.verify_token_access(token)
+        if not verdict.get("valid"):
+            return False
+        token_doc = verdict.get("token") or {}
+        token_owner = str(
+            token_doc.get("username") or token_doc.get("owner") or ""
+        ).strip().lower()
+        if token_owner != username:
+            return False
+        token_admin = bool(token_doc.get("is_admin")) and await _token_owner_is_admin(token_doc)
+        request.session["is_admin"] = token_admin
+        expected_admin = token_admin or None
+    else:
+        expected_admin = is_admin(request) or None
+
+    identity_doc: Optional[Dict[str, Any]] = None
+    if expected_admin:
+        allowed, identity_doc = await _admin_identity(username)
+        if not allowed:
+            return False
+
+    effective_admin, _ = get_effective_subsonic_creds()
+    if (
+        expected_admin
+        and username == str(effective_admin or "").strip().lower()
+        and username != str(Config.SUBSONIC_USER or "").strip().lower()
+    ):
+        # MusicDB's docless env-admin fallback still compares against the
+        # environment value. The router has already revalidated this identity
+        # against the effective (possibly Mongo-backed) username, so skip the
+        # stale Config check while still requiring an admin session document.
+        session_doc = await MusicDB.get_session(current_session_id(request))
+        if not session_doc or not bool(session_doc.get("is_admin")):
+            return False
+        expected_admin = None
+
+    if expected_admin and identity_doc is not None and "adminRole" not in identity_doc:
+        # The router already revalidated this identity against the effective
+        # env admin. A roleless profile doc is not an explicit demotion, so the
+        # DB gate must not reject it for lacking adminRole; its session document
+        # and expiry are still checked below.
+        expected_admin = None
+
+    return await MusicDB.is_session_valid(
+        current_session_id(request),
+        username,
+        expected_admin=expected_admin,
+    )
 
 
 async def require_session(request: Request):
@@ -86,6 +211,7 @@ async def _start_web_session(
     *,
     is_admin_user: bool,
     auth_method: str = "password",
+    auth_token: str = "",
 ):
     session = await MusicDB.create_session(
         username,
@@ -93,6 +219,7 @@ async def _start_web_session(
         auth_method=auth_method,
         ip=request.client.host if request.client else "",
         user_agent=request.headers.get("user-agent", ""),
+        auth_token=auth_token,
     )
     request.session["authenticated"] = True
     request.session["username"] = username
@@ -109,11 +236,26 @@ async def _display_subsonic_password(username: str, fallback: str) -> str:
     return fallback
 
 
+def quota_denial(reason: str) -> HTTPException:
+    """Map a quota reservation failure to the existing stream error contract."""
+    if reason == "expired":
+        return HTTPException(status_code=403, detail="Subscription / Access token has expired")
+    if "limit_exceeded" in reason:
+        return HTTPException(status_code=429, detail=f"Bandwidth quota exceeded: {reason}")
+    return HTTPException(status_code=401, detail="Invalid API token")
+
+
 async def require_stream_access(request: Request):
     if request.method == "OPTIONS":
         return True
 
     if is_authenticated(request) and await session_is_valid(request):
+        # Revalidation stays here, but bandwidth is reserved only by the stream
+        # route after it has confirmed the engine and track exist. Otherwise a
+        # 503/404 would silently consume a token's quota.
+        session_token = await _session_auth_token(request)
+        if session_token and request.method != "HEAD":
+            request.state.token_value = session_token
         return True
     if is_authenticated(request):
         request.session.clear()
@@ -153,8 +295,9 @@ async def require_stream_access(request: Request):
 
 
 async def is_admin_request(request: Request) -> bool:
-    # 1. Session admin check
-    if is_admin(request) and await session_is_valid(request):
+    # 1. Session admin check. Validate first: a token-backed session may have
+    #    a stale is_admin cookie that session_is_valid() refreshes from token.
+    if is_authenticated(request) and await session_is_valid(request) and is_admin(request):
         return True
 
     # 2. Check X-API-Token or Bearer Authorization token with admin privilege
@@ -167,11 +310,16 @@ async def is_admin_request(request: Request) -> bool:
 
     if token:
         # verify_token_access enforces expiry and bandwidth quotas for admin
-        # tokens too; get_api_token alone only proved the token existed.
+        # tokens too; get_api_token alone only proved the token existed. Even a
+        # valid admin token is powerless once its owner loses adminRole.
         result = await MusicDB.verify_token_access(token)
         if result.get("valid"):
             tok_doc = result.get("token") or await MusicDB.get_api_token(token)
-            if tok_doc and tok_doc.get("is_admin"):
+            if (
+                tok_doc
+                and tok_doc.get("is_admin")
+                and await _token_owner_is_admin(tok_doc)
+            ):
                 return True
 
     return False
@@ -206,6 +354,18 @@ async def favicon_svg():
     return Response(status_code=204)
 
 
+def _login_context(request: Request, error: Optional[str] = None, *, plant_csrf: bool = False) -> dict:
+    token = request.cookies.get(LOGIN_CSRF_COOKIE_NAME, "")
+    if plant_csrf and not token:
+        token = secrets.token_urlsafe(32)
+    return {
+        "is_authenticated": False,
+        "is_admin": False,
+        "error": error,
+        "csrf_token": token,
+    }
+
+
 @web_router.get("/login", response_class=HTMLResponse)
 async def login_get(request: Request):
     if is_authenticated(request):
@@ -213,11 +373,23 @@ async def login_get(request: Request):
             target = "/" if is_admin(request) else "/player"
             return RedirectResponse(url=target, status_code=302)
         request.session.clear()
-    return templates.TemplateResponse(
+
+    # Plant the cookie on this very response so the hidden form field can carry
+    # the same token on the first POST. CSRFMiddleware must not overwrite it.
+    context = _login_context(request, plant_csrf=True)
+    response = templates.TemplateResponse(
         request=request,
         name="login.html",
-        context={"is_authenticated": False, "is_admin": False, "error": None},
+        context=context,
     )
+    response.set_cookie(
+        LOGIN_CSRF_COOKIE_NAME,
+        context["csrf_token"],
+        httponly=False,  # readable by the same-origin fetch wrapper
+        samesite="lax",
+        path="/",
+    )
+    return response
 
 
 @web_router.post("/login", response_class=HTMLResponse)
@@ -231,7 +403,9 @@ async def login_post(
         return templates.TemplateResponse(
             request=request,
             name="login.html",
-            context={"is_authenticated": False, "is_admin": False, "error": "Too many failed attempts. Please try again later."},
+            context=_login_context(
+                request, "Too many failed attempts. Please try again later."
+            ),
             status_code=429,
         )
 
@@ -249,7 +423,7 @@ async def login_post(
         fresh_user = await MusicDB.get_user(db_auth["username"]) or db_auth
         cache_user(fresh_user)
         record_auth_success(client_ip)
-        user_is_admin = bool(fresh_user.get("adminRole", False))
+        user_is_admin = normalize_admin_role(fresh_user.get("adminRole", False))
         await _start_web_session(
             request,
             fresh_user["username"],
@@ -292,6 +466,7 @@ async def login_post(
             token_owner,
             is_admin_user=token_is_admin,
             auth_method="token",
+            auth_token=token_value,
         )
         return RedirectResponse(url="/" if token_is_admin else "/player", status_code=302)
 
@@ -299,15 +474,22 @@ async def login_post(
     return templates.TemplateResponse(
         request=request,
         name="login.html",
-        context={"is_authenticated": False, "is_admin": False, "error": "Invalid username or password."},
+        context=_login_context(request, "Invalid username or password."),
         status_code=401,
     )
 
 
-@web_router.get("/logout")
-async def logout(request: Request):
+@web_router.post("/logout")
+async def logout_post(request: Request):
+    """Sign out. Protected by CSRF double-submit in CSRFMiddleware."""
     await MusicDB.delete_session(current_session_id(request))
     request.session.clear()
+    return RedirectResponse(url="/login", status_code=302)
+
+
+@web_router.get("/logout")
+async def logout_get_redirect(request: Request):
+    """Backwards-compatible link: GET must not perform a state change."""
     return RedirectResponse(url="/login", status_code=302)
 
 
@@ -588,6 +770,9 @@ def _validate_new_password(new_password: str, confirm_password: str) -> None:
         raise HTTPException(status_code=400, detail="New password must be at least 8 characters")
     if new_password != confirm_password:
         raise HTTPException(status_code=400, detail="New passwords do not match")
+    strong, reason = validate_subsonic_password_strength(new_password)
+    if not strong:
+        raise HTTPException(status_code=400, detail=reason or "New password is not strong enough")
 
 
 async def _verify_current_password(username: str, current_password: str) -> None:
@@ -623,13 +808,40 @@ async def api_change_profile_password(request: Request):
     if verify_password(new_password, current_password):
         raise HTTPException(status_code=400, detail="Choose a password different from the current one")
 
-    await MusicDB.set_user_password(
-        username,
-        new_password,
-        is_admin=is_admin(request),
-        create_if_missing=True,
-    )
-    await MusicDB.delete_user_sessions(username, except_session_id=current_session_id(request))
+    # Retire credentials minted under the old secret BEFORE storing the new
+    # password. Otherwise a failed deactivation would leave a "changed"
+    # password still usable through old tokens.
+    try:
+        await MusicDB.deactivate_tokens_for_username(username)
+    except Exception as exc:
+        LOGGER.error(
+            f"Password change aborted for {username}: token revocation failed: {type(exc).__name__}"
+        )
+        raise HTTPException(
+            status_code=500, detail="Unable to revoke existing tokens; password was not changed"
+        )
+    try:
+        await MusicDB.delete_user_sessions(username, except_session_id=current_session_id(request))
+    except Exception as exc:
+        LOGGER.error(
+            f"Password change aborted for {username}: session revocation failed: {type(exc).__name__}"
+        )
+        raise HTTPException(
+            status_code=500, detail="Unable to revoke existing sessions; password was not changed"
+        )
+
+    try:
+        await MusicDB.set_user_password(
+            username,
+            new_password,
+            is_admin=is_admin(request),
+            create_if_missing=True,
+        )
+    except Exception as exc:
+        LOGGER.error(f"Password write failed for {username}: {type(exc).__name__}")
+        raise HTTPException(
+            status_code=500, detail="Password could not be saved; existing tokens were revoked"
+        )
     fresh_user = await MusicDB.get_user(username)
     if fresh_user:
         cache_user(fresh_user)
@@ -845,20 +1057,23 @@ async def api_get_clients():
     return get_clients_status()
 
 
+SETTINGS_PUBLIC_KEYS = (
+    "subsonic_user",
+    "base_url",
+    "streaming_chunk_size_kb",
+    "prefetch_chunks",
+    "multi_tokens",
+)
+
+
+def _redacted_settings(settings: Dict[str, Any]) -> Dict[str, Any]:
+    """Never expose stored credentials or the encryption key through the console."""
+    return {key: settings.get(key, "") for key in SETTINGS_PUBLIC_KEYS}
+
+
 @admin_api_router.get("/api/settings")
 async def api_get_settings():
-    settings = await MusicDB.get_settings()
-    # Never expose stored credentials or the encryption key through the console.
-    return {
-        key: settings.get(key, "")
-        for key in (
-            "subsonic_user",
-            "base_url",
-            "streaming_chunk_size_kb",
-            "prefetch_chunks",
-            "multi_tokens",
-        )
-    }
+    return _redacted_settings(await MusicDB.get_settings())
 
 
 @admin_api_router.post("/api/settings")
@@ -868,6 +1083,44 @@ async def api_update_settings(request: Request):
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid JSON payload")
 
+    current_user, current_pass = get_effective_subsonic_creds()
+    submitted_user = (
+        str(data.get("subsonic_user") or "").strip() if "subsonic_user" in data else ""
+    )
+    submitted_pass = (
+        str(data.get("subsonic_pass") or "").strip() if "subsonic_pass" in data else ""
+    )
+    effective_user = submitted_user or current_user
+    password_changed = bool(submitted_pass and submitted_pass != current_pass)
+
+    if password_changed:
+        strong, reason = validate_subsonic_password_strength(submitted_pass)
+        if not strong:
+            raise HTTPException(
+                status_code=400, detail=reason or "Subsonic password is not strong enough"
+            )
+        # Credentials minted under the previous password must die before the
+        # new one is stored, including when the account is renamed in the same
+        # request. De-duplicate case-insensitively so one owner is retired once.
+        owners = dict.fromkeys(
+            str(name).strip().lower()
+            for name in (current_user, effective_user)
+            if str(name).strip()
+        )
+        for owner in owners:
+            try:
+                await MusicDB.delete_user_sessions(owner)
+                await MusicDB.deactivate_tokens_for_username(owner)
+            except Exception as exc:
+                LOGGER.error(
+                    f"Settings update aborted for {owner}: credential revocation failed: "
+                    f"{type(exc).__name__}"
+                )
+                raise HTTPException(
+                    status_code=500,
+                    detail="Unable to revoke existing credentials; settings were not saved",
+                )
+
     updated = await MusicDB.update_settings(data)
 
     # If multi_tokens updated, hot-reload auxiliary clients
@@ -875,7 +1128,7 @@ async def api_update_settings(request: Request):
         from Backend.telegram.clients import reload_multi_token_clients
         await reload_multi_token_clients(data["multi_tokens"])
 
-    return {"status": "ok", "settings": updated}
+    return {"status": "ok", "settings": _redacted_settings(updated)}
 
 
 @admin_api_router.post("/api/scan")
@@ -983,34 +1236,109 @@ async def api_stream_audio(
         or "anonymous"
     )
 
-    stream_id = StreamMonitor.create_stream_session(
-        track=track,
-        client_ip=client_ip,
-        client_name=client_name,
-        client_device=client_device,
-        range_start=start,
-        range_end=end if end > 0 else file_size,
-        total_size=file_size,
-        username=stream_user,
-    )
-
-    generator = bot.streamer.stream_range(
-        chat_id=track["channel_id"],
-        message_id=track["message_id"],
-        start_byte=start,
-        end_byte=end if end > 0 else (file_size - 1 if file_size > 0 else 0),
-        stream_id=stream_id,
-    )
-
-    # Record token usage asynchronously if streaming via access token
     token_obj = getattr(request.state, "token", None)
-    token_value = getattr(request.state, "token_value", "") or (token_obj or {}).get("token", "")
-    if token_obj and token_value and req_len:
-        import asyncio
-        asyncio.create_task(MusicDB.record_token_usage(token_value, req_len))
+    token_value = getattr(request.state, "token_value", "") or (
+        token_obj.get("token", "") if isinstance(token_obj, dict) else ""
+    )
+    token_owner = (
+        str(token_obj.get("username") or token_obj.get("owner") or "")
+        if isinstance(token_obj, dict)
+        else ""
+    ) or stream_user
+    # A prior layer may already have reserved (e.g. a pre-reserved stream);
+    # never reserve twice for the same token-backed request.
+    reserved_bytes = int(getattr(request.state, "token_reserved_bytes", 0) or 0)
+    reserved_at = float(getattr(request.state, "token_reserved_at", 0.0) or 0.0)
 
-    status_code = 206 if has_range else 200
-    return StreamingResponse(generator, status_code=status_code, headers=headers, media_type=mime)
+    # Reservation happens only after the engine and track checks above, so a
+    # 503/404 never consumes a token's quota. It still happens before any data
+    # is sent, keeping concurrent streams from oversubscribing the quota.
+    if token_value and not reserved_bytes:
+        reserve = req_len if req_len and req_len > 0 else UNKNOWN_STREAM_RESERVE_BYTES
+        allowed, reason = await MusicDB.check_and_reserve_token_quota(token_value, reserve)
+        if not allowed:
+            raise quota_denial(reason)
+        reserved_bytes = reserve
+        reserved_at = time.time()
+        request.state.token_reserved_bytes = reserved_bytes
+        request.state.token_reserved_at = reserved_at
+
+    reservation_settled = False
+    # One stable idempotency key for this reservation. An ambiguous write that
+    # committed before raising must not be applied a second time on retry.
+    settlement_id = secrets.token_hex(16)
+
+    async def settle_reservation(streamed: int) -> None:
+        """Charge a reservation at most once, even if setup and stream both fail."""
+        nonlocal reservation_settled
+        if reservation_settled or not token_value:
+            return
+        reservation_settled = True
+        # A transient database error must not turn a finished stream into a
+        # failed or truncated response. Retry once, then make the loss visible:
+        # a DEBUG-only log leaves operators unaware of leaked quota.
+        for attempt in range(2):
+            try:
+                await MusicDB.record_token_usage(
+                    token_value,
+                    streamed,
+                    reserved_bytes=reserved_bytes,
+                    reserved_at=reserved_at,
+                    settlement_id=settlement_id,
+                )
+                return
+            except Exception as exc:
+                if attempt == 0:
+                    continue
+                # Log the owner and counts only: the raw token is a credential.
+                LOGGER.error(
+                    f"Failed to settle stream token quota after retry: "
+                    f"token_owner={token_owner} streamed_bytes={streamed} "
+                    f"reserved_bytes={reserved_bytes} settlement_id={settlement_id} "
+                    f"error={type(exc).__name__}"
+                )
+
+    try:
+        stream_id = StreamMonitor.create_stream_session(
+            track=track,
+            client_ip=client_ip,
+            client_name=client_name,
+            client_device=client_device,
+            range_start=start,
+            range_end=end if end > 0 else file_size,
+            total_size=file_size,
+            username=stream_user,
+        )
+
+        generator = bot.streamer.stream_range(
+            chat_id=track["channel_id"],
+            message_id=track["message_id"],
+            start_byte=start,
+            end_byte=end if end > 0 else (file_size - 1 if file_size > 0 else 0),
+            stream_id=stream_id,
+        )
+
+        async def metered_generator():
+            streamed = 0
+            try:
+                async for chunk in generator:
+                    if isinstance(chunk, (bytes, bytearray, memoryview)):
+                        streamed += len(chunk)
+                    yield chunk
+            finally:
+                await settle_reservation(streamed)
+
+        status_code = 206 if has_range else 200
+        response = StreamingResponse(
+            metered_generator(), status_code=status_code, headers=headers, media_type=mime
+        )
+    except Exception:
+        # Setup failed after the quota was reserved; release it immediately so
+        # a failed stream does not strand bytes against the token's quota.
+        await settle_reservation(0)
+        raise
+
+    return response
 
 
 @stream_api_router.options("/api/stream/{track_id}")
@@ -1097,13 +1425,17 @@ async def api_get_home():
 
 # --- Playlists Endpoints (Ported for Web Player) ---
 
-async def _require_playlist_access(request: Request, playlist_id: str) -> Dict[str, Any]:
-    """Only the owner (or an admin) may read or change a playlist."""
-    pl = await MusicDB.get_playlist(playlist_id)
+async def _require_playlist_access(
+    request: Request, playlist_id: str, *, for_write: bool = False
+) -> Dict[str, Any]:
+    """Only the owner (or an admin) may change a playlist; reads may be public."""
+    caller = session_username(request)
+    admin = is_admin(request)
+    pl = await MusicDB.get_playlist(playlist_id, None if admin else caller)
     if not pl:
         raise HTTPException(status_code=404, detail="Playlist not found")
     owner = str(pl.get("owner") or "").strip().lower()
-    if owner == session_username(request) or is_admin(request):
+    if owner == caller or admin or (not for_write and bool(pl.get("public"))):
         return pl
     raise HTTPException(status_code=403, detail="You do not have permission to access this playlist")
 
@@ -1123,7 +1455,9 @@ async def api_create_playlist(request: Request):
     name = (data.get("name") or "").strip()
     if not name:
         raise HTTPException(status_code=400, detail="Playlist name is required")
-    user = request.session.get("username", "admin")
+    # Playlist lookups normalize owners with lower().strip(); persist the same
+    # form so mixed-case session names can still find their private playlists.
+    user = str(request.session.get("username") or "admin").strip().lower()
     pl_id = await MusicDB.create_playlist(
         name=name,
         song_ids=data.get("song_ids", []),
@@ -1155,7 +1489,7 @@ async def api_get_playlist_detail(playlist_id: str, request: Request):
 
 @api_router.put("/api/playlists/{playlist_id}")
 async def api_update_playlist(playlist_id: str, request: Request):
-    await _require_playlist_access(request, playlist_id)
+    await _require_playlist_access(request, playlist_id, for_write=True)
     try:
         data = await request.json()
     except Exception:
@@ -1165,6 +1499,7 @@ async def api_update_playlist(playlist_id: str, request: Request):
         name=data.get("name"),
         comment=data.get("comment"),
         public=data.get("public"),
+        owner=None if is_admin(request) else session_username(request),
     )
     if not ok:
         raise HTTPException(status_code=404, detail="Playlist not found")
@@ -1173,7 +1508,7 @@ async def api_update_playlist(playlist_id: str, request: Request):
 
 @api_router.post("/api/playlists/{playlist_id}/tracks")
 async def api_add_playlist_tracks(playlist_id: str, request: Request):
-    await _require_playlist_access(request, playlist_id)
+    await _require_playlist_access(request, playlist_id, for_write=True)
     try:
         data = await request.json()
     except Exception:
@@ -1181,7 +1516,11 @@ async def api_add_playlist_tracks(playlist_id: str, request: Request):
     song_ids = data.get("song_ids", [])
     if isinstance(song_ids, str):
         song_ids = [song_ids]
-    ok = await MusicDB.update_playlist(playlist_id=playlist_id, song_ids_to_add=song_ids)
+    ok = await MusicDB.update_playlist(
+        playlist_id=playlist_id,
+        song_ids_to_add=song_ids,
+        owner=None if is_admin(request) else session_username(request),
+    )
     if not ok:
         raise HTTPException(status_code=404, detail="Playlist not found")
     return {"status": "ok", "added_count": len(song_ids)}
@@ -1189,8 +1528,12 @@ async def api_add_playlist_tracks(playlist_id: str, request: Request):
 
 @api_router.delete("/api/playlists/{playlist_id}/tracks/{track_index}")
 async def api_remove_playlist_track(playlist_id: str, track_index: int, request: Request):
-    await _require_playlist_access(request, playlist_id)
-    ok = await MusicDB.update_playlist(playlist_id=playlist_id, song_indices_to_remove=[track_index])
+    await _require_playlist_access(request, playlist_id, for_write=True)
+    ok = await MusicDB.update_playlist(
+        playlist_id=playlist_id,
+        song_indices_to_remove=[track_index],
+        owner=None if is_admin(request) else session_username(request),
+    )
     if not ok:
         raise HTTPException(status_code=404, detail="Playlist not found")
     return {"status": "ok"}
@@ -1198,8 +1541,10 @@ async def api_remove_playlist_track(playlist_id: str, track_index: int, request:
 
 @api_router.delete("/api/playlists/{playlist_id}")
 async def api_delete_playlist(playlist_id: str, request: Request):
-    await _require_playlist_access(request, playlist_id)
-    ok = await MusicDB.delete_playlist(playlist_id)
+    await _require_playlist_access(request, playlist_id, for_write=True)
+    ok = await MusicDB.delete_playlist(
+        playlist_id, owner=None if is_admin(request) else session_username(request)
+    )
     if not ok:
         raise HTTPException(status_code=404, detail="Playlist not found")
     return {"status": "ok"}
@@ -1315,6 +1660,29 @@ async def api_delete_token(token_str: str):
 
 # --- Multi-User Management (Subsonic Accounts) ---
 
+_ROLE_TRUE_VALUES = frozenset({"true", "1", "yes", "on"})
+_ROLE_FALSE_VALUES = frozenset({"false", "0", "no", "off"})
+
+
+def _normalize_role_bool(value: Any, field: str) -> bool:
+    """Accept explicit UI strings but persist only a real boolean."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        normalized = value.strip().casefold()
+        if normalized in _ROLE_TRUE_VALUES:
+            return True
+        if normalized in _ROLE_FALSE_VALUES:
+            return False
+    raise HTTPException(status_code=400, detail=f"Invalid {field} value")
+
+
+def _normalize_role_flags(data: Dict[str, Any]) -> None:
+    for field in ("adminRole", "settingsRole"):
+        if field in data:
+            data[field] = _normalize_role_bool(data[field], field)
+
+
 @admin_api_router.get("/api/users")
 async def api_list_users():
     return await MusicDB.get_users()
@@ -1331,6 +1699,8 @@ async def api_create_user(request: Request):
     password = (data.get("password") or "").strip()
     if not username or not password:
         raise HTTPException(status_code=400, detail="Username and password are required")
+    _normalize_role_flags(data)
+    _validate_new_password(password, str(data.get("confirm_password") or password))
 
     try:
         created = await MusicDB.create_user(data)
@@ -1350,11 +1720,126 @@ async def api_update_user(username: str, request: Request):
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid JSON")
 
-    ok = await MusicDB.update_user(username, data)
+    _normalize_role_flags(data)
+    password = str(data.get("password") or "") if "password" in data else ""
+    if password:
+        _validate_new_password(password, str(data.get("confirm_password") or password))
+
+    before = await MusicDB.get_user(username)
+    roles_changed = any(
+        field in data and bool(data[field]) != bool((before or {}).get(field, False))
+        for field in ("adminRole", "settingsRole")
+    )
+    explicit_demotion = "adminRole" in data and not bool(data["adminRole"])
+    admin_demoted = explicit_demotion and bool((before or {}).get("adminRole", False))
+    password_changed = bool(password)
+    if password_changed and before:
+        stored = str(before.get("password_hash") or "")
+        old_password = str(before.get("password") or "")
+        if (stored and verify_password(password, stored)) or (
+            old_password and safe_str_compare(password, old_password)
+        ):
+            password_changed = False
+
+    async def revoke_existing_credentials() -> None:
+        """Retire credentials derived from the old secret before any write."""
+        if password_changed:
+            # Tokens issued under the previous password stay valid credentials
+            # until explicitly deactivated, even after every session is deleted.
+            try:
+                await MusicDB.deactivate_tokens_for_username(username)
+            except Exception as exc:
+                LOGGER.error(
+                    f"User update aborted for {username}: token revocation failed: "
+                    f"{type(exc).__name__}"
+                )
+                raise HTTPException(
+                    status_code=500,
+                    detail="Unable to revoke existing tokens; password was not changed",
+                )
+        if "password" in data or roles_changed:
+            # Old cookies still carry the previous is_admin/password state;
+            # invalidate server-side sessions except the caller's own.
+            try:
+                await MusicDB.delete_user_sessions(
+                    username, except_session_id=current_session_id(request)
+                )
+            except Exception as exc:
+                LOGGER.error(
+                    f"User update aborted for {username}: session revocation failed: "
+                    f"{type(exc).__name__}"
+                )
+                raise HTTPException(
+                    status_code=500,
+                    detail="Unable to revoke existing sessions; password was not changed",
+                )
+        if admin_demoted:
+            # Revoking sessions is not enough: admin API tokens would otherwise
+            # keep elevated privileges after the user loses adminRole.
+            try:
+                await MusicDB.revoke_admin_tokens(username)
+            except Exception as exc:
+                LOGGER.error(
+                    f"User update aborted for {username}: admin token revocation failed: "
+                    f"{type(exc).__name__}"
+                )
+                raise HTTPException(
+                    status_code=500,
+                    detail="Unable to revoke existing admin tokens; password was not changed",
+                )
+
+    # For an existing user the write happens here, so revocation must precede
+    # it: a failed deactivation must never leave the new password protected by
+    # tokens minted under the old one.
+    if before is not None:
+        await revoke_existing_credentials()
+
+    try:
+        ok = await MusicDB.update_user(username, data)
+    except Exception as exc:
+        LOGGER.error(f"User update failed for {username}: {type(exc).__name__}")
+        if password_changed:
+            raise HTTPException(
+                status_code=500,
+                detail="Password could not be saved; existing tokens were revoked",
+            )
+        raise
+
+    docless_demotion = False
     if not ok:
-        raise HTTPException(status_code=404, detail="User not found")
-    if "password" in data:
-        await MusicDB.delete_user_sessions(username, except_session_id=current_session_id(request))
+        # An env-only admin has no user document to update. An explicit
+        # demotion must still stick: persist a passwordless non-admin doc so
+        # already-issued admin tokens cannot keep using the env fallback.
+        if before is not None or not explicit_demotion:
+            raise HTTPException(status_code=404, detail="User not found")
+        created = await MusicDB.ensure_local_user_document(
+            username, {"adminRole": False, "username": username}
+        )
+        if not created:
+            raise HTTPException(status_code=404, detail="User not found")
+        ok = True
+        admin_demoted = True
+        roles_changed = True
+        docless_demotion = True
+        # The first update found no document, so no password was stored by it.
+        # Revoke before the retry actually writes the supplied password.
+        await revoke_existing_credentials()
+
+    if docless_demotion and password:
+        try:
+            stored_ok = await MusicDB.update_user(username, data)
+        except Exception as exc:
+            LOGGER.error(f"Password write failed for {username}: {type(exc).__name__}")
+            raise HTTPException(
+                status_code=500,
+                detail="Password could not be saved; existing tokens were revoked",
+            )
+        if not stored_ok:
+            raise HTTPException(
+                status_code=500,
+                detail="Password could not be saved; existing tokens were revoked",
+            )
+
     user_doc = await MusicDB.get_user(username)
     if user_doc:
         cache_user(user_doc)

@@ -9,6 +9,7 @@ quality.
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 import unicodedata
 from typing import Any, Dict, Optional
@@ -68,9 +69,9 @@ def duration_bucket(duration: Any) -> int:
     """Group encodings whose durations differ by a second or two."""
     try:
         seconds = float(duration or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
-    if seconds <= 0:
+    if not math.isfinite(seconds) or seconds <= 0:
         return 0
     return int(round(seconds / 10.0))
 
@@ -98,7 +99,9 @@ def estimated_bitrate_kbps(doc: Dict[str, Any]) -> int:
     try:
         size = float(doc.get("size") or 0)
         duration = float(doc.get("duration") or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if not math.isfinite(size) or not math.isfinite(duration):
         return 0
     if size <= 0 or duration <= 0:
         return 0

@@ -234,7 +234,7 @@ function renderTracks() {
     tr.innerHTML = `
       <td class="py-3 px-4 text-center font-mono text-zinc-500">${i + 1}</td>
       <td class="py-3 px-4 font-medium text-white flex items-center space-x-2.5">
-        <img src="/rest/getCoverArt?id=${encodeURIComponent(t.id)}" class="w-8 h-8 rounded bg-zinc-800 object-cover shadow-sm shrink-0" onerror="this.src='/rest/getCoverArt?id=default'">
+        <img src="/rest/getCoverArt?id=${encodeURIComponent(t.id)}" class="w-8 h-8 rounded bg-zinc-800 object-cover shadow-sm shrink-0" onerror="this.onerror=null;this.src='/rest/getCoverArt?id=default'">
         <span class="truncate max-w-xs font-semibold">${escapeHtml(t.title)}</span>
       </td>
       <td class="py-3 px-4 text-zinc-300 truncate max-w-[150px]">${escapeHtml(t.artist_name || 'Unknown')}</td>
@@ -277,7 +277,7 @@ function renderAlbums() {
     html += `
       <div class="glass-panel p-3.5 bg-zinc-900/40 hover:bg-zinc-900/80 transition space-y-2.5 group">
         <div class="relative overflow-hidden rounded-xl bg-zinc-800 aspect-square border border-zinc-800/80 shadow">
-          <img src="/rest/getCoverArt?id=al-${encodeURIComponent(a.id)}" class="w-full h-full object-cover group-hover:scale-105 transition duration-300" onerror="this.src='/rest/getCoverArt?id=default'">
+          <img src="/rest/getCoverArt?id=al-${encodeURIComponent(a.id)}" class="w-full h-full object-cover group-hover:scale-105 transition duration-300" onerror="this.onerror=null;this.src='/rest/getCoverArt?id=default'">
           <div class="absolute bottom-2 right-2 px-2 py-0.5 rounded-full text-[10px] font-mono bg-zinc-950/80 backdrop-blur text-purple-300 border border-zinc-700">
             ${Number(a.song_count) || 1} tracks
           </div>
@@ -308,7 +308,7 @@ function renderArtists() {
     html += `
       <div class="glass-panel p-4 bg-zinc-900/40 hover:bg-zinc-900/80 transition flex flex-col items-center text-center space-y-2 group">
         <div class="w-20 h-20 rounded-full overflow-hidden bg-zinc-800 border border-purple-500/30 shadow-md">
-          <img src="/rest/getCoverArt?id=art-${encodeURIComponent(art.id)}" class="w-full h-full object-cover group-hover:scale-105 transition duration-300" onerror="this.src='/rest/getCoverArt?id=default'">
+          <img src="/rest/getCoverArt?id=art-${encodeURIComponent(art.id)}" class="w-full h-full object-cover group-hover:scale-105 transition duration-300" onerror="this.onerror=null;this.src='/rest/getCoverArt?id=default'">
         </div>
         <h4 class="text-xs font-bold text-white truncate w-full">${escapeHtml(art.name)}</h4>
         <span class="text-[10px] font-mono text-zinc-500">${Number(art.album_count) || 1} releases</span>

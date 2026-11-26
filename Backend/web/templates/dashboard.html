@@ -484,7 +484,7 @@ function updateActiveStreamsUI(streams) {
           <!-- Track Info & Artwork -->
           <div class="flex items-center space-x-4 min-w-0">
             <div class="relative shrink-0">
-              <img src="/rest/getCoverArt?id=${encodeURIComponent(s.track_id)}" class="w-16 h-16 rounded-xl bg-zinc-800 object-cover shadow-lg border border-purple-500/20" onerror="this.src='/rest/getCoverArt?id=default'">
+              <img src="/rest/getCoverArt?id=${encodeURIComponent(s.track_id)}" class="w-16 h-16 rounded-xl bg-zinc-800 object-cover shadow-lg border border-purple-500/20" onerror="this.onerror=null;this.src='/rest/getCoverArt?id=default'">
               <span class="absolute -bottom-1 -right-1 w-5 h-5 rounded-full bg-purple-600 text-white text-[10px] flex items-center justify-center shadow">
                 <i class="fa-solid fa-play ml-0.5"></i>
               </span>
@@ -570,7 +570,7 @@ function updateAnalyticsUI(analytics) {
         <div class="flex items-center justify-between p-2 rounded-lg hover:bg-zinc-800/40 transition">
           <div class="flex items-center space-x-2.5 truncate">
             <span class="font-mono text-zinc-500 w-4 text-center">${i + 1}</span>
-            <img src="/rest/getCoverArt?id=${encodeURIComponent(t.id)}" class="w-7 h-7 rounded bg-zinc-800 object-cover shrink-0" onerror="this.src='/rest/getCoverArt?id=default'">
+            <img src="/rest/getCoverArt?id=${encodeURIComponent(t.id)}" class="w-7 h-7 rounded bg-zinc-800 object-cover shrink-0" onerror="this.onerror=null;this.src='/rest/getCoverArt?id=default'">
             <div class="truncate">
               <div class="text-zinc-200 font-medium truncate">${escapeHtml(t.title)}</div>
               <div class="text-[10px] text-zinc-500 truncate">${escapeHtml(t.artist_name)}</div>
@@ -655,7 +655,7 @@ async function loadRecent() {
     tr.innerHTML = `
       <td class="py-3 px-4 text-center font-mono text-zinc-500">${i + 1}</td>
       <td class="py-3 px-4 font-medium text-white flex items-center space-x-2.5">
-        <img src="/rest/getCoverArt?id=${encodeURIComponent(t.id)}" class="w-7 h-7 rounded bg-zinc-800 object-cover" onerror="this.src='/rest/getCoverArt?id=default'">
+        <img src="/rest/getCoverArt?id=${encodeURIComponent(t.id)}" class="w-7 h-7 rounded bg-zinc-800 object-cover" onerror="this.onerror=null;this.src='/rest/getCoverArt?id=default'">
         <span class="truncate">${escapeHtml(t.title)}</span>
       </td>
       <td class="py-3 px-4 text-zinc-300 truncate">${escapeHtml(t.artist_name || 'Unknown')}</td>

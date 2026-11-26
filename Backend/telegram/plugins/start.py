@@ -1,13 +1,19 @@
 import asyncio
 import html
-from typing import Any, Optional
+import time
+from typing import Any, Dict, Optional
 from pyrogram import Client, enums, filters
 from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from Backend.config import Config
 from Backend.database.db import MusicDB
 from Backend.logger import LOGGER
 from Backend.metadata.tags import extract_metadata_from_message
-from Backend.telegram.scanner import process_audio_message
+from Backend.telegram.scanner import needs_initial_chunk, process_audio_message
+
+# Basic in-memory anti-abuse throttle for /token. Tokens are secrets, so even
+# an allowed user must not be able to mint an unlimited number of them.
+TOKEN_COOLDOWN_SECONDS = 60
+_token_cooldowns: Dict[int, float] = {}
 
 
 def is_owner(user_id: Optional[int]) -> bool:
@@ -33,6 +39,36 @@ def html_escape(value: Any) -> str:
 
 def get_base_url():
     return Config.BASE_URL or f"http://localhost:{Config.PORT}"
+
+
+async def revoke_previous_personal_tokens(
+    username: str, user_id: int, keep_token_id: Optional[str] = None
+) -> None:
+    """Revoke older personal tokens issued to the same Telegram user.
+
+    Uses the DB read/delete-by-id APIs that already exist in
+    ``Backend.database.db``. This is best-effort: a partial failure is logged
+    but must not prevent issuing a fresh token.
+    """
+    try:
+        existing = await MusicDB.get_api_tokens(username) or []
+    except Exception as e:
+        LOGGER.warning(f"Could not list personal tokens for @{username}: {e}")
+        return
+    if not isinstance(existing, list):
+        return
+    for token in existing:
+        if not isinstance(token, dict):
+            continue
+        if not token.get("is_personal") or str(token.get("user_id") or "") != str(user_id):
+            continue
+        token_id = token.get("id")
+        if not token_id or token_id == keep_token_id or not token.get("is_active", True):
+            continue
+        try:
+            await MusicDB.delete_api_token_by_id(token_id, username=username)
+        except Exception as e:
+            LOGGER.warning(f"Could not revoke previous token {token_id} for @{username}: {e}")
 
 
 def start_markup():
@@ -131,7 +167,14 @@ async def direct_audio_upload_handler(client: Client, message: Message):
         return
 
     wait_msg = await message.reply_text("⏳ Processing audio metadata...", quote=True)
-    track_id = await process_audio_message(message)
+    try:
+        track_id = await process_audio_message(
+            message, fetch_chunk=needs_initial_chunk(message)
+        )
+    except Exception as exc:
+        LOGGER.warning(f"Direct upload ingest failed for {user_id}: {exc}")
+        await wait_msg.edit_text("❌ Could not index this file. Please try again later.")
+        return
     if track_id:
         data = extract_metadata_from_message(message) or {}
         base_url = get_base_url()
@@ -293,15 +336,38 @@ async def user_token_handler(client: Client, message: Message):
             "⛔ <b>Not authorised:</b> token requests are limited to the bot owner and approved users.",
             parse_mode=enums.ParseMode.HTML,
         )
+    assert user_id is not None  # guarded above by is_token_allowed()
+
+    now = time.monotonic()
+    last_issue = _token_cooldowns.get(user_id, 0.0)
+    remaining = TOKEN_COOLDOWN_SECONDS - (now - last_issue)
+    if remaining > 0:
+        LOGGER.info(f"Token request from {user_id} rejected by cooldown ({remaining:.0f}s left)")
+        return await message.reply_text(
+            f"⏳ Please wait {int(remaining) + 1}s before requesting another token.",
+            parse_mode=enums.ParseMode.HTML,
+        )
+
+    # Reserve the cooldown slot BEFORE any await: two concurrent messages from
+    # the same user must not both pass the check and mint a token.
+    _token_cooldowns[user_id] = now
 
     username = (user.username or f"tg_{user_id}").lower()
     first_name = user.first_name or "Listener"
     LOGGER.info(f"Issuing a new personal token for user: {user_id} (@{username})")
 
-    # Never reuse or disclose an existing token: a matching username is not
-    # proof of ownership and admin-created tokens may carry raw secrets.
-    # create_personal_token always mints a fresh non-admin token, so elevated
-    # privileges are never granted to non-owner users.
+    # Telegram usernames change, so revocation by username alone leaves old
+    # tokens valid after a handle change. Revoke by the stable user id first,
+    # then mint the replacement: the fresh token is the only one left active.
+    # create_personal_token always mints is_admin=False, so this endpoint can
+    # never issue an admin token even for the owner.
+    try:
+        revoked = await MusicDB.revoke_tokens_by_user_id(str(user_id))
+        if revoked:
+            LOGGER.info(f"Revoked {revoked} prior token(s) for Telegram user {user_id}")
+    except Exception as e:
+        LOGGER.warning(f"Could not revoke prior tokens for Telegram user {user_id}: {e}")
+
     issued = await MusicDB.create_personal_token(
         username,
         f"{first_name}'s Token",
@@ -311,6 +377,13 @@ async def user_token_handler(client: Client, message: Message):
         user_tok, token_val = issued
     else:
         user_tok, token_val = issued or {}, (issued or {}).get("token", "")
+
+    # Best-effort cleanup of any personal token under this username that the
+    # user-id revocation did not catch; never touches the freshly minted token
+    # or admin-created tokens.
+    await revoke_previous_personal_tokens(
+        username, user_id, keep_token_id=user_tok.get("id")
+    )
     usage = user_tok.get("usage") or {}
     daily_mb = (usage.get("daily_bytes", 0) or 0) / (1024 * 1024)
     daily_limit = user_tok.get("daily_limit_gb", 0.0) or 0.0
@@ -327,10 +400,10 @@ async def user_token_handler(client: Client, message: Message):
         f"🔑 <b>API Token:</b> <code>{safe_token}</code>\n"
         f"📊 <b>Daily Bandwidth Quota:</b> <code>{quota}</code>\n\n"
         f"🌐 <b>Web Player Access:</b>\n"
-        f"<a href='{base_url}/player?token={safe_token}'>{base_url}/player?token={safe_token}</a>\n\n"
+        f"Open <code>{base_url}/player</code> and paste the token above into the player settings.\n\n"
         f"📱 <b>Subsonic App Connect:</b>\n"
         f"• <b>Server:</b> <code>{base_url}/rest</code>\n"
-        f"• <b>Username:</b> <code>{html_escape(Config.SUBSONIC_USER)}</code>\n"
+        f"• <b>Username:</b> <code>{safe_username}</code> (your Telegram username, lowercase)\n"
         f"• <b>Token Auth:</b> <code>{safe_token}</code>"
     )
 

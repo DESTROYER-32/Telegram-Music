@@ -1,8 +1,15 @@
 import hashlib
-from typing import Any, Dict, List, Optional, Tuple, cast
+import json
+import time
+import uuid
+from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Tuple, Union, cast
 from fastapi import APIRouter, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
-from Backend.config import Config
+from Backend.config import (
+    Config,
+    normalize_admin_role,
+    validate_subsonic_password_strength,
+)
 from Backend.database.db import MusicDB
 from Backend.logger import LOGGER
 from Backend.metadata.enricher import LyricsEngine, MetadataEngine
@@ -15,7 +22,7 @@ from Backend.streaming.analytics import (
 )
 from Backend.streaming.utils import (
     LRUCache,
-    guess_audio_mime,
+    normalize_audio_mime,
     parse_range_header,
     safe_content_disposition,
 )
@@ -23,6 +30,20 @@ from Backend.streaming.utils import (
 router = APIRouter(tags=["Subsonic API"])
 
 SUBSONIC_VERSION = "1.16.1"
+MAX_LIST_COUNT = 500
+# Unknown-size tracks must still reserve something up front so quota checks
+# cannot be bypassed by a missing/corrupt size in the database.
+FALLBACK_RESERVE_BYTES = 20 * 1024 * 1024
+# Cover art has no reliable persisted size. A small bounded reservation keeps
+# quota enforcement active without falsely denying normal artwork requests.
+COVER_ART_RESERVE_BYTES = 1 * 1024 * 1024
+# Subsonic parameter bodies are small (credentials, ids, names). Unauthenticated
+# /rest/* POSTs must not be able to force the server to buffer an unbounded body
+# before authentication has a chance to reject the request.
+MAX_PARAM_BODY_BYTES = 1 * 1024 * 1024
+# REST password changes are an easy target for credential stuffing; reject
+# placeholders and very short values before touching the database.
+MIN_REST_PASSWORD_LENGTH = 8
 
 
 def _request_client_ip(request: Request) -> Optional[str]:
@@ -42,22 +63,138 @@ def _request_client_ip(request: Request) -> Optional[str]:
     return None
 
 
-async def get_params(request: Request) -> Dict[str, Any]:
+def _body_scalar(value: Any) -> Optional[str]:
+    """Return a JSON scalar as a plain string, or None for non-scalars.
+
+    JSON objects/arrays are rejected: a dict such as ``{"$ne": None}`` would
+    otherwise be passed straight into a Mongo query as an operator.
+    """
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (int, float)):
+        return str(value)
+    return None
+
+
+def _plain_string(value: Any) -> str:
+    """Return a plain string for ID-like and other scalar parameters."""
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        return ""
+    return str(value).strip()
+
+
+def _id_param(params: Dict[str, Any], key: str) -> str:
+    """Read an ID parameter, rejecting structured/operator values."""
+    return _plain_string(params.get(key))
+
+
+def _string_param(params: Dict[str, Any], key: str, default: str = "") -> str:
+    return _plain_string(params.get(key)) or default
+
+
+def _too_large_param_body() -> JSONResponse:
+    response = subsonic_error(
+        413, f"Request body too large (limit {MAX_PARAM_BODY_BYTES} bytes)"
+    )
+    # Keep the Subsonic failure envelope while also signalling the HTTP-level
+    # overflow to proxies/clients that inspect status codes.
+    response.status_code = 413
+    return response
+
+
+def _declared_body_too_large(request: Request) -> bool:
+    """Reject an oversized body before reading it when length is declared."""
+    try:
+        declared = request.headers.get("content-length")
+    except Exception:
+        return False
+    if declared is None:
+        return False
+    try:
+        return int(declared) > MAX_PARAM_BODY_BYTES
+    except (TypeError, ValueError):
+        return False
+
+
+async def _cache_bounded_param_body(request: Request) -> Optional[bool]:
+    """Cache a size-capped body for Starlette requests.
+
+    ``None`` means no streaming read happened (e.g. a mocked request whose
+    ``json()``/``form()`` is supplied directly); ``False`` means the body
+    overflowed the cap. Caching into ``_body`` keeps ``request.json()`` and
+    ``request.form()`` working without a second, unbounded read.
+    """
+    if not isinstance(request, Request):
+        return None
+    cached = getattr(request, "_body", None)
+    if isinstance(cached, (bytes, bytearray)):
+        return len(cached) <= MAX_PARAM_BODY_BYTES
+    chunks: List[bytes] = []
+    total = 0
+    try:
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total > MAX_PARAM_BODY_BYTES:
+                return False
+            chunks.append(chunk)
+    except Exception:
+        return None
+    setattr(request, "_body", b"".join(chunks))
+    return True
+
+
+def _serialized_body_too_large(value: Any) -> bool:
+    """Fallback size check for mocked/non-streaming bodies."""
+    try:
+        serialized = json.dumps(value, ensure_ascii=False)
+        return len(serialized.encode("utf-8")) > MAX_PARAM_BODY_BYTES
+    except (TypeError, ValueError):
+        return False
+
+
+async def get_params(request: Request) -> Union[Dict[str, Any], JSONResponse]:
     params = dict(request.query_params)
     if request.method in ("POST", "PUT"):
-        try:
-            content_type = request.headers.get("content-type", "")
-            if "application/x-www-form-urlencoded" in content_type or "multipart/form-data" in content_type:
-                form = await request.form()
-                for k, v in form.items():
-                    if isinstance(v, str):
-                        params[k] = v
-            elif "application/json" in content_type:
-                data = await request.json()
-                if isinstance(data, dict):
-                    params.update(data)
-        except Exception:
-            pass
+        content_type = str(request.headers.get("content-type") or "").lower()
+        # Only the two body shapes parsed below are capped. Endpoints that read
+        # the body themselves (e.g. audio uploads) never come through here.
+        parses_body = (
+            "application/x-www-form-urlencoded" in content_type
+            or "multipart/form-data" in content_type
+            or "application/json" in content_type
+        )
+        if parses_body:
+            if _declared_body_too_large(request):
+                return _too_large_param_body()
+            bounded = await _cache_bounded_param_body(request)
+            if bounded is False:
+                return _too_large_param_body()
+            try:
+                if (
+                    "application/x-www-form-urlencoded" in content_type
+                    or "multipart/form-data" in content_type
+                ):
+                    form = await request.form()
+                    values = {k: v for k, v in form.items() if isinstance(v, str)}
+                    if _serialized_body_too_large(values):
+                        return _too_large_param_body()
+                    params.update(values)
+                elif "application/json" in content_type:
+                    data = await request.json()
+                    if _serialized_body_too_large(data):
+                        return _too_large_param_body()
+                    if isinstance(data, dict):
+                        # Only scalars survive: structured JSON values can carry
+                        # NoSQL operators and no endpoint needs a JSON array/map.
+                        # Repeated query params remain available via get_param_list().
+                        for key, value in data.items():
+                            scalar = _body_scalar(value)
+                            if scalar is not None:
+                                params[str(key)] = scalar
+            except Exception:
+                pass
     # Never let a query/body parameter override the transport-level IP used
     # by auth rate limiting. Every authenticated endpoint goes through here.
     params.pop("_client_ip", None)
@@ -72,6 +209,13 @@ def safe_int(val: Any, default: int = 0) -> int:
         return int(val)
     except (ValueError, TypeError):
         return default
+
+
+def bounded_count(
+    value: Any, default: int = MAX_LIST_COUNT, maximum: int = MAX_LIST_COUNT
+) -> int:
+    """Clamp a client-supplied count to a safe upper bound."""
+    return max(0, min(safe_int(value, default), maximum))
 
 
 def subsonic_response(data: dict, status: str = "ok") -> JSONResponse:
@@ -96,6 +240,20 @@ def subsonic_error(code: int, message: str) -> JSONResponse:
             }
         }
     )
+
+
+def _weak_password_error() -> JSONResponse:
+    return subsonic_error(
+        0,
+        f"Password must be at least {MIN_REST_PASSWORD_LENGTH} characters and "
+        "must not be a known placeholder",
+    )
+
+
+def _strong_rest_password(value: Any) -> bool:
+    """Validate a REST password before any credential or token write."""
+    strong, _ = validate_subsonic_password_strength(value)
+    return strong
 
 
 def _auth_client_ip(params: dict, client_ip: Optional[str]) -> Optional[str]:
@@ -132,6 +290,49 @@ def _token_secret_from_password(p: Any) -> Optional[str]:
     return secret or None
 
 
+async def _current_admin_role(username: str) -> Optional[bool]:
+    """Return the account's current adminRole, or None if it has no user doc.
+
+    Tokens and the environment-admin shortcut both carry stale admin claims.
+    The role is read from Mongo on every decision: the in-memory user cache has
+    a 300s TTL, so trusting it here would keep other workers granting admin
+    long after an explicit demotion. A missing document means "no override"
+    (False/None are handled by the caller); a failed lookup fails closed.
+    """
+    u = str(username or "").lower().strip()
+    if not u:
+        return None
+    try:
+        doc = await MusicDB.get_user(u)
+    except Exception as exc:
+        LOGGER.debug(f"Could not read current admin role for {u}: {exc}")
+        return False
+    if doc is None:
+        return None
+    if "adminRole" not in doc:
+        # A profile-like upsert can create a document without a role field.
+        # That is "no local override", not an explicit demotion: let the token
+        # owner inherit the environment admin role when it is the effective
+        # account. An explicit ``adminRole: false`` still overrides it.
+        return None
+    return normalize_admin_role(doc.get("adminRole"))
+
+
+def _token_admin_allowed(owner: str, current_admin: Optional[bool]) -> bool:
+    """Decide whether a token's stale admin claim may still be honoured.
+
+    A live user document is authoritative: ``adminRole: false`` (or a failed
+    lookup, which fails closed) always strips admin. With no document at all,
+    only the effective Subsonic username may inherit the environment admin
+    role; any other docless token owner is denied even if its token says admin.
+    """
+    from Backend.subsonic.auth import is_effective_subsonic_username
+
+    if current_admin is None:
+        return is_effective_subsonic_username(owner)
+    return current_admin is True
+
+
 async def authenticate_subsonic(
     params: dict, client_ip: Optional[str] = None
 ) -> Optional[Dict[str, Any]]:
@@ -140,11 +341,12 @@ async def authenticate_subsonic(
     ``username`` is derived from validated credentials, never from a client
     supplied ``u`` when the request was authenticated with an API key/token.
     ``is_admin`` comes from the token document for token authentication and
-    from the account role/configuration for password authentication.
+    from the account role/configuration for password authentication. A local
+    user document with ``adminRole: false`` always revokes admin, and a token
+    owner without any document only inherits the environment admin role when
+    it is the effective Subsonic username.
     """
     from Backend.subsonic.auth import (
-        _USERS_CACHE,
-        cache_user,
         get_api_token_identity,
         get_effective_subsonic_creds,
         verify_api_key,
@@ -163,9 +365,10 @@ async def authenticate_subsonic(
         owner = str(tok.get("username") or "").lower().strip()
         if not owner:
             return None
+        current_admin = await _current_admin_role(owner)
         return {
             "username": owner,
-            "is_admin": bool(tok.get("is_admin")),
+            "is_admin": bool(tok.get("is_admin")) and _token_admin_allowed(owner, current_admin),
             "auth_method": "apiKey",
             "token": tok,
             "token_value": str(api_key).strip(),
@@ -206,15 +409,21 @@ async def authenticate_subsonic(
                     token_value = secret
                 break
 
+    if tok and not str(tok.get("username") or "").strip():
+        # An ownerless token has no identity to adopt. Reject it outright so it
+        # cannot fall through to the environment-admin shortcut based on ``u``.
+        return None
+
     if tok and tok.get("username"):
         owner = str(tok["username"]).lower().strip()
-        # The validator only accepts a matching (or absent) username here;
-        # re-check it so a mocked/partial validator cannot enable spoofing.
+        # The validator requires the owner to match ``u``; re-check it so a
+        # mocked/partial validator cannot enable spoofing.
         if u_clean and u_clean != owner:
             return None
+        current_admin = await _current_admin_role(owner)
         return {
             "username": owner or u_clean,
-            "is_admin": bool(tok.get("is_admin")),
+            "is_admin": bool(tok.get("is_admin")) and _token_admin_allowed(owner, current_admin),
             "auth_method": "token",
             "token": tok,
             "token_value": token_value,
@@ -223,19 +432,13 @@ async def authenticate_subsonic(
     if not u_clean:
         return None
 
-    expected_user, _ = get_effective_subsonic_creds()
-    is_admin = u_clean == str(expected_user).lower().strip()
-    if not is_admin:
-        user_doc = _USERS_CACHE.get(u_clean)
-        if not user_doc:
-            from Backend.database.db import MusicDB
-            try:
-                user_doc = await MusicDB.get_user(u_clean)
-                if user_doc:
-                    cache_user(user_doc)
-            except Exception:
-                user_doc = None
-        is_admin = bool(user_doc and user_doc.get("adminRole"))
+    current_admin = await _current_admin_role(u_clean)
+    if current_admin is not None:
+        # An existing account's role wins over the environment-admin shortcut.
+        is_admin = current_admin
+    else:
+        expected_user, _ = get_effective_subsonic_creds()
+        is_admin = u_clean == str(expected_user).lower().strip()
     return {
         "username": u_clean,
         "is_admin": is_admin,
@@ -254,15 +457,113 @@ async def _require_admin(
     return identity, None
 
 
+async def _deactivate_tokens_for_username(username: str) -> bool:
+    """Revoke API tokens after a password change; report whether it succeeded.
+
+    The DB layer owns this hook; look it up at call time so a partial startup
+    cannot hide a failed revocation behind an unqualified success response.
+    A transient DB error gets exactly one retry before the caller is told that
+    credentials changed but tokens may still be live.
+    """
+    deactivate = getattr(MusicDB, "deactivate_tokens_for_username", None)
+    if deactivate is None:
+        LOGGER.error(
+            f"MusicDB.deactivate_tokens_for_username is unavailable; tokens for {username} were not revoked"
+        )
+        return False
+    for attempt in range(2):
+        try:
+            await deactivate(username)
+            return True
+        except Exception as exc:
+            if attempt == 0:
+                LOGGER.warning(f"Token deactivation failed for {username}; retrying: {exc}")
+                continue
+            LOGGER.error(f"Failed to deactivate tokens for {username} after retry: {exc}")
+            return False
+    return False
+
+
+def _demotion_document_fields() -> Dict[str, Any]:
+    """Fields for the minimal non-admin doc used by an explicit demotion."""
+    return {"adminRole": False, "settingsRole": False}
+
+
+def _revocation_failed_error(action: str) -> JSONResponse:
+    return subsonic_error(
+        0,
+        f"{action} aborted: API token revocation failed after retry; "
+        "no password was changed and tokens may still be active. "
+        "Ask an administrator to revoke them before retrying.",
+    )
+
+
+def _credential_write_failed_error(action: str) -> JSONResponse:
+    """Report a failed hash write that follows a successful token revocation."""
+    return subsonic_error(
+        0,
+        f"{action} failed after API tokens were revoked; the stored password "
+        "was not changed. Retry with a strong password.",
+    )
+
+
+async def _write_password_after_revocation(
+    username: str, updates: Dict[str, Any], action: str
+) -> Optional[JSONResponse]:
+    """Revoke credentials first, then persist a new password hash.
+
+    Token deactivation must precede the hash write: once the hash is stored, a
+    failed revocation would leave old tokens valid alongside the new password.
+    Sessions and the hash are only touched after revocation is confirmed.
+    """
+    if not await _deactivate_tokens_for_username(username):
+        return _revocation_failed_error(action)
+    try:
+        await MusicDB.delete_user_sessions(username)
+        changed = await MusicDB.update_user(username, updates)
+    except Exception as exc:
+        LOGGER.error(f"{action} failed after token revocation for {username}: {exc}")
+        return _credential_write_failed_error(action)
+    if changed is False:
+        return _credential_write_failed_error(action)
+    return None
+
+
+def _playlist_owner(identity: Dict[str, Any]) -> Optional[str]:
+    """Owner filter for playlist DB calls; admins see/modify every playlist."""
+    if identity.get("is_admin"):
+        return None
+    return str(identity.get("username") or "").lower().strip() or ""
+
+
+async def _playlist_write_error(
+    playlist_id: str, identity: Dict[str, Any]
+) -> Optional[JSONResponse]:
+    """Reject writes to playlists owned by somebody else.
+
+    The DB owner filter permits reads of public playlists, so writes need an
+    explicit owner comparison before the update/delete is issued.
+    """
+    if identity.get("is_admin"):
+        return None
+    owner = _playlist_owner(identity)
+    pl = await MusicDB.get_playlist(playlist_id, owner=owner)
+    if not pl:
+        return subsonic_error(70, "Playlist not found")
+    if str(pl.get("owner") or "").lower().strip() != owner:
+        return subsonic_error(50, "Administrator privileges required")
+    return None
+
+
 def get_param_list(params: Dict[str, Any], request: Request, key: str) -> List[str]:
     vals = request.query_params.getlist(key)
     if not vals and key in params:
         v = params[key]
         if isinstance(v, list):
-            vals = [str(x) for x in v]
+            vals = [_plain_string(x) for x in v]
         elif isinstance(v, str):
             vals = [v]
-    return vals
+    return [v for v in vals if v]
 
 
 def _format_song(tr: dict) -> dict:
@@ -326,6 +627,8 @@ async def ping(request: Request):
     if request.method == "HEAD":
         return Response(status_code=200)
     params = await get_params(request)
+    if isinstance(params, JSONResponse):
+        return params
     if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     return subsonic_response({})
@@ -337,6 +640,8 @@ async def ping(request: Request):
 @router.api_route("/rest/rest/getLicense.view", methods=["GET", "POST", "HEAD"])
 async def get_license(request: Request):
     params = await get_params(request)
+    if isinstance(params, JSONResponse):
+        return params
     if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     return subsonic_response({
@@ -354,6 +659,8 @@ async def get_license(request: Request):
 @router.api_route("/rest/rest/getOpenSubsonicExtensions.view", methods=["GET", "POST", "HEAD"])
 async def get_open_subsonic_extensions(request: Request):
     params = await get_params(request)
+    if isinstance(params, JSONResponse):
+        return params
     if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     return subsonic_response({
@@ -372,10 +679,21 @@ async def get_open_subsonic_extensions(request: Request):
 @router.api_route("/rest/rest/getUser.view", methods=["GET", "POST", "HEAD"])
 async def get_user(request: Request):
     params = await get_params(request)
-    if not await check_auth(params):
+    if isinstance(params, JSONResponse):
+        return params
+    identity = await authenticate_subsonic(params)
+    if not identity:
         return subsonic_error(40, "Wrong username or password")
-    target_username = params.get("username") or params.get("u") or Config.SUBSONIC_USER
+    effective_user = identity["username"]
+    # Token clients cannot select an identity via ``u``; the token owner is
+    # the only "self" they may query without admin privileges.
+    requested = params.get("username")
+    if requested is None and identity.get("auth_method") != "apiKey":
+        requested = params.get("u")
+    target_username = _plain_string(requested) or effective_user or Config.SUBSONIC_USER
     u_clean = target_username.lower().strip()
+    if not identity.get("is_admin") and u_clean != str(effective_user).lower().strip():
+        return subsonic_error(50, "Administrator privileges required")
     user_doc = await MusicDB.get_user(u_clean)
     if not user_doc:
         if u_clean == Config.SUBSONIC_USER.lower():
@@ -401,6 +719,8 @@ async def get_user(request: Request):
 @router.api_route("/rest/rest/getUsers.view", methods=["GET", "POST", "HEAD"])
 async def get_users(request: Request):
     params = await get_params(request)
+    if isinstance(params, JSONResponse):
+        return params
     _, error = await _require_admin(params)
     if error:
         return error
@@ -428,6 +748,8 @@ async def get_users(request: Request):
 @router.api_route("/rest/rest/createUser.view", methods=["GET", "POST", "HEAD"])
 async def create_user(request: Request):
     params = await get_params(request)
+    if isinstance(params, JSONResponse):
+        return params
     _, error = await _require_admin(params)
     if error:
         return error
@@ -435,8 +757,10 @@ async def create_user(request: Request):
     password = params.get("password")
     if not username or not password:
         return subsonic_error(10, "Required parameter missing: username or password")
+    if not _strong_rest_password(password):
+        return _weak_password_error()
     email = params.get("email", f"{username}@local")
-    admin_role = params.get("adminRole") in ("true", "1", True)
+    admin_role = normalize_admin_role(params.get("adminRole"))
     user_data = {
         "username": username,
         "password": password,
@@ -466,23 +790,56 @@ async def create_user(request: Request):
 @router.api_route("/rest/rest/updateUser.view", methods=["GET", "POST", "HEAD"])
 async def update_user(request: Request):
     params = await get_params(request)
+    if isinstance(params, JSONResponse):
+        return params
     _, error = await _require_admin(params)
     if error:
         return error
     username = params.get("username")
     if not username:
         return subsonic_error(10, "Required parameter missing: username")
-    updates = {}
+    updates: Dict[str, Any] = {}
     if "password" in params:
+        if not _strong_rest_password(params["password"]):
+            return _weak_password_error()
         updates["password"] = params["password"]
     if "email" in params:
         updates["email"] = params["email"]
+    demote_admin = False
     if "adminRole" in params:
-        updates["adminRole"] = params["adminRole"] in ("true", "1", True)
+        admin_role = normalize_admin_role(params["adminRole"])
+        demote_admin = not admin_role
+        updates["adminRole"] = admin_role
     if "scrobblingEnabled" in params:
         updates["scrobblingEnabled"] = params["scrobblingEnabled"] in ("true", "1", True)
-    await MusicDB.update_user(username, updates)
-    from Backend.subsonic.auth import cache_user
+    if demote_admin:
+        # Env-only admins have no user doc to update. Persist a minimal
+        # non-admin doc *before* any password write, so a password supplied
+        # with an explicit demotion is stored by the following update instead
+        # of being dropped into a passwordless doc. A requested grant is
+        # deliberately not honoured here: fail closed rather than invent an
+        # account.
+        if not await MusicDB.ensure_local_user_document(
+            username, _demotion_document_fields()
+        ):
+            return subsonic_error(70, "User not found or update failed")
+    if "password" in updates:
+        # A password reset must invalidate every already signed-in session and
+        # every previously issued API token. Revocation happens first, then
+        # the hash write; failures are reported instead of claiming success.
+        error = await _write_password_after_revocation(username, updates, "Password update")
+        if error:
+            return error
+    else:
+        changed = await MusicDB.update_user(username, updates)
+        if changed is False:
+            return subsonic_error(70, "User not found or update failed")
+    if demote_admin:
+        # API tokens carry their own admin claim, so a demotion must strip it
+        # as well; MusicDB owns the case-insensitive username matching here.
+        await MusicDB.revoke_admin_tokens(username)
+    from Backend.subsonic.auth import cache_user, uncache_user
+    uncache_user(username)
     user_doc = await MusicDB.get_user(username)
     if user_doc:
         cache_user(user_doc)
@@ -495,6 +852,8 @@ async def update_user(request: Request):
 @router.api_route("/rest/rest/deleteUser.view", methods=["GET", "POST", "HEAD"])
 async def delete_user(request: Request):
     params = await get_params(request)
+    if isinstance(params, JSONResponse):
+        return params
     _, error = await _require_admin(params)
     if error:
         return error
@@ -507,12 +866,38 @@ async def delete_user(request: Request):
     return subsonic_response({})
 
 
+async def _ensure_env_admin_password_document(
+    username: str, identity: Dict[str, Any]
+) -> bool:
+    """Give an env-only admin a user doc so its password can be rotated.
+
+    This path is deliberately restricted to an authenticated admin acting on
+    the effective Subsonic account. A non-admin can never create a doc (and thus
+    cannot establish a local credential) through ``changePassword``. The doc is
+    created *without* a password hash: revocation must succeed before the hash
+    is written, and the shared write path persists it afterwards.
+    """
+    from Backend.subsonic.auth import is_effective_subsonic_username
+
+    if not identity.get("is_admin") or not is_effective_subsonic_username(username):
+        return False
+    # The ensure API only applies $setOnInsert fields, so a concurrently created
+    # doc keeps its own roles and credentials. The env admin stays an admin.
+    return bool(
+        await MusicDB.ensure_local_user_document(
+            username, {"adminRole": True, "settingsRole": True}
+        )
+    )
+
+
 @router.api_route("/rest/changePassword", methods=["GET", "POST", "HEAD"])
 @router.api_route("/rest/changePassword.view", methods=["GET", "POST", "HEAD"])
 @router.api_route("/rest/rest/changePassword", methods=["GET", "POST", "HEAD"])
 @router.api_route("/rest/rest/changePassword.view", methods=["GET", "POST", "HEAD"])
 async def change_password(request: Request):
     params = await get_params(request)
+    if isinstance(params, JSONResponse):
+        return params
     identity = await authenticate_subsonic(params)
     if not identity:
         return subsonic_error(40, "Wrong username or password")
@@ -526,10 +911,27 @@ async def change_password(request: Request):
     new_password = params.get("password")
     if not username or not new_password:
         return subsonic_error(10, "Required parameter missing: username or password")
+    if not _strong_rest_password(new_password):
+        return _weak_password_error()
     if not identity.get("is_admin") and str(username).lower().strip() != effective_user:
         return subsonic_error(50, "Administrator privileges required")
-    await MusicDB.update_user(username, {"password": new_password})
-    from Backend.subsonic.auth import cache_user
+    # Establish whether the target can be written before revoking anything.
+    # An environment-only admin has no document; bootstrap a role-only doc for
+    # the effective account, never for an arbitrary username.
+    try:
+        existing = await MusicDB.get_user(username)
+    except Exception as exc:
+        LOGGER.debug(f"Could not look up password change target {username}: {exc}")
+        return subsonic_error(70, "User not found or password change failed")
+    if existing is None and not await _ensure_env_admin_password_document(username, identity):
+        return subsonic_error(70, "User not found or password change failed")
+    error = await _write_password_after_revocation(
+        username, {"password": new_password}, "Password change"
+    )
+    if error:
+        return error
+    from Backend.subsonic.auth import cache_user, uncache_user
+    uncache_user(username)
     user_doc = await MusicDB.get_user(username)
     if user_doc:
         cache_user(user_doc)
@@ -542,6 +944,8 @@ async def change_password(request: Request):
 @router.api_route("/rest/rest/getMusicFolders.view", methods=["GET", "POST", "HEAD"])
 async def get_music_folders(request: Request):
     params = await get_params(request)
+    if isinstance(params, JSONResponse):
+        return params
     if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     return subsonic_response({
@@ -559,6 +963,8 @@ async def get_music_folders(request: Request):
 @router.api_route("/rest/rest/getScanStatus.view", methods=["GET", "POST", "HEAD"])
 async def get_scan_status(request: Request):
     params = await get_params(request)
+    if isinstance(params, JSONResponse):
+        return params
     if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     stats = await MusicDB.get_stats()
@@ -580,6 +986,8 @@ async def get_scan_status(request: Request):
 @router.api_route("/rest/rest/getArtists.view", methods=["GET", "POST", "HEAD"])
 async def get_artists(request: Request):
     params = await get_params(request)
+    if isinstance(params, JSONResponse):
+        return params
     if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
 
@@ -616,10 +1024,12 @@ async def get_artists(request: Request):
 @router.api_route("/rest/rest/getArtist.view", methods=["GET", "POST", "HEAD"])
 async def get_artist(request: Request):
     params = await get_params(request)
+    if isinstance(params, JSONResponse):
+        return params
     if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
 
-    artist_id = params.get("id")
+    artist_id = _id_param(params, "id")
     if not artist_id:
         return subsonic_error(10, "Required parameter is missing: id")
 
@@ -657,10 +1067,12 @@ async def get_artist(request: Request):
 @router.api_route("/rest/rest/getAlbum.view", methods=["GET", "POST", "HEAD"])
 async def get_album(request: Request):
     params = await get_params(request)
+    if isinstance(params, JSONResponse):
+        return params
     if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
 
-    album_id = params.get("id")
+    album_id = _id_param(params, "id")
     if not album_id:
         return subsonic_error(10, "Required parameter is missing: id")
 
@@ -692,11 +1104,13 @@ async def get_album(request: Request):
 @router.api_route("/rest/rest/getAlbumList2.view", methods=["GET", "POST", "HEAD"])
 async def get_album_list(request: Request):
     params = await get_params(request)
+    if isinstance(params, JSONResponse):
+        return params
     identity = await authenticate_subsonic(params)
     if not identity:
         return subsonic_error(40, "Wrong username or password")
 
-    size = safe_int(params.get("size", 500), 500)
+    size = bounded_count(params.get("size", MAX_LIST_COUNT))
     offset = safe_int(params.get("offset", 0), 0)
     list_type = params.get("type", "newest")
     from_year = safe_int(params.get("fromYear", 0), 0) or None
@@ -744,6 +1158,8 @@ async def get_album_list(request: Request):
 @router.api_route("/rest/rest/getStarred2.view", methods=["GET", "POST", "HEAD"])
 async def get_starred(request: Request):
     params = await get_params(request)
+    if isinstance(params, JSONResponse):
+        return params
     identity = await authenticate_subsonic(params)
     if not identity:
         return subsonic_error(40, "Wrong username or password")
@@ -786,6 +1202,8 @@ async def get_starred(request: Request):
 @router.api_route("/rest/rest/star.view", methods=["GET", "POST", "HEAD"])
 async def star(request: Request):
     params = await get_params(request)
+    if isinstance(params, JSONResponse):
+        return params
     identity = await authenticate_subsonic(params)
     if not identity:
         return subsonic_error(40, "Wrong username or password")
@@ -803,6 +1221,8 @@ async def star(request: Request):
 @router.api_route("/rest/rest/unstar.view", methods=["GET", "POST", "HEAD"])
 async def unstar(request: Request):
     params = await get_params(request)
+    if isinstance(params, JSONResponse):
+        return params
     identity = await authenticate_subsonic(params)
     if not identity:
         return subsonic_error(40, "Wrong username or password")
@@ -822,12 +1242,14 @@ async def unstar(request: Request):
 @router.api_route("/rest/rest/getArtistInfo2.view", methods=["GET", "POST", "HEAD"])
 async def get_artist_info2(request: Request):
     params = await get_params(request)
+    if isinstance(params, JSONResponse):
+        return params
     if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
 
-    artist_id = params.get("id")
+    artist_id = _id_param(params, "id")
     artist = await MusicDB.get_artist(artist_id) if artist_id else None
-    artist_name = artist["name"] if artist else params.get("name", "")
+    artist_name = artist["name"] if artist else _string_param(params, "name")
 
     details = await MetadataEngine.get_artist_details(artist_name)
     return subsonic_response({
@@ -844,10 +1266,12 @@ async def get_artist_info2(request: Request):
 @router.api_route("/rest/rest/getAlbumInfo2.view", methods=["GET", "POST", "HEAD"])
 async def get_album_info2(request: Request):
     params = await get_params(request)
+    if isinstance(params, JSONResponse):
+        return params
     if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
 
-    album_id = params.get("id")
+    album_id = _id_param(params, "id")
     album = await MusicDB.get_album(album_id) if album_id else None
     album_title = album["title"] if album else ""
     artist_name = album.get("artist_name", "") if album else ""
@@ -866,10 +1290,12 @@ async def get_album_info2(request: Request):
 @router.api_route("/rest/rest/getSimilarSongs2.view", methods=["GET", "POST", "HEAD"])
 async def get_similar_songs2(request: Request):
     params = await get_params(request)
+    if isinstance(params, JSONResponse):
+        return params
     if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
-    track_id = params.get("id")
-    count = safe_int(params.get("count", 50), 50)
+    track_id = _id_param(params, "id")
+    count = bounded_count(params.get("count", 50), default=50)
     songs = []
     if track_id:
         track = await MusicDB.get_track(track_id)
@@ -899,12 +1325,14 @@ async def get_similar_songs2(request: Request):
 @router.api_route("/rest/rest/getLyrics.view", methods=["GET", "POST", "HEAD"])
 async def get_lyrics(request: Request):
     params = await get_params(request)
+    if isinstance(params, JSONResponse):
+        return params
     if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
 
-    artist = params.get("artist", "")
-    title = params.get("title", "")
-    track_id = params.get("id")
+    artist = _string_param(params, "artist")
+    title = _string_param(params, "title")
+    track_id = _id_param(params, "id")
     if track_id and (not artist or not title):
         track = await MusicDB.get_track(track_id)
         if track:
@@ -929,10 +1357,12 @@ async def get_lyrics(request: Request):
 @router.api_route("/rest/rest/getLyricsBySongId.view", methods=["GET", "POST", "HEAD"])
 async def get_lyrics_by_song_id(request: Request):
     params = await get_params(request)
+    if isinstance(params, JSONResponse):
+        return params
     if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
 
-    track_id = params.get("id")
+    track_id = _id_param(params, "id")
     if not track_id:
         return subsonic_error(10, "Missing song id")
 
@@ -980,6 +1410,8 @@ async def get_lyrics_by_song_id(request: Request):
 @router.api_route("/rest/rest/getBookmarks.view", methods=["GET", "POST", "HEAD"])
 async def get_bookmarks(request: Request):
     params = await get_params(request)
+    if isinstance(params, JSONResponse):
+        return params
     if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     return subsonic_response({"bookmarks": {"bookmark": []}})
@@ -991,6 +1423,8 @@ async def get_bookmarks(request: Request):
 @router.api_route("/rest/rest/createBookmark.view", methods=["GET", "POST", "HEAD"])
 async def create_bookmark(request: Request):
     params = await get_params(request)
+    if isinstance(params, JSONResponse):
+        return params
     if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     return subsonic_response({})
@@ -1002,6 +1436,8 @@ async def create_bookmark(request: Request):
 @router.api_route("/rest/rest/deleteBookmark.view", methods=["GET", "POST", "HEAD"])
 async def delete_bookmark(request: Request):
     params = await get_params(request)
+    if isinstance(params, JSONResponse):
+        return params
     if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     return subsonic_response({})
@@ -1015,6 +1451,8 @@ async def delete_bookmark(request: Request):
 @router.api_route("/rest/rest/getPodcasts.view", methods=["GET", "POST", "HEAD"])
 async def get_podcasts(request: Request):
     params = await get_params(request)
+    if isinstance(params, JSONResponse):
+        return params
     if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     return subsonic_response({"podcasts": {"channel": []}})
@@ -1026,6 +1464,8 @@ async def get_podcasts(request: Request):
 @router.api_route("/rest/rest/getNewestPodcasts.view", methods=["GET", "POST", "HEAD"])
 async def get_newest_podcasts(request: Request):
     params = await get_params(request)
+    if isinstance(params, JSONResponse):
+        return params
     if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     return subsonic_response({"newestPodcasts": {"episode": []}})
@@ -1037,6 +1477,8 @@ async def get_newest_podcasts(request: Request):
 @router.api_route("/rest/rest/refreshPodcasts.view", methods=["GET", "POST", "HEAD"])
 async def refresh_podcasts(request: Request):
     params = await get_params(request)
+    if isinstance(params, JSONResponse):
+        return params
     if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     return subsonic_response({})
@@ -1048,6 +1490,8 @@ async def refresh_podcasts(request: Request):
 @router.api_route("/rest/rest/createPodcastChannel.view", methods=["GET", "POST", "HEAD"])
 async def create_podcast_channel(request: Request):
     params = await get_params(request)
+    if isinstance(params, JSONResponse):
+        return params
     if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     return subsonic_response({})
@@ -1059,6 +1503,8 @@ async def create_podcast_channel(request: Request):
 @router.api_route("/rest/rest/deletePodcastChannel.view", methods=["GET", "POST", "HEAD"])
 async def delete_podcast_channel(request: Request):
     params = await get_params(request)
+    if isinstance(params, JSONResponse):
+        return params
     if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     return subsonic_response({})
@@ -1070,6 +1516,8 @@ async def delete_podcast_channel(request: Request):
 @router.api_route("/rest/rest/deletePodcastEpisode.view", methods=["GET", "POST", "HEAD"])
 async def delete_podcast_episode(request: Request):
     params = await get_params(request)
+    if isinstance(params, JSONResponse):
+        return params
     if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     return subsonic_response({})
@@ -1081,6 +1529,8 @@ async def delete_podcast_episode(request: Request):
 @router.api_route("/rest/rest/downloadPodcastEpisode.view", methods=["GET", "POST", "HEAD"])
 async def download_podcast_episode(request: Request):
     params = await get_params(request)
+    if isinstance(params, JSONResponse):
+        return params
     if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     return subsonic_response({})
@@ -1092,6 +1542,8 @@ async def download_podcast_episode(request: Request):
 @router.api_route("/rest/rest/getNowPlaying.view", methods=["GET", "POST", "HEAD"])
 async def get_now_playing(request: Request):
     params = await get_params(request)
+    if isinstance(params, JSONResponse):
+        return params
     if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
 
@@ -1119,10 +1571,12 @@ async def get_now_playing(request: Request):
 @router.api_route("/rest/rest/getSong.view", methods=["GET", "POST", "HEAD"])
 async def get_song(request: Request):
     params = await get_params(request)
+    if isinstance(params, JSONResponse):
+        return params
     if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
 
-    song_id = params.get("id")
+    song_id = _id_param(params, "id")
     if not song_id:
         return subsonic_error(10, "Required parameter is missing: id")
 
@@ -1141,16 +1595,18 @@ async def get_song(request: Request):
 @router.api_route("/rest/rest/search3.view", methods=["GET", "POST", "HEAD"])
 async def search(request: Request):
     params = await get_params(request)
+    if isinstance(params, JSONResponse):
+        return params
     if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
 
-    q = params.get("query", "")
+    q = _string_param(params, "query")
     art_offset = safe_int(params.get("artistOffset", 0), 0)
-    art_count = safe_int(params.get("artistCount", 500), 500)
+    art_count = bounded_count(params.get("artistCount", MAX_LIST_COUNT))
     alb_offset = safe_int(params.get("albumOffset", 0), 0)
-    alb_count = safe_int(params.get("albumCount", 500), 500)
+    alb_count = bounded_count(params.get("albumCount", MAX_LIST_COUNT))
     song_offset = safe_int(params.get("songOffset", 0), 0)
-    song_count = safe_int(params.get("songCount", 500), 500)
+    song_count = bounded_count(params.get("songCount", MAX_LIST_COUNT))
 
     res = await MusicDB.search(
         query=q,
@@ -1181,6 +1637,8 @@ async def search(request: Request):
 @router.api_route("/rest/rest/getGenres.view", methods=["GET", "POST", "HEAD"])
 async def get_genres(request: Request):
     params = await get_params(request)
+    if isinstance(params, JSONResponse):
+        return params
     if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     genres = await MusicDB.get_genres()
@@ -1197,10 +1655,12 @@ async def get_genres(request: Request):
 @router.api_route("/rest/rest/getRandomSongs.view", methods=["GET", "POST", "HEAD"])
 async def get_random_songs(request: Request):
     params = await get_params(request)
+    if isinstance(params, JSONResponse):
+        return params
     if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
-    size = safe_int(params.get("size", 10), 10)
-    genre = params.get("genre")
+    size = bounded_count(params.get("size", 10), default=10)
+    genre = _string_param(params, "genre")
     from_year = safe_int(params.get("fromYear", 0), 0) or None
     to_year = safe_int(params.get("toYear", 0), 0) or None
     tracks = await MusicDB.get_random_songs(size=size, genre=genre, from_year=from_year, to_year=to_year)
@@ -1213,10 +1673,12 @@ async def get_random_songs(request: Request):
 @router.api_route("/rest/rest/getSongsByGenre.view", methods=["GET", "POST", "HEAD"])
 async def get_songs_by_genre(request: Request):
     params = await get_params(request)
+    if isinstance(params, JSONResponse):
+        return params
     if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
-    genre = params.get("genre", "")
-    count = safe_int(params.get("count", 10), 10)
+    genre = _string_param(params, "genre")
+    count = bounded_count(params.get("count", 10), default=10)
     offset = safe_int(params.get("offset", 0), 0)
     tracks = await MusicDB.get_songs_by_genre(genre=genre, count=count, offset=offset)
     return subsonic_response({"songsByGenre": {"song": [_format_song(tr) for tr in tracks]}})
@@ -1228,10 +1690,12 @@ async def get_songs_by_genre(request: Request):
 @router.api_route("/rest/rest/getTopSongs.view", methods=["GET", "POST", "HEAD"])
 async def get_top_songs(request: Request):
     params = await get_params(request)
+    if isinstance(params, JSONResponse):
+        return params
     if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
-    artist = params.get("artist", "")
-    count = safe_int(params.get("count", 50), 50)
+    artist = _string_param(params, "artist")
+    count = bounded_count(params.get("count", 50), default=50)
     tracks = await MusicDB.get_top_songs(artist_name=artist, count=count)
     return subsonic_response({"topSongs": {"song": [_format_song(tr) for tr in tracks]}})
 
@@ -1242,11 +1706,12 @@ async def get_top_songs(request: Request):
 @router.api_route("/rest/rest/getPlaylists.view", methods=["GET", "POST", "HEAD"])
 async def get_playlists(request: Request):
     params = await get_params(request)
+    if isinstance(params, JSONResponse):
+        return params
     identity = await authenticate_subsonic(params)
     if not identity:
         return subsonic_error(40, "Wrong username or password")
-    u = identity["username"]
-    playlists = await MusicDB.get_playlists(owner=u)
+    playlists = await MusicDB.get_playlists(owner=_playlist_owner(identity))
 
     # Dynamic Smart Playlists
     sub_pls = [
@@ -1322,9 +1787,12 @@ async def get_playlists(request: Request):
 @router.api_route("/rest/rest/getPlaylist.view", methods=["GET", "POST", "HEAD"])
 async def get_playlist(request: Request):
     params = await get_params(request)
-    if not await check_auth(params):
+    if isinstance(params, JSONResponse):
+        return params
+    identity = await authenticate_subsonic(params)
+    if not identity or not identity.get("username"):
         return subsonic_error(40, "Wrong username or password")
-    pl_id = params.get("id")
+    pl_id = _id_param(params, "id")
     if not pl_id:
         return subsonic_error(10, "Required parameter is missing: id")
 
@@ -1349,7 +1817,7 @@ async def get_playlist(request: Request):
             }
         })
 
-    pl = await MusicDB.get_playlist(pl_id)
+    pl = await MusicDB.get_playlist(pl_id, owner=_playlist_owner(identity))
     if not pl:
         return subsonic_error(70, "Playlist not found")
     track_ids = pl.get("tracks", [])
@@ -1378,23 +1846,38 @@ async def get_playlist(request: Request):
 @router.api_route("/rest/rest/createPlaylist.view", methods=["GET", "POST", "HEAD"])
 async def create_playlist(request: Request):
     params = await get_params(request)
+    if isinstance(params, JSONResponse):
+        return params
     identity = await authenticate_subsonic(params)
     if not identity:
         return subsonic_error(40, "Wrong username or password")
     u = identity["username"]
-    name = params.get("name")
-    playlist_id = params.get("playlistId")
+    if not u:
+        return subsonic_error(40, "Wrong username or password")
+    name = _string_param(params, "name")
+    playlist_id = _id_param(params, "playlistId")
     song_ids = get_param_list(params, request, "songId")
+    owner = _playlist_owner(identity)
 
     if playlist_id:
-        await MusicDB.update_playlist(playlist_id=playlist_id, name=name, song_ids_to_add=song_ids)
+        error = await _playlist_write_error(playlist_id, identity)
+        if error:
+            return error
+        ok = await MusicDB.update_playlist(
+            playlist_id=playlist_id,
+            name=name if "name" in params else None,
+            song_ids_to_add=song_ids,
+            owner=owner,
+        )
+        if not ok:
+            return subsonic_error(70, "Playlist not found")
         pl_id = playlist_id
     else:
         if not name:
             return subsonic_error(10, "Required parameter is missing: name")
         pl_id = await MusicDB.create_playlist(name=name, song_ids=song_ids, owner=u)
 
-    pl = await MusicDB.get_playlist(pl_id)
+    pl = await MusicDB.get_playlist(pl_id, owner=owner)
     tracks = await MusicDB.get_tracks_by_ids(pl.get("tracks", []) if pl else [])
     songs = [_format_song(tr) for tr in tracks]
     return subsonic_response({
@@ -1418,18 +1901,24 @@ async def create_playlist(request: Request):
 @router.api_route("/rest/rest/updatePlaylist.view", methods=["GET", "POST", "HEAD"])
 async def update_playlist(request: Request):
     params = await get_params(request)
-    if not await check_auth(params):
+    if isinstance(params, JSONResponse):
+        return params
+    identity = await authenticate_subsonic(params)
+    if not identity or not identity.get("username"):
         return subsonic_error(40, "Wrong username or password")
-    playlist_id = params.get("playlistId")
+    playlist_id = _id_param(params, "playlistId")
     if not playlist_id:
         return subsonic_error(10, "Required parameter is missing: playlistId")
-    name = params.get("name")
-    comment = params.get("comment")
+    name = _string_param(params, "name") if "name" in params else None
+    comment = _string_param(params, "comment") if "comment" in params else None
     public = (params.get("public") in ("true", "1", True)) if "public" in params else None
     song_ids_to_add = get_param_list(params, request, "songIdToAdd")
     rem_strs = get_param_list(params, request, "songIndexToRemove")
     song_indices_to_remove = [int(x) for x in rem_strs if x.isdigit()]
 
+    error = await _playlist_write_error(playlist_id, identity)
+    if error:
+        return error
     ok = await MusicDB.update_playlist(
         playlist_id=playlist_id,
         name=name,
@@ -1437,6 +1926,7 @@ async def update_playlist(request: Request):
         public=public,
         song_ids_to_add=song_ids_to_add,
         song_indices_to_remove=song_indices_to_remove,
+        owner=_playlist_owner(identity),
     )
     if not ok:
         return subsonic_error(70, "Playlist not found")
@@ -1449,12 +1939,20 @@ async def update_playlist(request: Request):
 @router.api_route("/rest/rest/deletePlaylist.view", methods=["GET", "POST", "HEAD"])
 async def delete_playlist(request: Request):
     params = await get_params(request)
-    if not await check_auth(params):
+    if isinstance(params, JSONResponse):
+        return params
+    identity = await authenticate_subsonic(params)
+    if not identity or not identity.get("username"):
         return subsonic_error(40, "Wrong username or password")
-    playlist_id = params.get("id")
+    playlist_id = _id_param(params, "id")
     if not playlist_id:
         return subsonic_error(10, "Required parameter is missing: id")
-    await MusicDB.delete_playlist(playlist_id)
+    error = await _playlist_write_error(playlist_id, identity)
+    if error:
+        return error
+    ok = await MusicDB.delete_playlist(playlist_id, owner=_playlist_owner(identity))
+    if not ok:
+        return subsonic_error(70, "Playlist not found")
     return subsonic_response({})
 
 
@@ -1464,6 +1962,8 @@ async def delete_playlist(request: Request):
 @router.api_route("/rest/rest/getTranscodeDecision.view", methods=["GET", "POST", "HEAD"])
 async def get_transcode_decision(request: Request):
     params = await get_params(request)
+    if isinstance(params, JSONResponse):
+        return params
     if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
     return subsonic_response({
@@ -1479,9 +1979,11 @@ async def get_transcode_decision(request: Request):
 @router.api_route("/rest/rest/scrobble.view", methods=["GET", "POST", "HEAD"])
 async def scrobble(request: Request):
     params = await get_params(request)
+    if isinstance(params, JSONResponse):
+        return params
     if not await check_auth(params):
         return subsonic_error(40, "Wrong username or password")
-    track_id = params.get("id")
+    track_id = _id_param(params, "id")
     submission = params.get("submission") in ("true", "1", True)
     if track_id and submission:
         track = await MusicDB.get_track(track_id)
@@ -1503,6 +2005,103 @@ async def scrobble(request: Request):
     return subsonic_response({})
 
 
+async def _reserve_token_quota(token_value: str, reserve_bytes: int) -> float:
+    """Reserve bandwidth before any bytes are sent; return the reservation time.
+
+    Token-authenticated streaming endpoints share this mapping so a rejected
+    reservation cannot fall through to an unmetered response. The timestamp is
+    captured *after* the reserve succeeds: the DB may settle and reset a stale
+    window as part of that call, and using a pre-call timestamp would bill the
+    reservation to the old window and settle it again in the new one.
+    """
+    allowed, reason = await MusicDB.check_and_reserve_token_quota(
+        token_value, reserve_bytes
+    )
+    if not allowed:
+        if "limit_exceeded" in str(reason):
+            raise HTTPException(
+                status_code=429, detail=f"Bandwidth quota exceeded: {reason}"
+            )
+        raise HTTPException(status_code=403, detail=f"Invalid or expired API token: {reason}")
+    return time.time()
+
+
+async def _record_stream_usage(
+    token_value: str,
+    streamed_bytes: int,
+    reserved_bytes: int,
+    reserved_at: float = 0.0,
+    username: str = "",
+    settlement_id: str = "",
+) -> bool:
+    """Settle a reservation once, retrying a transient failure exactly once.
+
+    A successful settlement is never repeated: the retry only happens after an
+    exception, so the actual-byte accounting is applied once per reservation.
+    ``settlement_id`` is minted once per reservation and forwarded on both tries
+    so a partially applied retry can be deduplicated by the DB layer. Logs carry
+    the owner and byte counts only: token values are credentials, so not even a
+    prefix belongs in an ERROR log.
+    """
+    record = getattr(MusicDB, "record_token_usage", None)
+    if record is None:
+        LOGGER.error(
+            f"Quota settlement unavailable for user={username or 'unknown'} "
+            f"streamed={streamed_bytes} reserved={reserved_bytes}"
+        )
+        return False
+    for attempt in range(2):
+        try:
+            await record(
+                token_value,
+                streamed_bytes,
+                reserved_bytes=reserved_bytes,
+                reserved_at=reserved_at,
+                settlement_id=settlement_id,
+            )
+            return True
+        except Exception as exc:
+            if attempt == 0:
+                LOGGER.warning(
+                    f"Quota settlement failed for user={username or 'unknown'} "
+                    f"streamed={streamed_bytes} reserved={reserved_bytes}; retrying: {exc}"
+                )
+                continue
+            LOGGER.error(
+                f"Quota settlement failed after retry for user={username or 'unknown'} "
+                f"streamed={streamed_bytes} reserved={reserved_bytes}: {exc}"
+            )
+            return False
+    return False
+
+
+async def _counted_stream(
+    source: Any,
+    token_value: str,
+    reserved_bytes: int,
+    reserved_at: float = 0.0,
+    username: str = "",
+    settlement_id: str = "",
+) -> AsyncIterator[bytes]:
+    """Wrap a sync/async stream, recording usage when it finishes or closes."""
+    streamed = 0
+    try:
+        if hasattr(source, "__aiter__"):
+            async for chunk in source:
+                if chunk:
+                    streamed += len(chunk)
+                yield cast(bytes, chunk)
+        else:
+            for chunk in source:
+                if chunk:
+                    streamed += len(chunk)
+                yield cast(bytes, chunk)
+    finally:
+        await _record_stream_usage(
+            token_value, streamed, reserved_bytes, reserved_at, username, settlement_id
+        )
+
+
 @router.api_route("/rest/stream", methods=["GET", "POST", "HEAD"])
 @router.api_route("/rest/stream.view", methods=["GET", "POST", "HEAD"])
 @router.api_route("/rest/rest/stream", methods=["GET", "POST", "HEAD"])
@@ -1512,22 +2111,17 @@ async def stream_song(
     range_header: Optional[str] = Header(None, alias="Range"),
 ):
     params = await get_params(request)
+    if isinstance(params, JSONResponse):
+        return params
     identity = await authenticate_subsonic(params)
     if not identity:
         raise HTTPException(status_code=403, detail="Authentication failed")
 
-    # Token-authenticated streams must honour daily/monthly quotas, just like
-    # the web streaming endpoint. Password streams have no token to account to.
-    token_value = identity.get("token_value")
-    if token_value:
-        access = await MusicDB.verify_token_access(token_value)
-        if not access.get("valid"):
-            reason = access.get("reason", "invalid_token")
-            if "limit_exceeded" in reason:
-                raise HTTPException(status_code=429, detail=f"Bandwidth quota exceeded: {reason}")
-            raise HTTPException(status_code=403, detail="Invalid or expired API token")
+    # Token-authenticated streams reserve quota atomically before any bytes are
+    # sent. Password streams have no token to account to.
+    token_value: Optional[str] = _plain_string(identity.get("token_value")) or None
 
-    track_id = params.get("id")
+    track_id = _id_param(params, "id")
     if not track_id:
         raise HTTPException(status_code=400, detail="Missing track id")
 
@@ -1538,7 +2132,7 @@ async def stream_song(
     if not bot.streamer:
         raise HTTPException(status_code=503, detail="Telegram streaming engine is not initialized")
 
-    file_size = track.get("size", 0)
+    file_size = safe_int(track.get("size", 0), 0)
     has_range = bool(range_header and file_size > 0)
     if file_size > 0:
         start, end = parse_range_header(range_header or "", file_size)
@@ -1547,13 +2141,20 @@ async def stream_song(
         start, end = 0, 0
         req_len = None
 
-    mime = track.get("mime_type") or guess_audio_mime(track.get("file_name", "song.mp3"))
-    file_name = track.get("file_name", "audio.mp3")
+    reserve_bytes = req_len if req_len is not None and req_len > 0 else FALLBACK_RESERVE_BYTES
+    reserved_at = 0.0
+    settlement_id = ""
+    if token_value and request.method != "HEAD":
+        settlement_id = uuid.uuid4().hex
+        reserved_at = await _reserve_token_quota(token_value, reserve_bytes)
+
+    mime = normalize_audio_mime(track.get("file_name", "audio.mp3"), track.get("mime_type"))
+    file_name = _string_param({"file_name": track.get("file_name")}, "file_name", "audio.mp3")
 
     headers = {
         "Accept-Ranges": "bytes",
         "Content-Type": mime,
-        "Access-Control-Allow-Origin": "*",
+        # No wildcard here: the global CORS middleware handles allowed origins.
         "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges",
         "Content-Disposition": safe_content_disposition(file_name, "inline"),
     }
@@ -1568,32 +2169,42 @@ async def stream_song(
     client_ip = extract_client_ip(request)
     client_name = detect_client_app(
         user_agent=request.headers.get("user-agent", ""),
-        query_client=params.get("c", ""),
+        query_client=_string_param(params, "c"),
     )
     client_device = detect_client_device(request.headers.get("user-agent", ""))
 
-    stream_id = StreamMonitor.create_stream_session(
-        track=track,
-        client_ip=client_ip,
-        client_name=client_name,
-        client_device=client_device,
-        range_start=start,
-        range_end=end,
-        total_size=file_size,
-        username=identity["username"],
-    )
+    generator: Any
+    try:
+        stream_id = StreamMonitor.create_stream_session(
+            track=track,
+            client_ip=client_ip,
+            client_name=client_name,
+            client_device=client_device,
+            range_start=start,
+            range_end=end,
+            total_size=file_size,
+            username=identity["username"],
+        )
+        raw_generator = bot.streamer.stream_range(
+            chat_id=track["channel_id"],
+            message_id=track["message_id"],
+            start_byte=start,
+            end_byte=end,
+            stream_id=stream_id,
+        )
+    except Exception:
+        if token_value and reserved_at:
+            await _record_stream_usage(
+                token_value, 0, reserve_bytes, reserved_at, identity["username"], settlement_id
+            )
+        raise
 
-    # Count the bytes this request is allowed to stream exactly once.
-    if token_value and req_len and req_len > 0:
-        await MusicDB.record_token_usage(token_value, req_len)
-
-    generator = bot.streamer.stream_range(
-        chat_id=track["channel_id"],
-        message_id=track["message_id"],
-        start_byte=start,
-        end_byte=end,
-        stream_id=stream_id,
-    )
+    if token_value:
+        generator = _counted_stream(
+            raw_generator, token_value, reserve_bytes, reserved_at, identity["username"], settlement_id
+        )
+    else:
+        generator = raw_generator
 
     status_code = 206 if range_header else 200
     return StreamingResponse(generator, status_code=status_code, headers=headers)
@@ -1608,7 +2219,7 @@ def cover_response(content: bytes, media_type: str = "image/jpeg") -> Response:
         content=content,
         media_type=media_type,
         headers={
-            "Cache-Control": "public, max-age=86400",
+            "Cache-Control": "private, max-age=86400",
             "Access-Control-Allow-Origin": "*",
             "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
             "ETag": f'"{etag}"',
@@ -1658,16 +2269,10 @@ async def _download_thumb_from_track(track: dict) -> Optional[bytes]:
     return None
 
 
-@router.api_route("/rest/getCoverArt", methods=["GET", "POST", "HEAD"])
-@router.api_route("/rest/getCoverArt.view", methods=["GET", "POST", "HEAD"])
-@router.api_route("/rest/rest/getCoverArt", methods=["GET", "POST", "HEAD"])
-@router.api_route("/rest/rest/getCoverArt.view", methods=["GET", "POST", "HEAD"])
-async def get_cover_art(request: Request):
-    params = await get_params(request)
-    if not await check_auth(params):
-        return subsonic_error(40, "Wrong username or password")
-    raw_id = params.get("id", "")
-    target_id = raw_id.replace("tr-", "").replace("al-", "").replace("art-", "")
+async def _resolve_cover_art(
+    request: Request, params: Dict[str, Any], respond: Callable[..., Response]
+) -> Response:
+    target_id = _id_param(params, "id").replace("tr-", "").replace("al-", "").replace("art-", "")
 
     # Clean fallback SVG
     default_svg = (
@@ -1681,7 +2286,7 @@ async def get_cover_art(request: Request):
     )
 
     if not target_id or target_id == "default":
-        return cover_response(default_svg, media_type="image/svg+xml")
+        return respond(default_svg, media_type="image/svg+xml")
 
     try:
         # 1. Check Track
@@ -1689,11 +2294,11 @@ async def get_cover_art(request: Request):
         if track:
             cache_k = f"tr_{track['id']}"
             if cache_k in _COVER_CACHE:
-                return cover_response(_COVER_CACHE[cache_k])
+                return respond(_COVER_CACHE[cache_k])
 
             t_bytes = await _download_thumb_from_track(track)
             if t_bytes:
-                return cover_response(t_bytes)
+                return respond(t_bytes)
 
             # Check cached or enriched track cover URL
             cover_url = track.get("cover_image_url")
@@ -1709,7 +2314,7 @@ async def get_cover_art(request: Request):
 
             if cover_url:
                 if cover_url in _COVER_CACHE:
-                    return cover_response(_COVER_CACHE[cover_url])
+                    return respond(_COVER_CACHE[cover_url])
                 try:
                     import httpx
                     async with httpx.AsyncClient(timeout=5.0) as client:
@@ -1717,7 +2322,7 @@ async def get_cover_art(request: Request):
                         if resp.status_code == 200:
                             _COVER_CACHE[cover_url] = resp.content
                             _COVER_CACHE[cache_k] = resp.content
-                            return cover_response(resp.content)
+                            return respond(resp.content)
                 except Exception as e:
                     LOGGER.debug(f"Error fetching remote track art: {e}")
 
@@ -1730,7 +2335,7 @@ async def get_cover_art(request: Request):
                         alb_tr_bytes = await _download_thumb_from_track(alb_tr)
                         if alb_tr_bytes:
                             _COVER_CACHE[cache_k] = alb_tr_bytes
-                            return cover_response(alb_tr_bytes)
+                            return respond(alb_tr_bytes)
 
                 large_url = album.get("large_image_url")
                 if not large_url and album.get("title") and album.get("artist_name"):
@@ -1739,7 +2344,7 @@ async def get_cover_art(request: Request):
 
                 if large_url:
                     if large_url in _COVER_CACHE:
-                        return cover_response(_COVER_CACHE[large_url])
+                        return respond(_COVER_CACHE[large_url])
                     try:
                         import httpx
                         async with httpx.AsyncClient(timeout=5.0) as client:
@@ -1747,7 +2352,7 @@ async def get_cover_art(request: Request):
                             if resp.status_code == 200:
                                 _COVER_CACHE[large_url] = resp.content
                                 _COVER_CACHE[cache_k] = resp.content
-                                return cover_response(resp.content)
+                                return respond(resp.content)
                     except Exception as e:
                         LOGGER.debug(f"Error fetching remote album art for track: {e}")
 
@@ -1758,7 +2363,7 @@ async def get_cover_art(request: Request):
                 art_img = art_details.get("largeImageUrl")
                 if art_img:
                     if art_img in _COVER_CACHE:
-                        return cover_response(_COVER_CACHE[art_img])
+                        return respond(_COVER_CACHE[art_img])
                     try:
                         import httpx
                         async with httpx.AsyncClient(timeout=5.0) as client:
@@ -1766,7 +2371,7 @@ async def get_cover_art(request: Request):
                             if resp.status_code == 200:
                                 _COVER_CACHE[art_img] = resp.content
                                 _COVER_CACHE[cache_k] = resp.content
-                                return cover_response(resp.content)
+                                return respond(resp.content)
                     except Exception as e:
                         LOGGER.debug(f"Error fetching remote artist art for track: {e}")
 
@@ -1775,7 +2380,7 @@ async def get_cover_art(request: Request):
         if album:
             cache_k = f"al_{album['id']}"
             if cache_k in _COVER_CACHE:
-                return cover_response(_COVER_CACHE[cache_k])
+                return respond(_COVER_CACHE[cache_k])
 
             # Check album tracks for fresh thumbnail
             for tr_id in (album.get("tracks") or [])[:5]:
@@ -1784,7 +2389,7 @@ async def get_cover_art(request: Request):
                     t_bytes = await _download_thumb_from_track(tr_doc)
                     if t_bytes:
                         _COVER_CACHE[cache_k] = t_bytes
-                        return cover_response(t_bytes)
+                        return respond(t_bytes)
 
             # Check enriched high-res artwork
             large_url = album.get("large_image_url")
@@ -1798,14 +2403,14 @@ async def get_cover_art(request: Request):
 
             if large_url:
                 if large_url in _COVER_CACHE:
-                    return cover_response(_COVER_CACHE[large_url])
+                    return respond(_COVER_CACHE[large_url])
                 try:
                     import httpx
                     async with httpx.AsyncClient(timeout=5.0) as client:
                         resp = await client.get(large_url)
                         if resp.status_code == 200:
                             _COVER_CACHE[large_url] = resp.content
-                            return cover_response(resp.content)
+                            return respond(resp.content)
                 except Exception as e:
                     LOGGER.debug(f"Error fetching remote album art: {e}")
 
@@ -1814,7 +2419,7 @@ async def get_cover_art(request: Request):
         if artist:
             cache_k = f"art_{artist['id']}"
             if cache_k in _COVER_CACHE:
-                return cover_response(_COVER_CACHE[cache_k])
+                return respond(_COVER_CACHE[cache_k])
 
             for alb_id in (artist.get("albums") or [])[:3]:
                 alb_doc = await MusicDB.get_album(alb_id)
@@ -1825,7 +2430,7 @@ async def get_cover_art(request: Request):
                             t_bytes = await _download_thumb_from_track(tr_doc)
                             if t_bytes:
                                 _COVER_CACHE[cache_k] = t_bytes
-                                return cover_response(t_bytes)
+                                return respond(t_bytes)
 
             large_url = artist.get("large_image_url")
             if not large_url and artist.get("name"):
@@ -1834,18 +2439,95 @@ async def get_cover_art(request: Request):
 
             if large_url:
                 if large_url in _COVER_CACHE:
-                    return cover_response(_COVER_CACHE[large_url])
+                    return respond(_COVER_CACHE[large_url])
                 try:
                     import httpx
                     async with httpx.AsyncClient(timeout=5.0) as client:
                         resp = await client.get(large_url)
                         if resp.status_code == 200:
                             _COVER_CACHE[large_url] = resp.content
-                            return cover_response(resp.content)
+                            return respond(resp.content)
                 except Exception as e:
                     LOGGER.debug(f"Error fetching remote artist photo: {e}")
     except Exception as e:
         LOGGER.warning(f"Unhandled error in get_cover_art: {e}")
 
     # Fallback default artwork SVG (never return XML/JSON error on image route)
-    return cover_response(default_svg, media_type="image/svg+xml")
+    return respond(default_svg, media_type="image/svg+xml")
+
+
+async def _web_session_identity(request: Request) -> Optional[Dict[str, Any]]:
+    """Authenticate a browser cover-art request using the Web Console session."""
+    scope = getattr(request, "scope", None)
+    if not isinstance(scope, dict) or "session" not in scope:
+        return None
+    from Backend.web.router import (
+        _session_auth_token,
+        is_admin,
+        is_authenticated,
+        session_is_valid,
+        session_username,
+    )
+
+    if not (is_authenticated(request) and await session_is_valid(request)):
+        return None
+    token_value = await _session_auth_token(request)
+    return {
+        "username": session_username(request),
+        "is_admin": is_admin(request),
+        "auth_method": "session",
+        "token": None,
+        "token_value": token_value or None,
+    }
+
+
+@router.api_route("/rest/getCoverArt", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/getCoverArt.view", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/rest/getCoverArt", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/rest/getCoverArt.view", methods=["GET", "POST", "HEAD"])
+async def get_cover_art(request: Request):
+    params = await get_params(request)
+    if isinstance(params, JSONResponse):
+        return params
+    has_subsonic_creds = any(
+        _plain_string(params.get(k)) for k in ("apiKey", "u", "p", "t", "s")
+    )
+    identity: Optional[Dict[str, Any]] = None
+    if not has_subsonic_creds:
+        identity = await _web_session_identity(request)
+    if identity is None:
+        identity = await authenticate_subsonic(params)
+    if not identity:
+        return subsonic_error(40, "Wrong username or password")
+
+    # Token clients must pay for the image bytes they receive. Cover art has no
+    # reliable size in the database, so reserve a bounded fallback up front and
+    # settle the difference once the response body is known. Password clients
+    # retain their existing unmetered behaviour.
+    token_value = _plain_string(identity.get("token_value")) or None
+    reserved_bytes = COVER_ART_RESERVE_BYTES if token_value and request.method != "HEAD" else 0
+    reserved_at = 0.0
+    settlement_id = ""
+    if token_value and reserved_bytes:
+        settlement_id = uuid.uuid4().hex
+        reserved_at = await _reserve_token_quota(token_value, reserved_bytes)
+    sent_bytes = 0
+
+    def respond(content: bytes, media_type: str = "image/jpeg") -> Response:
+        nonlocal sent_bytes
+        response = cover_response(content, media_type)
+        sent_bytes = len(response.body)
+        return response
+
+    try:
+        return await _resolve_cover_art(request, params, respond)
+    finally:
+        if reserved_bytes and token_value:
+            await _record_stream_usage(
+                token_value,
+                sent_bytes,
+                reserved_bytes,
+                reserved_at,
+                identity["username"],
+                settlement_id,
+            )

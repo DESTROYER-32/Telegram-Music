@@ -1,18 +1,55 @@
 import hashlib
 import hmac
-import ipaddress
 import time
 from collections import defaultdict
 from typing import Any, Dict, List, Optional, Tuple
-from Backend.config import Config
+from Backend.config import Config, validate_subsonic_password_strength
 from Backend.logger import LOGGER
 from Backend.security import decrypt_secret, password_needs_upgrade, verify_password
+from Backend.streaming.analytics import is_loopback_exempt_ip
 from Backend.streaming.utils import LRUCache
 
 # In-memory failure tracking for IP rate limiting: ip -> list of failure timestamps
 _FAILED_ATTEMPTS: Dict[str, List[float]] = defaultdict(list)
 _MAX_FAILURES = 10
 _WINDOW_SECONDS = 180  # 3 minutes
+# A hard ceiling stops an unauthenticated caller with a rotating source IP from
+# growing this map without bound. Dict insertion order doubles as LRU order:
+# every new failure reinserts the IP, so evicting the first key drops the least
+# recently used entry.
+_MAX_TRACKED_IPS = 4096
+# Sweeping the whole map on every request would make auth O(distinct IPs), so
+# stale entries are removed globally at most once per this interval.
+_FAILURE_PRUNE_INTERVAL_SECONDS = 60.0
+_last_failure_prune: Optional[float] = None
+
+
+def _evict_excess_failed_attempts() -> None:
+    """Keep the failure map bounded, dropping least-recently-used IPs first."""
+    while len(_FAILED_ATTEMPTS) > _MAX_TRACKED_IPS:
+        oldest = next(iter(_FAILED_ATTEMPTS), None)
+        if oldest is None:
+            break
+        _FAILED_ATTEMPTS.pop(oldest, None)
+
+
+def _prune_failed_attempts(now: float) -> None:
+    """Forget failure history that can no longer trigger rate limiting."""
+    global _last_failure_prune
+    if (
+        _last_failure_prune is not None
+        and now - _last_failure_prune < _FAILURE_PRUNE_INTERVAL_SECONDS
+    ):
+        return
+    _last_failure_prune = now
+    cutoff = now - _WINDOW_SECONDS
+    for ip in list(_FAILED_ATTEMPTS):
+        recent = [timestamp for timestamp in _FAILED_ATTEMPTS.get(ip, ()) if timestamp > cutoff]
+        if recent:
+            _FAILED_ATTEMPTS[ip] = recent
+        else:
+            _FAILED_ATTEMPTS.pop(ip, None)
+    _evict_excess_failed_attempts()
 
 
 def get_effective_subsonic_creds() -> Tuple[str, str]:
@@ -22,18 +59,72 @@ def get_effective_subsonic_creds() -> Tuple[str, str]:
     return user, pwd
 
 
+def is_effective_subsonic_username(username: Any) -> bool:
+    """Case-insensitive match against the effective (stored or env) username."""
+    candidate = str(username or "").strip().lower()
+    if not candidate:
+        return False
+    expected_user, _ = get_effective_subsonic_creds()
+    return candidate == str(expected_user or "").strip().lower()
+
+
+async def validate_effective_subsonic_credentials() -> None:
+    """Reject unusable usernames and placeholder passwords used for auth.
+
+    ``Config.validate_runtime_security()`` only inspects environment values,
+    but authentication prefers credentials persisted in Mongo (see
+    :func:`get_effective_subsonic_creds`). A weak password saved through the
+    settings screen would pass that env-only check while remaining in effect.
+    ``admin`` is a documented, valid username; only an empty username is
+    unusable and rejected here.
+
+    Raises:
+        RuntimeError: The effective username is blank or the effective password
+            is a known placeholder, without ``ALLOW_INSECURE_DEFAULTS``.
+    """
+    if getattr(Config, "ALLOW_INSECURE_DEFAULTS", False):
+        return
+
+    from Backend.database.db import MusicDB
+
+    if getattr(MusicDB, "_settings_cache", None) is None:
+        try:
+            await MusicDB.get_settings()
+        except Exception as exc:
+            # Before the database is ready, authentication also falls back to
+            # environment values; validate those instead of aborting here.
+            LOGGER.debug(f"Could not load stored Subsonic settings: {exc}")
+
+    username, password = get_effective_subsonic_creds()
+    weak: List[str] = []
+    if not str(username).strip():
+        weak.append("SUBSONIC_USER")
+    strong, _ = validate_subsonic_password_strength(password)
+    if not strong:
+        weak.append("SUBSONIC_PASS")
+    if weak:
+        raise RuntimeError(
+            "Refusing to start with insecure effective Subsonic credentials for "
+            + ", ".join(weak)
+            + ". Set a strong password in the server settings or config.env, or "
+            "set ALLOW_INSECURE_DEFAULTS=1 for local development only."
+        )
+
+
 def is_exempt_ip(ip: str) -> bool:
-    """Only loopback and testclient addresses are exempt from auth rate limiting."""
+    """Exempt local callers from auth rate limiting unless a proxy is trusted.
+
+    Loopback is delegated to the shared helper: when TRUSTED_PROXY_IPS is set,
+    a local proxy makes every client look like 127.0.0.1, so exempting it
+    unconditionally would disable throttling for all proxied clients. The
+    ``testclient`` sentinel and empty identities keep their previous behaviour.
+    """
     if not ip:
         return True
     ip = ip.strip()
-    if ip in ("127.0.0.1", "localhost", "::1", "testclient"):
+    if ip == "testclient":
         return True
-    try:
-        addr = ipaddress.ip_address(ip)
-        return addr.is_loopback
-    except ValueError:
-        return False
+    return is_loopback_exempt_ip(ip)
 
 
 def reset_ip_rate_limit(ip: Optional[str] = None):
@@ -47,14 +138,22 @@ def is_ip_rate_limited(ip: str) -> bool:
     if not ip or is_exempt_ip(ip):
         return False
     now = time.time()
-    attempts = [t for t in _FAILED_ATTEMPTS.get(ip, []) if now - t < _WINDOW_SECONDS]
-    _FAILED_ATTEMPTS[ip] = attempts
+    _prune_failed_attempts(now)
+    attempts = [t for t in _FAILED_ATTEMPTS.get(ip, ()) if now - t < _WINDOW_SECONDS]
+    if attempts:
+        _FAILED_ATTEMPTS[ip] = attempts
     return len(attempts) >= _MAX_FAILURES
 
 
 def record_auth_failure(ip: str):
     if ip and not is_exempt_ip(ip):
-        _FAILED_ATTEMPTS[ip].append(time.time())
+        now = time.time()
+        _prune_failed_attempts(now)
+        # Reinsert so a repeat offender is always the most recently used entry.
+        attempts = _FAILED_ATTEMPTS.pop(ip, [])
+        attempts.append(now)
+        _FAILED_ATTEMPTS[ip] = attempts
+        _evict_excess_failed_attempts()
 
 
 def record_auth_success(ip: str):
@@ -237,7 +336,11 @@ async def verify_subsonic_auth_async(
             tok = await get_api_token_identity(token_secret)
             if tok:
                 token_user = str(tok.get("username") or "").lower().strip()
-                if not u_clean or not token_user or token_user == u_clean:
+                # A token without an owner has no identity to inherit; accepting
+                # it would let any caller borrow the effective admin account by
+                # simply supplying ``u=admin``. Require both sides to be present
+                # and to match so a token can never select a different user.
+                if token_user and u_clean and token_user == u_clean:
                     if client_ip:
                         record_auth_success(client_ip)
                     return True
@@ -260,23 +363,36 @@ async def verify_subsonic_auth_async(
                 return True
 
     if u:
-        if u_clean not in _USERS_CACHE:
-            from Backend.database.db import MusicDB
-            try:
-                user_doc = await MusicDB.get_user(u_clean)
+        # Always re-read the account from Mongo on password auth. A warm
+        # in-process cache can be up to 300s stale and another worker may have
+        # rotated or deleted the user; letting the sync helper reuse that cache
+        # would accept a password that no longer exists. Token paths above
+        # already validate a freshly loaded token document.
+        from Backend.database.db import MusicDB
+        try:
+            user_doc = await MusicDB.get_user(u_clean)
+            if user_doc:
+                expected_user, _ = get_effective_subsonic_creds()
+                is_env_user = u_clean == expected_user.lower().strip()
+                local_override = user_doc.get("password_source") == "db"
+                legacy_password = user_doc.get("password") or ""
+                if legacy_password and (not is_env_user or local_override):
+                    await MusicDB.migrate_user_password(u_clean, legacy_password)
+                    user_doc = await MusicDB.get_user(u_clean)
                 if user_doc:
-                    expected_user, _ = get_effective_subsonic_creds()
-                    is_env_user = u_clean == expected_user.lower().strip()
-                    local_override = user_doc.get("password_source") == "db"
-                    legacy_password = user_doc.get("password") or ""
-                    if legacy_password and (not is_env_user or local_override):
-                        await MusicDB.migrate_user_password(u_clean, legacy_password)
-                        user_doc = await MusicDB.get_user(u_clean)
-                    if user_doc:
-                        cache_user(user_doc)
-            except Exception as exc:
-                # A transient database failure must not lock out the configured
-                # environment credentials; the final check below still runs.
-                LOGGER.debug(f"Subsonic user lookup failed for {u_clean}: {exc}")
+                    cache_user(user_doc)
+                else:
+                    uncache_user(u_clean)
+            else:
+                # The account may have been deleted since the cache was filled.
+                uncache_user(u_clean)
+        except Exception as exc:
+            # Fail closed: falling through to the env/settings password after
+            # a failed lookup would revive credentials rotated out in Mongo,
+            # so no password/token check may run after this point.
+            LOGGER.debug(f"Subsonic user lookup failed for {u_clean}: {exc}")
+            if client_ip:
+                record_auth_failure(client_ip)
+            return False
 
     return verify_subsonic_auth(u=u, p=p, t=t, s=s, client_ip=client_ip)

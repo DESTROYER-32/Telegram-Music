@@ -1,6 +1,6 @@
 import asyncio
 import time
-from typing import Any, Dict, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 from pyrogram import Client, filters
 from pyrogram.errors import FloodWait
 from pyrogram.types import Message
@@ -10,13 +10,57 @@ from Backend.database.db import MusicDB
 from Backend.logger import LOGGER
 from Backend.metadata.tags import extract_metadata_from_message
 from Backend.telegram import bot as bot_module
+from Backend.telegram import clients as clients_module
 from Backend.telegram.bot import StreamBot
 
 SCAN_BATCH_SIZE = 200
 MAX_EMPTY_BATCHES = 40
-# Bounded retries for a single failed message range; a range that keeps failing
-# is left out of completed_slices so the persisted checkpoint never skips it.
+# Bounded retries for a single failed message range. Whole-slice fetch failures
+# are never checkpointed; a persistently failing *individual* audio message is
+# retried a bounded number of times so it cannot block older slices.
 MAX_FETCH_ATTEMPTS = 3
+# A hard failure on one message id can fail a whole deferred-retry batch. Split
+# such a batch recursively (with a bounded depth) so healthy ids are still
+# retried instead of staying permanently due behind the bad one.
+MAX_FETCH_SPLIT_DEPTH = 8
+# A status repair can itself be superseded; recheck and retry a bounded number
+# of times so the newest generation's fields are the ones that land.
+MAX_GENERATION_REPAIR_ATTEMPTS = 3
+
+# A failed message is retried after 5 minutes, then 15 minutes, then marked
+# permanently failed with one give-up log. Permanent records stay in MongoDB
+# (and are skipped by future scans) so a corrupt message is not retried forever.
+SCAN_FAILURE_BACKOFF_SECONDS = (300.0, 900.0)
+MAX_SCAN_FAILURE_ATTEMPTS = len(SCAN_FAILURE_BACKOFF_SECONDS) + 1
+
+# Extensions that need raw-byte tag sniffing when Telegram only gives us a
+# generic document (no native audio title/performer metadata).
+AUDIO_FILE_EXTENSIONS = {"flac", "mp3", "m4a", "ogg", "opus", "wav", "alac"}
+
+
+class AudioIngestError(RuntimeError):
+    """Raised when an audio message could not be persisted to the database."""
+
+
+def needs_initial_chunk(message: Message) -> bool:
+    """Return True only when embedded tags must be read from the media bytes.
+
+    Native audio messages already carry title/performer, so fetching a chunk for
+    them would add network traffic without improving metadata. Documents whose
+    MIME type is already ``audio/*`` are treated the same way; only generic
+    documents with a known audio filename are sniffed.
+    """
+    if getattr(message, "audio", None):
+        return False
+    document = getattr(message, "document", None)
+    if not document:
+        return False
+    mime = str(getattr(document, "mime_type", "") or "").lower()
+    if mime.startswith("audio/"):
+        return False
+    filename = str(getattr(document, "file_name", "") or "").lower()
+    ext = filename.rsplit(".", 1)[-1] if "." in filename else ""
+    return ext in AUDIO_FILE_EXTENSIONS
 
 
 def get_scan_clients():
@@ -29,6 +73,131 @@ def get_scan_clients():
     except Exception as e:
         LOGGER.debug(f"Could not retrieve multi_clients pool: {e}")
     return [StreamBot]
+
+
+def _scan_client_id(client: Client) -> Optional[int]:
+    """Map a scan client back to its pool id for workload accounting."""
+    registry = getattr(clients_module, "multi_clients", {})
+    for cid, registered in registry.items():
+        if registered is client:
+            try:
+                return int(cid)
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def _scan_workload_owner(channel_id: int, generation: Optional[int]) -> str:
+    """Scope workload marks to one scan generation of one channel.
+
+    A forced token swap detaches the old generation's marks; its releases then
+    cannot decrement the replacement client's workload.
+    """
+    return f"scan:{int(channel_id)}:{generation}"
+
+
+async def _get_due_scan_failures(channel_id: int) -> List[Tuple[int, int]]:
+    """Load due failures as ``(message_id, attempts)`` pairs.
+
+    The DB contract returns dictionaries with both fields; the legacy
+    id-only form is still accepted while that migration is in flight. The
+    persisted attempt count is the retry budget across process restarts, so it
+    must travel with the id instead of being reset to zero here.
+    """
+    getter = getattr(MusicDB, "get_due_scan_failures", None)
+    if getter is None:
+        return []
+    now = time.time()
+    try:
+        due = await getter(
+            int(channel_id), now, max_attempts=MAX_SCAN_FAILURE_ATTEMPTS
+        )
+    except TypeError:
+        # Transitional DBs still expose the old two-argument signature. Let
+        # real failures propagate: pre-scan errors must produce an error status
+        # instead of leaving the channel stuck in ``scanning``.
+        due = await getter(int(channel_id), now)
+    records: List[Tuple[int, int]] = []
+    for item in due or ():
+        if isinstance(item, dict):
+            raw_id = item.get("message_id")
+            raw_attempts = item.get("attempts", 0)
+        else:
+            # Legacy shape: a bare message id with an unknown attempt count.
+            raw_id, raw_attempts = item, 0
+        if raw_id is None:
+            continue
+        try:
+            mid = int(raw_id)
+            attempts = max(0, int(raw_attempts))
+        except (TypeError, ValueError):
+            continue
+        records.append((mid, attempts))
+    return records
+
+
+async def _record_scan_failure(channel_id: int, message_id: int, attempts: int) -> None:
+    """Persist one failed message with bounded attempts and growing backoff."""
+    recorder = getattr(MusicDB, "record_scan_failure", None)
+    if recorder is None:
+        return
+    delay_index = min(max(int(attempts), 1) - 1, len(SCAN_FAILURE_BACKOFF_SECONDS) - 1)
+    next_retry_at = time.time() + SCAN_FAILURE_BACKOFF_SECONDS[delay_index]
+    try:
+        await recorder(int(channel_id), int(message_id), int(attempts), next_retry_at)
+    except Exception as e:
+        LOGGER.warning(f"Could not persist scan failure for {channel_id}/{message_id}: {e}")
+
+
+async def _clear_scan_failure(channel_id: int, message_id: int) -> None:
+    """Forget a failure only after the message was actually ingested."""
+    clearer = getattr(MusicDB, "clear_scan_failure", None)
+    if clearer is None:
+        return
+    try:
+        await clearer(int(channel_id), int(message_id))
+    except Exception as e:
+        LOGGER.warning(f"Could not clear scan failure for {channel_id}/{message_id}: {e}")
+
+
+async def _mark_scan_failure_permanent(channel_id: int, message_id: int) -> None:
+    """Record an exhausted retry budget so future scans skip the bad message."""
+    marker = getattr(MusicDB, "mark_scan_failure_permanent", None)
+    if marker is None:
+        return
+    try:
+        await marker(int(channel_id), int(message_id))
+    except Exception as e:
+        LOGGER.warning(
+            f"Could not mark scan failure permanent for {channel_id}/{message_id}: {e}"
+        )
+
+
+async def _get_permanent_scan_failure_ids(channel_id: int) -> Set[int]:
+    """Load already-exhausted IDs when the DB layer exposes them.
+
+    The DB contract requires ``get_due_scan_failures`` to exclude permanent
+    records; this optional getter lets a fresh process skip them in normal
+    passes too instead of rediscovering the same corrupt payload.
+    """
+    getter = getattr(MusicDB, "get_permanent_scan_failures", None)
+    if getter is None:
+        return set()
+    try:
+        records = await getter(int(channel_id))
+    except Exception as e:
+        LOGGER.warning(f"Could not load permanent scan failures for {channel_id}: {e}")
+        return set()
+    ids: Set[int] = set()
+    for item in records or ():
+        raw_id = item.get("message_id") if isinstance(item, dict) else item
+        try:
+            if raw_id is not None:
+                ids.add(int(raw_id))
+        except (TypeError, ValueError):
+            continue
+    return ids
+
 
 _channel_cache: Dict[str, Any] = {"timestamp": 0.0, "channel_ids": set()}
 
@@ -62,12 +231,19 @@ async def get_active_channel_ids() -> Set[int]:
 
 
 async def process_audio_message(message: Message, fetch_chunk: bool = False) -> Optional[str]:
+    """Ingest one message.
+
+    Returns a track id on success and ``None`` for genuinely non-audio or
+    unsupported messages. Database/ingest errors are raised as
+    :class:`AudioIngestError` so callers never checkpoint a slice containing a
+    message that failed to persist.
+    """
+    chat = getattr(message, "chat", None)
     try:
         raw_chunk: Optional[bytes] = None
         # init_bot() assigns the streamer to the client; fall back to the
         # module-level alias so both import styles keep working.
         chunk_streamer = getattr(StreamBot, "streamer", None) or bot_module.streamer
-        chat = message.chat
         # Only fetch raw chunk if explicitly asked (e.g. for non-audio document files without extension)
         if fetch_chunk and chunk_streamer and chat is not None and chat.id is not None:
             try:
@@ -75,6 +251,8 @@ async def process_audio_message(message: Message, fetch_chunk: bool = False) -> 
                     int(chat.id), message.id, size=65536
                 )
             except Exception as e:
+                # A failed chunk fetch is not fatal: native Telegram metadata
+                # can still be extracted without the extra network read.
                 LOGGER.debug(f"Could not fetch initial chunk for {chat.id}/{message.id}: {e}")
 
         # Extract native Telegram audio metadata (fast, zero network overhead)
@@ -82,16 +260,30 @@ async def process_audio_message(message: Message, fetch_chunk: bool = False) -> 
         if not data:
             return None
         track_id = await MusicDB.upsert_track(data)
+        if not track_id:
+            raise AudioIngestError(f"No track id returned for message {message.id}")
         return track_id
+    except AudioIngestError:
+        raise
     except Exception as e:
-        LOGGER.error(f"Error processing message {message.id} in chat {chat.id if chat else 'unknown'}: {e}")
-        return None
+        LOGGER.error(
+            f"Error processing message {getattr(message, 'id', '?')} in chat "
+            f"{getattr(chat, 'id', 'unknown') if chat is not None else 'unknown'}: {e}"
+        )
+        raise AudioIngestError(f"Failed to ingest message {getattr(message, 'id', '?')}: {e}") from e
 
 
 async def probe_last_message_id(client: Client, chat_id: int) -> Optional[int]:
     """Determine highest message ID in channel without requiring write permissions."""
     try:
-        async for msg in client.get_chat_history(chat_id, limit=1):
+        # Pyrogram types get_chat_history as Optional[AsyncGenerator]; a None
+        # return used to fail inside `async for` and fall through to the
+        # send/delete probe below via the except block. Keep that behaviour
+        # explicit so the iterator is typed narrowly for mypy.
+        history = client.get_chat_history(chat_id, limit=1)
+        if history is None:
+            raise TypeError("get_chat_history returned no iterator")
+        async for msg in history:
             if msg and msg.id:
                 return msg.id
     except Exception as e:
@@ -114,11 +306,119 @@ class ChannelScanManager:
     def __init__(self) -> None:
         self._tasks: Dict[int, asyncio.Task] = {}
         self._pause_flags: Dict[int, asyncio.Event] = {}
+        # Channel -> generation of the currently running worker. Pause/resume
+        # are only meaningful while this matches the current generation.
+        self._active_workers: Dict[int, int] = {}
         self._stop_flags: Dict[int, bool] = {}
         self._progress: Dict[int, Dict[str, Any]] = {}
         # Status writes scheduled from sync methods (pause/resume/cancel) are
         # tracked so they can be awaited before a worker's final status write.
         self._channel_db_tasks: Dict[int, Set[asyncio.Task]] = {}
+        # Monotonically increasing per-channel scan generation. Every worker
+        # and every scheduled status write captures the generation it belongs
+        # to; stale writers are ignored so a cancelled scan cannot overwrite a
+        # newer scan's status.
+        self._scan_generations: Dict[int, int] = {}
+        # Attempt counts for persisted failures. MongoDB stores the retry time
+        # (the source of truth across processes); this map lets one process
+        # enforce the bounded retry budget across successive scans.
+        self._scan_failure_attempts: Dict[int, Dict[int, int]] = {}
+        # IDs whose retry budget is spent. They are never fetched for an
+        # in-band retry again, not even in a later scan in this process.
+        self._permanent_scan_failures: Dict[int, Set[int]] = {}
+        # cid -> generation -> last intended DB fields. Used to repair a stale
+        # status/checkpoint write that lands after a newer scan took over.
+        self._channel_writes: Dict[int, Dict[int, Dict[str, Any]]] = {}
+
+    def _new_generation(self, channel_id: int) -> int:
+        cid = int(channel_id)
+        generation = self._scan_generations.get(cid, 0) + 1
+        self._scan_generations[cid] = generation
+        return generation
+
+    def _current_generation(self, channel_id: int) -> int:
+        return self._scan_generations.get(int(channel_id), 0)
+
+    def _is_current_scan(self, channel_id: int, generation: Optional[int]) -> bool:
+        if generation is None:
+            return True  # no generation supplied: legacy caller, do not filter
+        return self._current_generation(channel_id) == generation
+
+    def _record_channel_write(
+        self, cid: int, generation: int, fields: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Remember the newest intended fields for a generation."""
+        merged = self._channel_writes.setdefault(cid, {}).setdefault(generation, {})
+        merged.update(fields)
+        merged["scan_generation"] = generation
+        return dict(merged)
+
+    async def _write_generation_safe(
+        self, channel_id: int, generation: Optional[int], fields: Dict[str, Any]
+    ) -> None:
+        """Stamp generation on a DB write and repair a stale overwrite.
+
+        The DB layer's ``update_channel`` only sets fields; it cannot compare
+        against a generation inside the same update. Every write therefore
+        stamps ``scan_generation`` and rechecks after the await. When a newer
+        scan superseded this one during the write, the newer generation's last
+        intended status/checkpoint is written back instead of being lost.
+        """
+        cid = int(channel_id)
+        if generation is None:
+            generation = self._current_generation(cid)
+        if not self._is_current_scan(cid, generation):
+            return
+        self._record_channel_write(cid, generation, fields)
+        payload = dict(fields)
+        payload["scan_generation"] = generation
+        await MusicDB.update_channel(cid, payload)
+        for attempt in range(1, MAX_GENERATION_REPAIR_ATTEMPTS + 1):
+            if self._is_current_scan(cid, generation):
+                return
+
+            # The generation can change again while this repair is in flight.
+            # Always rebuild the payload from the newest generation's last
+            # intended fields instead of writing a stale restore back.
+            current = self._current_generation(cid)
+            restore = dict(self._channel_writes.get(cid, {}).get(current, {}))
+            if not restore.get("scan_status"):
+                status = self.get_progress(cid).get("status")
+                if status in {
+                    "idle", "scanning", "paused", "cancelled",
+                    "completed", "stopped", "error",
+                }:
+                    restore["scan_status"] = status
+            if not restore:
+                return
+            restore["scan_generation"] = current
+            LOGGER.info(
+                f"Channel {cid}: restoring scan status from generation {current} "
+                f"after a stale generation {generation} write landed "
+                f"(attempt {attempt}/{MAX_GENERATION_REPAIR_ATTEMPTS})."
+            )
+            try:
+                await MusicDB.update_channel(cid, restore)
+            except Exception as e:
+                LOGGER.warning(f"Could not restore current status for channel {cid}: {e}")
+                return
+            if self._is_current_scan(cid, current):
+                return
+            if attempt == MAX_GENERATION_REPAIR_ATTEMPTS:
+                LOGGER.warning(
+                    f"Channel {cid}: scan status repair is still superseded after "
+                    f"{attempt} attempts (current generation "
+                    f"{self._current_generation(cid)}); leaving the newest "
+                    "generation's in-memory status as authoritative."
+                )
+
+    def _active_pause_event(self, channel_id: int) -> Optional[asyncio.Event]:
+        """Return the pause event only while this generation has a live worker."""
+        cid = int(channel_id)
+        generation = self._active_workers.get(cid)
+        if generation is None or generation != self._current_generation(cid):
+            return None
+        return self._pause_flags.get(cid)
 
     @staticmethod
     def _new_progress(cid: int, **overrides: Any) -> Dict[str, Any]:
@@ -142,9 +442,15 @@ class ChannelScanManager:
         progress.update(fields)
         return progress
 
-    def _schedule_channel_update(self, channel_id: int, fields: Dict[str, Any]) -> None:
+    def _schedule_channel_update(
+        self, channel_id: int, fields: Dict[str, Any], generation: Optional[int] = None
+    ) -> None:
         cid = int(channel_id)
-        task = asyncio.create_task(MusicDB.update_channel(cid, dict(fields)))
+
+        async def _write_if_current() -> None:
+            await self._write_generation_safe(cid, generation, dict(fields))
+
+        task = asyncio.create_task(_write_if_current())
         bucket = self._channel_db_tasks.setdefault(cid, set())
         bucket.add(task)
         task.add_done_callback(lambda done: self._on_channel_db_done(cid, bucket, done))
@@ -181,26 +487,34 @@ class ChannelScanManager:
         pause_event.set()  # Not paused
         self._pause_flags[cid] = pause_event
 
-        task = asyncio.create_task(self._scan_worker(cid, resume))
+        # Invalidate any previous worker before launching the new one: late
+        # status writes from the old scan will see a stale generation.
+        generation = self._new_generation(cid)
+        self._active_workers[cid] = generation
+        task = asyncio.create_task(self._scan_worker(cid, resume, generation))
         self._tasks[cid] = task
         return {"status": "started", "channel_id": cid}
 
     def pause_scan(self, channel_id: int) -> bool:
         cid = int(channel_id)
-        if cid in self._pause_flags:
-            self._pause_flags[cid].clear()
+        pause_event = self._active_pause_event(cid)
+        if pause_event is not None:
+            generation = self._current_generation(cid)
+            pause_event.clear()
             self._update_progress(cid, status="paused")
-            self._schedule_channel_update(cid, {"scan_status": "paused"})
+            self._schedule_channel_update(cid, {"scan_status": "paused"}, generation)
             LOGGER.info(f"Scan paused for channel {cid}.")
             return True
         return False
 
     def resume_scan(self, channel_id: int) -> bool:
         cid = int(channel_id)
-        if cid in self._pause_flags:
-            self._pause_flags[cid].set()
+        pause_event = self._active_pause_event(cid)
+        if pause_event is not None:
+            generation = self._current_generation(cid)
+            pause_event.set()
             self._update_progress(cid, status="scanning")
-            self._schedule_channel_update(cid, {"scan_status": "scanning"})
+            self._schedule_channel_update(cid, {"scan_status": "scanning"}, generation)
             LOGGER.info(f"Scan resumed for channel {cid}.")
             return True
         return False
@@ -208,13 +522,22 @@ class ChannelScanManager:
     def cancel_scan(self, channel_id: int) -> bool:
         cid = int(channel_id)
         self._stop_flags[cid] = True
-        if cid in self._pause_flags:
-            self._pause_flags[cid].set()  # Unblock if paused so task can exit
+        pause_event = self._pause_flags.pop(cid, None)
+        if pause_event is not None:
+            pause_event.set()  # Unblock if paused so task can exit
+        self._active_workers.pop(cid, None)
+        # Invalidate the finishing worker: a cancellation is authoritative and
+        # must not be overwritten by a worker that was already past its last
+        # generation check. The status write below uses this new generation so
+        # it is not suppressed by its own invalidation.
+        generation = self._new_generation(cid)
         if cid in self._tasks:
             self._tasks[cid].cancel()
             self._tasks.pop(cid, None)
         self._update_progress(cid, status="cancelled")
-        self._schedule_channel_update(cid, {"scan_status": "cancelled"})
+        # Guard the fire-and-forget write: if a new scan starts before this
+        # task runs, its "scanning" status must win.
+        self._schedule_channel_update(cid, {"scan_status": "cancelled"}, generation)
         LOGGER.info(f"Scan cancelled for channel {cid}.")
         return True
 
@@ -237,11 +560,117 @@ class ChannelScanManager:
             self.cancel_scan(cid)
         self._progress.clear()
 
-    async def _scan_worker(self, channel_id: int, resume: bool):
+    async def _write_terminal_status(
+        self, channel_id: int, generation: Optional[int], status: str
+    ) -> None:
+        """Persist a terminal status only for the worker's own generation."""
         cid = int(channel_id)
-        bots = get_scan_clients()
+        if not self._is_current_scan(cid, generation):
+            return
+        self._update_progress(cid, status=status)
+        try:
+            await self._flush_channel_updates(cid)
+            if not self._is_current_scan(cid, generation):
+                return
+            await self._write_generation_safe(cid, generation, {"scan_status": status})
+        except Exception as e:
+            LOGGER.warning(f"Could not persist {status} status for channel {cid}: {e}")
+
+    @staticmethod
+    async def _await_scan_tasks(tasks: List[asyncio.Task]) -> None:
+        """Run sibling workers, cancelling the rest as soon as one fails.
+
+        A plain ``gather`` leaves healthy-looking siblings running after one
+        worker raises, and a bare cancellation would swallow the original
+        error. ``FIRST_EXCEPTION`` plus explicit cancellation gives one
+        surfaceable failure and preserves CancelledError semantics.
+        """
+        first_error: Optional[BaseException] = None
+        pending = set(tasks)
+        try:
+            while pending:
+                done, pending = await asyncio.wait(
+                    pending, return_when=asyncio.FIRST_EXCEPTION
+                )
+                for task in done:
+                    exc: Optional[BaseException]
+                    if task.cancelled():
+                        exc = asyncio.CancelledError()
+                    else:
+                        exc = task.exception()
+                    if exc is not None and first_error is None:
+                        first_error = exc
+                if first_error is not None and pending:
+                    for task in pending:
+                        task.cancel()
+                    await asyncio.gather(*pending, return_exceptions=True)
+                    pending.clear()
+        except asyncio.CancelledError:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        if first_error is not None:
+            raise first_error
+
+    async def _scan_worker(self, channel_id: int, resume: bool, generation: Optional[int] = None):
+        """Guarded entry point: every setup step and every client mark is covered."""
+        cid = int(channel_id)
+        if generation is None:
+            generation = self._current_generation(cid) or self._new_generation(cid)
+        marked_workloads: List[int] = []
+        owner = _scan_workload_owner(cid, generation)
+        try:
+            # Hold a busy mark on every scan client for the whole scan, not just
+            # individual fetches: deferred token removals must wait for probes
+            # and post-processing too.
+            bots = get_scan_clients()
+            for client in bots:
+                workload_id = _scan_client_id(client)
+                if workload_id is not None:
+                    clients_module.mark_client_busy(workload_id, owner=owner)
+                    marked_workloads.append(workload_id)
+            # Direct worker calls (without start_scan) still need a pause flag
+            # for pause/resume while this generation is active.
+            if cid not in self._pause_flags:
+                event = asyncio.Event()
+                event.set()
+                self._pause_flags[cid] = event
+            self._active_workers[cid] = generation
+            await self._scan_worker_body(cid, resume, generation, bots)
+        except asyncio.CancelledError:
+            LOGGER.info(f"Multi-bot scan task cancelled for channel {cid}.")
+            await self._write_terminal_status(cid, generation, "cancelled")
+        except Exception as e:
+            LOGGER.error(f"Unhandled error in multi-bot scan worker for {cid}: {e}", exc_info=True)
+            await self._write_terminal_status(cid, generation, "error")
+        finally:
+            for workload_id in marked_workloads:
+                clients_module.mark_client_idle(workload_id, owner=owner)
+            # Only the current worker may clear its generation's pause flag.
+            if self._active_workers.get(cid) == generation:
+                self._active_workers.pop(cid, None)
+                self._pause_flags.pop(cid, None)
+            if self._tasks.get(cid) is asyncio.current_task():
+                self._tasks.pop(cid, None)
+
+    async def _scan_worker_body(
+        self,
+        channel_id: int,
+        resume: bool,
+        generation: Optional[int] = None,
+        bots: Optional[List[Client]] = None,
+    ):
+        cid = int(channel_id)
+        if generation is None:
+            generation = self._current_generation(cid) or self._new_generation(cid)
+        if bots is None:
+            bots = get_scan_clients()
         LOGGER.info(f"Scan worker starting for channel: {cid} (resume={resume}) with {len(bots)} active bot(s)...")
-        await MusicDB.update_channel(cid, {"scan_status": "scanning"})
+        await self._write_generation_safe(cid, generation, {"scan_status": "scanning"})
+        if not self._is_current_scan(cid, generation):
+            return
 
         channel_doc = await MusicDB.get_channel(cid)
         last_scanned_id = (channel_doc or {}).get("last_scanned_id", 0) if resume else 0
@@ -252,48 +681,227 @@ class ChannelScanManager:
         if not latest_id:
             latest_id = prev_latest_id or 5000
 
-        await MusicDB.update_channel(cid, {"latest_msg_id": latest_id})
+        # Do NOT persist latest_msg_id yet. The upward catch-up pass below may
+        # leave failed high ranges; the checkpoint must only advance as far as
+        # the highest range that was actually ingested.
 
         total_indexed = 0
         total_scanned = 0
         stats_lock = asyncio.Lock()
 
-        # Helper to process audio messages with bounded semaphore
+        # Failures are persisted in MongoDB so a later scan retries them after
+        # their backoff. The in-memory sets only avoid retrying the same bad
+        # message inside this process; MongoDB remains the source of truth.
+        failure_attempts: Dict[int, int] = self._scan_failure_attempts.setdefault(cid, {})
+        permanent_ids = await _get_permanent_scan_failure_ids(cid)
+        if not self._is_current_scan(cid, generation):
+            return
+        self._permanent_scan_failures.setdefault(cid, set()).update(permanent_ids)
+        # Skipped ids are never re-fetched for an in-band retry: this includes
+        # exhausted failures as well as transient ones deferred to a later scan.
+        deferred_failures: Set[int] = set(self._permanent_scan_failures.get(cid, set()))
+
+        async def _note_failure(mid: int) -> None:
+            """Persist one failed message, or give up after the bounded budget."""
+            mid = int(mid)
+            if mid in self._permanent_scan_failures.get(cid, set()):
+                return
+            attempts = failure_attempts.get(mid, 0) + 1
+            deferred_failures.add(mid)
+            if attempts >= MAX_SCAN_FAILURE_ATTEMPTS:
+                LOGGER.warning(
+                    f"Message {mid} in channel {cid} failed ingestion {attempts} times; "
+                    "marking it permanently failed and skipping all future retries."
+                )
+                failure_attempts.pop(mid, None)
+                self._permanent_scan_failures.setdefault(cid, set()).add(mid)
+                await _mark_scan_failure_permanent(cid, mid)
+                return
+            failure_attempts[mid] = attempts
+            await _record_scan_failure(cid, mid, attempts)
+
+        async def _note_success(mid: int) -> None:
+            """Forget a previously failed message once it was ingested."""
+            mid = int(mid)
+            if mid in self._permanent_scan_failures.get(cid, set()):
+                return
+            if mid not in failure_attempts:
+                return
+            failure_attempts.pop(mid, None)
+            await _clear_scan_failure(cid, mid)
+
+        # Helper to process audio messages with bounded semaphore. Returns the
+        # number of newly indexed tracks and the IDs that failed to ingest;
+        # callers decide whether to retry the slice or record a bad message.
         proc_sem = asyncio.Semaphore(16)
-        async def _process_batch_audio(audio_msgs):
+        async def _process_batch_audio(audio_msgs, skip_ids: Optional[Set[int]] = None):
             nonlocal total_indexed
+            candidates = [
+                m for m in audio_msgs
+                if getattr(m, "id", None) not in (skip_ids or set())
+            ]
+            if not candidates:
+                return 0, set()
             async def _proc(m):
                 async with proc_sem:
-                    return await process_audio_message(m)
-            results = await asyncio.gather(*[_proc(m) for m in audio_msgs], return_exceptions=True)
+                    return await process_audio_message(m, fetch_chunk=needs_initial_chunk(m))
+            results = await asyncio.gather(*[_proc(m) for m in candidates], return_exceptions=True)
+            for result in results:
+                if isinstance(result, asyncio.CancelledError):
+                    raise result
+            failed_ids = {
+                int(m.id) for m, result in zip(candidates, results)
+                if isinstance(result, Exception)
+            }
+            if failed_ids:
+                LOGGER.warning(
+                    f"Failed to ingest {len(failed_ids)}/{len(candidates)} audio message(s) "
+                    f"for channel {cid}; message id(s) {sorted(failed_ids)} will be retried "
+                    "with the slice before being skipped."
+                )
             new_count = sum(1 for r in results if isinstance(r, str))
             if new_count:
                 async with stats_lock:
                     total_indexed += new_count
-            return new_count
+            return new_count, failed_ids
 
         async def _fetch_batch(client: Client, batch_ids: list, bot_name: str, phase: str):
             """Fetch one slice with bounded retries (FloodWait keeps its wait).
 
             Returns (messages, ok). ``ok`` is False only after all attempts
-            failed, so callers never mark a failed slice as scanned.
+            failed, so callers never mark a failed slice as scanned. The client
+            is marked busy for the whole call so a deferred token reload cannot
+            stop it mid-scan; ``finally`` keeps the accounting balanced on
+            errors and cancellation.
             """
-            for attempt in range(1, MAX_FETCH_ATTEMPTS + 1):
-                try:
-                    return await client.get_messages(cid, batch_ids), True
-                except FloodWait as e:
-                    LOGGER.warning(
-                        f"Bot @{bot_name} FloodWait {e.value}s on {cid} during {phase}. Sleeping..."
+            workload_id = _scan_client_id(client)
+            fetch_owner = _scan_workload_owner(cid, generation)
+            if workload_id is not None:
+                clients_module.mark_client_busy(workload_id, owner=fetch_owner)
+            try:
+                for attempt in range(1, MAX_FETCH_ATTEMPTS + 1):
+                    try:
+                        return await client.get_messages(cid, batch_ids), True
+                    except FloodWait as e:
+                        LOGGER.warning(
+                            f"Bot @{bot_name} FloodWait {e.value}s on {cid} during {phase}. Sleeping..."
+                        )
+                        await asyncio.sleep(e.value)
+                    except Exception as e:
+                        LOGGER.error(
+                            f"Bot @{bot_name} {phase} fetch failed for "
+                            f"{batch_ids[0]}-{batch_ids[-1]} (attempt {attempt}/{MAX_FETCH_ATTEMPTS}): {e}"
+                        )
+                return [], False
+            finally:
+                if workload_id is not None:
+                    clients_module.mark_client_idle(workload_id, owner=fetch_owner)
+
+        # 0. Retry persisted transient failures before moving any watermark.
+        # These IDs already sit below the checkpoint (or in an earlier catch-up
+        # range), so restoring them must never gate the older contiguous slices.
+        due_failures = await _get_due_scan_failures(cid)
+        if not self._is_current_scan(cid, generation):
+            return
+        due_failure_ids: List[int] = []
+        for mid, persisted_attempts in due_failures:
+            # The persisted count is the budget across process restarts. Never
+            # reset it to zero just because this process has not seen the id.
+            failure_attempts[mid] = max(failure_attempts.get(mid, 0), persisted_attempts)
+            due_failure_ids.append(mid)
+
+        async def _fetch_due_chunk(
+            client: Client,
+            ids: List[int],
+            bot_name: str,
+            unresolved: Set[int],
+            depth: int = 0,
+        ) -> List[Any]:
+            """Fetch due ids, subdividing a hard batch failure.
+
+            A single malformed id can make ``get_messages`` fail for every id in
+            the batch. Halving failed chunks (up to a bounded depth) isolates
+            that id so the healthy records can still be retried and cleared.
+            """
+            messages, ok = await _fetch_batch(client, ids, bot_name, "deferred retry")
+            if ok:
+                return list(messages) if isinstance(messages, list) else [messages]
+            if len(ids) == 1 or depth >= MAX_FETCH_SPLIT_DEPTH:
+                unresolved.update(ids)
+                return []
+            middle = len(ids) // 2
+            left = await _fetch_due_chunk(
+                client, ids[:middle], bot_name, unresolved, depth + 1
+            )
+            right = await _fetch_due_chunk(
+                client, ids[middle:], bot_name, unresolved, depth + 1
+            )
+            return left + right
+
+        async def _retry_due_failures() -> None:
+            if not due_failure_ids:
+                return
+            for offset in range(0, len(due_failure_ids), SCAN_BATCH_SIZE):
+                if not self._is_current_scan(cid, generation):
+                    return
+                unresolved = set(due_failure_ids[offset:offset + SCAN_BATCH_SIZE])
+                messages: List[Any] = []
+                for b_idx, client in enumerate(bots):
+                    b_name = getattr(getattr(client, "me", None), "username", f"bot_{b_idx}")
+                    chunk_unresolved: Set[int] = set()
+                    fetched = await _fetch_due_chunk(
+                        client, sorted(unresolved), b_name, chunk_unresolved
                     )
-                    await asyncio.sleep(e.value)
-                except Exception as e:
-                    LOGGER.error(
-                        f"Bot @{bot_name} {phase} fetch failed for "
-                        f"{batch_ids[0]}-{batch_ids[-1]} (attempt {attempt}/{MAX_FETCH_ATTEMPTS}): {e}"
-                    )
-            return [], False
+                    if not self._is_current_scan(cid, generation):
+                        return
+                    messages.extend(fetched)
+                    unresolved = chunk_unresolved
+                    if not unresolved:
+                        break
+                if not messages:
+                    # Leave failed records untouched: they stay due for the
+                    # next scan instead of being mistaken for healthy slices.
+                    continue
+                if not isinstance(messages, list):
+                    messages = [messages]
+                audio_msgs = [
+                    m for m in messages
+                    if m and not m.empty and (getattr(m, "audio", None) or getattr(m, "document", None))
+                ]
+                # A message that is gone (empty placeholder) or no longer audio
+                # needs no retry: clear its persisted failure record.
+                returned_ids = {int(m.id) for m in messages if m and getattr(m, "id", None)}
+                empty_ids = {
+                    int(m.id) for m in messages
+                    if m and getattr(m, "empty", False) and getattr(m, "id", None)
+                }
+                non_audio_ids = (returned_ids | empty_ids) - {int(m.id) for m in audio_msgs}
+                for mid in sorted(non_audio_ids):
+                    if mid in failure_attempts:
+                        await _note_success(mid)
+                if not audio_msgs:
+                    continue
+                _, bad_ids = await _process_batch_audio(audio_msgs, skip_ids=deferred_failures)
+                if not self._is_current_scan(cid, generation):
+                    return
+                # Only messages actually attempted count as successes; skipped
+                # (deferred) IDs must keep their persisted failure record.
+                processed_ids = {
+                    int(m.id) for m in audio_msgs if int(m.id) not in deferred_failures
+                }
+                succeeded_ids = processed_ids - bad_ids
+                for mid in sorted(succeeded_ids):
+                    if mid in failure_attempts:
+                        await _note_success(mid)
+                for mid in sorted(bad_ids):
+                    await _note_failure(mid)
+                if not self._is_current_scan(cid, generation):
+                    return
+
+        await _retry_due_failures()
 
         # 1. Upward catch-up pass across all bots: if new messages arrived since previous latest_msg_id
+        safe_latest_id = latest_id
         if resume and prev_latest_id > 0 and latest_id > prev_latest_id:
             LOGGER.info(f"Multi-bot catch-up scan for channel {cid}: scanning new messages {prev_latest_id + 1} to {latest_id}")
             up_current = prev_latest_id + 1
@@ -307,8 +915,14 @@ class ChannelScanManager:
                 while not self._stop_flags.get(cid, False):
                     if cid in self._pause_flags:
                         await self._pause_flags[cid].wait()
+                    # A wake can be caused by a cancel or a newer scan taking
+                    # over. Recheck before taking any new work.
+                    if self._stop_flags.get(cid, False) or not self._is_current_scan(cid, generation):
+                        break
 
                     async with up_lock:
+                        if self._stop_flags.get(cid, False) or not self._is_current_scan(cid, generation):
+                            break
                         retry_candidates = [
                             lower for lower, attempts in up_failed.items()
                             if lower not in up_retrying and attempts < MAX_FETCH_ATTEMPTS
@@ -327,30 +941,84 @@ class ChannelScanManager:
 
                     msgs, ok = await _fetch_batch(client, batch_ids, b_name, "catch-up")
 
-                    async with up_lock:
-                        up_retrying.discard(lower)
-                        if ok:
-                            up_failed.pop(lower, None)
-                        else:
-                            up_failed[lower] = up_failed.get(lower, 0) + 1
-
                     if not isinstance(msgs, list):
                         msgs = [msgs]
                     audio_msgs = [
                         m for m in msgs
                         if m and not m.empty and (getattr(m, "audio", None) or getattr(m, "document", None))
                     ]
+                    # Ingest failures are retried with the slice; after the
+                    # retry budget the offending message is recorded in MongoDB
+                    # and skipped here so healthy messages in this and later
+                    # slices still advance the checkpoint. A later scan retries
+                    # it once its backoff expires. Whole-slice fetch failures
+                    # are never skipped and keep their range above the
+                    # checkpoint.
+                    bad_ids: Set[int] = set()
                     if audio_msgs:
-                        await _process_batch_audio(audio_msgs)
+                        _, bad_ids = await _process_batch_audio(audio_msgs, skip_ids=deferred_failures)
+
+                    newly_failed: Set[int] = set()
+                    async with up_lock:
+                        up_retrying.discard(lower)
+                        attempts = up_failed.get(lower, 0) + 1
+                        if not ok:
+                            up_failed[lower] = attempts
+                        elif bad_ids and attempts < MAX_FETCH_ATTEMPTS:
+                            up_failed[lower] = attempts
+                        else:
+                            if bad_ids:
+                                newly_failed.update(bad_ids)
+                                LOGGER.warning(
+                                    f"Catch-up range {lower}-{end} for {cid} has failing "
+                                    f"audio message id(s) {sorted(bad_ids)}; persisting them "
+                                    "for a later retry and advancing the checkpoint."
+                                )
+                            up_failed.pop(lower, None)
+
+                    # Skipped (deferred) IDs must not clear their record.
+                    processed_ids = {
+                        int(m.id) for m in audio_msgs if int(m.id) not in deferred_failures
+                    }
+                    succeeded_ids = processed_ids - bad_ids
+                    for mid in sorted(succeeded_ids):
+                        if mid in failure_attempts:
+                            await _note_success(mid)
+                    # A gone message no longer needs a retry, even when the
+                    # placeholder arrived outside the deferred-retry phase.
+                    for m in msgs:
+                        if m and getattr(m, "empty", False) and getattr(m, "id", None):
+                            mid = int(m.id)
+                            if mid in failure_attempts:
+                                await _note_success(mid)
+                    for mid in sorted(newly_failed):
+                        await _note_failure(mid)
 
                     async with stats_lock:
                         total_scanned += len(batch_ids)
 
+                    if not self._is_current_scan(cid, generation):
+                        break
                     await asyncio.sleep(0.02)
 
-            await asyncio.gather(*[_up_worker(idx, client) for idx, client in enumerate(bots)])
+            await self._await_scan_tasks(
+                [asyncio.create_task(_up_worker(idx, client))
+                 for idx, client in enumerate(bots)]
+            )
             if up_failed:
                 LOGGER.warning(f"Catch-up scan for {cid} left unretried ranges: {sorted(up_failed)}")
+                # Persist only up to the message just below the lowest failed
+                # range, so the next resume starts again at that range.
+                failed_lower = min(up_failed)
+                safe_latest_id = max(prev_latest_id, min(latest_id, failed_lower - 1))
+
+        # Persist the catch-up watermark only after the whole catch-up range
+        # (up to safe_latest_id) has been fetched and ingested successfully.
+        await self._write_generation_safe(
+            cid, generation, {"latest_msg_id": safe_latest_id}
+        )
+        if not self._is_current_scan(cid, generation):
+            return
 
         # 2. Downward main scan pass across all bots
         start_id = last_scanned_id if (last_scanned_id and last_scanned_id > 0) else latest_id
@@ -360,6 +1028,9 @@ class ChannelScanManager:
         completed_slices: Set[int] = set()
         failed_slices: Dict[int, int] = {}   # slice lower bound -> failed attempts
         retrying_slices: Set[int] = set()    # slices currently being retried
+        # The first slice ends at start_id itself; every later slice ends one
+        # ID below the previous slice's lower bound.
+        watermark_advanced = False
         empty_streak = 0
         slice_lock = asyncio.Lock()
         last_persisted_scanned = 0
@@ -378,14 +1049,20 @@ class ChannelScanManager:
 
         async def _down_worker(b_idx: int, client: Client):
             nonlocal next_id, lowest_scanned_id, contiguous_lowest_id, empty_streak
-            nonlocal total_scanned, last_persisted_scanned
+            nonlocal total_scanned, last_persisted_scanned, watermark_advanced
             b_name = getattr(getattr(client, "me", None), "username", f"bot_{b_idx}")
 
             while not self._stop_flags.get(cid, False):
                 if cid in self._pause_flags:
                     await self._pause_flags[cid].wait()
+                # The pause event is also set by cancel/generation changes;
+                # never take a new slice for a superseded scan.
+                if self._stop_flags.get(cid, False) or not self._is_current_scan(cid, generation):
+                    break
 
                 async with slice_lock:
+                    if self._stop_flags.get(cid, False) or not self._is_current_scan(cid, generation):
+                        break
                     retry_candidates = [
                         lower for lower, attempts in failed_slices.items()
                         if lower not in retrying_slices and attempts < MAX_FETCH_ATTEMPTS
@@ -408,21 +1085,6 @@ class ChannelScanManager:
 
                 messages, ok = await _fetch_batch(client, batch_ids, b_name, "downward scan")
 
-                async with slice_lock:
-                    retrying_slices.discard(lower)
-                    if ok:
-                        completed_slices.add(lower)
-                        failed_slices.pop(lower, None)
-                        # Advance contiguous low-watermark only across successful slices
-                        while contiguous_lowest_id > 1:
-                            cand_lower = max(1, contiguous_lowest_id - SCAN_BATCH_SIZE + 1)
-                            if cand_lower in completed_slices:
-                                contiguous_lowest_id = cand_lower
-                            else:
-                                break
-                    else:
-                        failed_slices[lower] = failed_slices.get(lower, 0) + 1
-
                 if not isinstance(messages, list):
                     messages = [messages]
                 valid_messages = [m for m in messages if m and not m.empty]
@@ -431,8 +1093,69 @@ class ChannelScanManager:
                     m for m in valid_messages
                     if getattr(m, "audio", None) or getattr(m, "document", None)
                 ]
+                # Ingest failures are retried with the slice first. After the
+                # retry budget the offending message is persisted with a
+                # backoff and skipped here, so one bad audio cannot keep the
+                # checkpoint above healthy older slices. Fetch failures stay
+                # fully retryable.
+                bad_ids: Set[int] = set()
                 if audio_msgs:
-                    await _process_batch_audio(audio_msgs)
+                    _, bad_ids = await _process_batch_audio(audio_msgs, skip_ids=deferred_failures)
+
+                newly_failed: Set[int] = set()
+                async with slice_lock:
+                    retrying_slices.discard(lower)
+                    attempts = failed_slices.get(lower, 0) + 1
+                    if not ok:
+                        # A fetch failure says nothing about any single
+                        # message: retry the whole slice, never skip it.
+                        failed_slices[lower] = attempts
+                    elif bad_ids and attempts < MAX_FETCH_ATTEMPTS:
+                        failed_slices[lower] = attempts
+                    else:
+                        if bad_ids:
+                            newly_failed.update(bad_ids)
+                            LOGGER.warning(
+                                f"Range {lower}-{upper} for {cid} has failing audio message "
+                                f"id(s) {sorted(bad_ids)}; persisting them for a later retry "
+                                "and advancing the checkpoint past this range."
+                            )
+                        completed_slices.add(lower)
+                        failed_slices.pop(lower, None)
+                        # Slices cover [upper - SCAN_BATCH_SIZE + 1, upper].
+                        # The first slice ends at start_id, but every later
+                        # slice ends one ID below the previous lower bound,
+                        # so the expected lower is W - SCAN_BATCH_SIZE after
+                        # the first advance (not W - SCAN_BATCH_SIZE + 1).
+                        while contiguous_lowest_id > 1:
+                            step_back = 1 if watermark_advanced else 0
+                            cand_lower = max(
+                                1, contiguous_lowest_id - SCAN_BATCH_SIZE + 1 - step_back
+                            )
+                            if cand_lower in completed_slices:
+                                contiguous_lowest_id = cand_lower
+                                watermark_advanced = True
+                            else:
+                                break
+
+                # Only messages actually attempted count as successes; skipped
+                # (deferred) IDs must keep their persisted failure record.
+                processed_ids = {
+                    int(m.id) for m in audio_msgs if int(m.id) not in deferred_failures
+                }
+                succeeded_ids = processed_ids - bad_ids
+                for mid in sorted(succeeded_ids):
+                    if mid in failure_attempts:
+                        await _note_success(mid)
+                # Empty placeholders mean the failed message is gone: stop
+                # retrying it instead of leaving the record permanently due.
+                for m in messages:
+                    if m and getattr(m, "empty", False) and getattr(m, "id", None):
+                        mid = int(m.id)
+                        if mid in failure_attempts:
+                            await _note_success(mid)
+                for mid in sorted(newly_failed):
+                    await _note_failure(mid)
 
                 # Keep the critical sections short: no audio processing and no
                 # MongoDB writes while holding stats_lock.
@@ -446,14 +1169,15 @@ class ChannelScanManager:
 
                     pct = round(((latest_id - lowest_scanned_id) / max(1, latest_id)) * 100, 1)
                     clamped_pct = min(100.0, max(0.0, pct))
-                    self._update_progress(
-                        cid,
-                        current_id=lowest_scanned_id,
-                        percent=clamped_pct,
-                        tracks_indexed=total_indexed,
-                        scanned_count=total_scanned,
-                        active_bots=len(bots),
-                    )
+                    if self._is_current_scan(cid, generation):
+                        self._update_progress(
+                            cid,
+                            current_id=lowest_scanned_id,
+                            percent=clamped_pct,
+                            tracks_indexed=total_indexed,
+                            scanned_count=total_scanned,
+                            active_bots=len(bots),
+                        )
                     should_persist = (
                         total_scanned - last_persisted_scanned >= 1000
                         or lowest_scanned_id <= 1
@@ -464,11 +1188,14 @@ class ChannelScanManager:
 
                 # Periodically persist checkpoint to MongoDB (outside the lock)
                 if should_persist:
-                    await MusicDB.update_channel(cid, {
+                    await self._write_generation_safe(cid, generation, {
                         "last_scanned_id": checkpoint_id,
                         "scan_percent": clamped_pct,
                     })
-
+                # A cancel/resume can arrive while the checkpoint write is in
+                # flight; do not continue scanning under a stale generation.
+                if not self._is_current_scan(cid, generation):
+                    break
                 # Yield cooperatively
                 await asyncio.sleep(0.02)
 
@@ -481,39 +1208,61 @@ class ChannelScanManager:
                 asyncio.create_task(_down_worker(idx, client))
                 for idx, client in enumerate(bots)
             ]
-            await asyncio.gather(*worker_tasks)
+            # Any worker error cancels its siblings and is surfaced once; a
+            # CancelledError keeps its special semantics in the handler below.
+            await self._await_scan_tasks(worker_tasks)
 
+            if not self._is_current_scan(cid, generation):
+                return
             # Finished
             status = "completed" if lowest_scanned_id <= 1 else "stopped"
             self._update_progress(cid, status=status)
             progress = self._progress.get(cid, {})
             final_pct = 100.0 if lowest_scanned_id <= 1 else progress.get("percent", 0.0)
+            if not self._is_current_scan(cid, generation):
+                return
             # Let earlier pause/resume/cancel writes finish first so the final
             # status cannot be overwritten by a stale fire-and-forget task.
             await self._flush_channel_updates(cid)
-            await MusicDB.update_channel(cid, {
+            if not self._is_current_scan(cid, generation):
+                return
+            await self._write_generation_safe(cid, generation, {
                 "scan_status": status,
                 "last_scanned_id": lowest_scanned_id,
                 "scan_percent": final_pct,
             })
+            if not self._is_current_scan(cid, generation):
+                return
             LOGGER.info(f"Multi-bot scan finished for channel {cid}! Status: {status}. Total newly indexed: {total_indexed}, Total inspected: {total_scanned}")
 
         except asyncio.CancelledError:
             LOGGER.info(f"Multi-bot scan task cancelled for channel {cid}.")
-            self._update_progress(cid, status="cancelled")
-            try:
-                await self._flush_channel_updates(cid)
-                await MusicDB.update_channel(cid, {"scan_status": "cancelled", "last_scanned_id": lowest_scanned_id})
-            except Exception as e:
-                LOGGER.warning(f"Could not persist cancellation for channel {cid}: {e}")
+            if self._is_current_scan(cid, generation):
+                self._update_progress(cid, status="cancelled")
+                try:
+                    await self._flush_channel_updates(cid)
+                    if not self._is_current_scan(cid, generation):
+                        return
+                    await self._write_generation_safe(
+                        cid, generation,
+                        {"scan_status": "cancelled", "last_scanned_id": lowest_scanned_id},
+                    )
+                except Exception as e:
+                    LOGGER.warning(f"Could not persist cancellation for channel {cid}: {e}")
         except Exception as e:
             LOGGER.error(f"Unhandled error in multi-bot scan worker for {cid}: {e}", exc_info=True)
-            self._update_progress(cid, status="error")
-            try:
-                await self._flush_channel_updates(cid)
-                await MusicDB.update_channel(cid, {"scan_status": "error", "last_scanned_id": lowest_scanned_id})
-            except Exception as db_exc:
-                LOGGER.warning(f"Could not persist error status for channel {cid}: {db_exc}")
+            if self._is_current_scan(cid, generation):
+                self._update_progress(cid, status="error")
+                try:
+                    await self._flush_channel_updates(cid)
+                    if not self._is_current_scan(cid, generation):
+                        return
+                    await self._write_generation_safe(
+                        cid, generation,
+                        {"scan_status": "error", "last_scanned_id": lowest_scanned_id},
+                    )
+                except Exception as db_exc:
+                    LOGGER.warning(f"Could not persist error status for channel {cid}: {db_exc}")
         finally:
             # A cancelled worker must not remove a newer scan's task entry.
             if self._tasks.get(cid) is asyncio.current_task():
@@ -540,6 +1289,6 @@ def register_channel_listeners():
         chat_id = int(chat.id)
         active_ids = await get_active_channel_ids()
         if chat_id in active_ids:
-            await process_audio_message(message)
+            await process_audio_message(message, fetch_chunk=needs_initial_chunk(message))
 
     LOGGER.info("Dynamic channel live listener registered.")
