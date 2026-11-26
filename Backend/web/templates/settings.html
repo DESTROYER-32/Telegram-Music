@@ -23,6 +23,8 @@
     </div>
   </div>
 
+  <div id="settings-status" role="alert" aria-live="polite" class="admin-status hidden px-4 py-2.5 rounded-xl border border-rose-500/30 bg-rose-500/10 text-xs text-rose-300"></div>
+
   <!-- Monitored Channels & Sources -->
   <div class="admin-panel glass-panel p-6 bg-zinc-900/40 space-y-4">
     <div class="admin-toolbar flex flex-wrap items-center justify-between gap-3">
@@ -217,11 +219,28 @@ function channelStatusError(data) {
   return null;
 }
 
+function showSettingsError(message) {
+  const el = document.getElementById("settings-status");
+  if (!el) {
+    alert(message);
+    return;
+  }
+  el.textContent = message;
+  el.classList.remove("hidden");
+}
+
 async function loadChannels() {
   const container = document.getElementById("channels-list");
   try {
     const res = await fetch("/api/channels");
+    if (!res.ok) {
+      showSettingsError(await responseErrorMessage(res, "Could not load channels."));
+      return;
+    }
     const channels = await res.json();
+    if (!Array.isArray(channels)) {
+      throw new Error("Unexpected response while loading channels.");
+    }
     if (!channels.length) {
       container.innerHTML = `<div class="p-6 text-center text-xs text-zinc-500">No channels added yet. Click 'Add Channel' above.</div>`;
       return;
@@ -258,7 +277,7 @@ async function loadChannels() {
 
             <div class="admin-mobile-actions flex flex-wrap items-center gap-2">
               <span class="admin-chip text-[10px] font-mono px-2 py-0.5 rounded-full whitespace-nowrap ${badgeColor}">
-                ${status.toUpperCase()}
+                ${escapeHtml(String(status).toUpperCase())}
               </span>
               <span class="admin-chip text-[10px] font-mono text-zinc-400 bg-zinc-900 px-2 py-0.5 rounded whitespace-nowrap">
                 ${Number.isFinite(trackTotal) ? trackTotal : 0} tracks
@@ -305,7 +324,7 @@ async function loadChannels() {
       `;
     }).join("");
   } catch (e) {
-    container.innerHTML = `<div class="p-4 text-xs text-red-400">Error loading channels: ${e}</div>`;
+    showSettingsError(e && e.message ? e.message : "Could not load channels.");
   }
 }
 
@@ -314,14 +333,21 @@ async function loadClients() {
   const badge = document.getElementById("pool-count-badge");
   try {
     const res = await fetch("/api/clients");
+    if (!res.ok) {
+      showSettingsError(await responseErrorMessage(res, "Could not load client status."));
+      return;
+    }
     const clients = await res.json();
+    if (!Array.isArray(clients)) {
+      throw new Error("Unexpected response while loading client status.");
+    }
     if (badge) badge.textContent = `${clients.length} Bot${clients.length === 1 ? '' : 's'} Active`;
 
     container.innerHTML = clients.map(c => `
       <div class="admin-mobile-card p-3.5 rounded-xl bg-zinc-950 border border-zinc-800 space-y-2">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <span class="admin-chip text-[10px] font-mono uppercase px-2 py-0.5 rounded whitespace-nowrap ${c.is_primary ? 'bg-purple-600/20 text-purple-300 border border-purple-500/30' : 'bg-zinc-800 text-zinc-300'}">
-            ${c.is_primary ? 'Primary Bot' : 'Helper #' + c.client_index}
+            ${c.is_primary ? 'Primary Bot' : 'Helper #' + escapeHtml(String(c.client_index ?? ''))}
           </span>
           <span class="admin-chip flex items-center space-x-1 text-[10px] ${c.is_connected ? 'text-emerald-400' : 'text-zinc-500'}">
             <span class="w-1.5 h-1.5 rounded-full shrink-0 ${c.is_connected ? 'bg-emerald-400 animate-ping' : 'bg-zinc-600'}"></span>
@@ -330,13 +356,13 @@ async function loadClients() {
         </div>
         <div class="text-xs font-semibold text-white break-all">${escapeHtml(c.username)}</div>
         <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-400 font-mono">
-          <span>DC: <b class="text-zinc-200">${c.dc_id || 'Unknown'}</b></span>
-          <span>Load: <b class="text-purple-300">${c.workload} reqs</b></span>
+          <span>DC: <b class="text-zinc-200">${escapeHtml(String(c.dc_id || 'Unknown'))}</b></span>
+          <span>Load: <b class="text-purple-300">${escapeHtml(String(c.workload ?? 0))} reqs</b></span>
         </div>
       </div>
     `).join("");
   } catch (e) {
-    container.innerHTML = `<div class="text-xs text-red-400">Failed to load client status.</div>`;
+    showSettingsError(e && e.message ? e.message : "Could not load client status.");
   }
 }
 
@@ -358,6 +384,10 @@ document.addEventListener('tgmusic-quality-change', (event) => {
 async function loadSettings() {
   try {
     const res = await fetch("/api/settings");
+    if (!res.ok) {
+      showSettingsError(await responseErrorMessage(res, "Could not load settings."));
+      return;
+    }
     const s = await res.json();
     if (s.subsonic_user) document.getElementById("setting-subsonic-user").value = s.subsonic_user;
     if (s.subsonic_pass) document.getElementById("setting-subsonic-pass").value = s.subsonic_pass;
@@ -365,7 +395,7 @@ async function loadSettings() {
     if (s.streaming_chunk_size_kb) document.getElementById("setting-chunk-size").value = s.streaming_chunk_size_kb;
     if (s.multi_tokens) document.getElementById("multi-tokens-input").value = s.multi_tokens.join("\n");
   } catch (e) {
-    console.error("Failed to load settings:", e);
+    showSettingsError(e && e.message ? e.message : "Could not load settings.");
   }
 }
 
@@ -543,6 +573,9 @@ function pollScanStatus() {
   scanStatusTimer = setInterval(async () => {
     try {
       const res = await fetch("/api/channels/scan_status");
+      if (!res.ok) {
+        return;
+      }
       const statusMap = await res.json();
       const hasActive = Object.values(statusMap).some(s => s.status === "scanning");
       if (hasActive) {

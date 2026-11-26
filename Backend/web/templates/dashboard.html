@@ -953,7 +953,7 @@ async function loadDashboardChannels() {
       else if (status === "completed") badgeColor = "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40";
       else if (status === "floodwait") badgeColor = "bg-rose-500/20 text-rose-300 border border-rose-500/40";
 
-      const usernameDisplay = ch.username ? `<a href="https://t.me/${ch.username}" target="_blank" class="text-purple-400 hover:underline">@${escapeHtml(ch.username)}</a>` : '';
+      const usernameDisplay = ch.username ? `<a href="https://t.me/${encodeURIComponent(ch.username)}" target="_blank" rel="noopener noreferrer" class="text-purple-400 hover:underline">@${escapeHtml(ch.username)}</a>` : '';
 
       return `
         <div class="admin-panel admin-mobile-card glass-panel p-4 bg-zinc-950/60 border border-zinc-800/80 rounded-xl min-w-0">
@@ -969,7 +969,7 @@ async function loadDashboardChannels() {
 
               <div class="flex flex-wrap items-center gap-2">
                 <span class="admin-chip text-[10px] font-mono px-2 py-0.5 rounded-full ${badgeColor}">
-                  ${status.toUpperCase()}
+                  ${escapeHtml(String(status).toUpperCase())}
                 </span>
                 <span class="admin-chip text-[10px] font-mono text-zinc-400 bg-zinc-900 px-2 py-0.5 rounded border border-zinc-800">
                   ${Number.isFinite(trackTotal) ? trackTotal : 0} tracks
