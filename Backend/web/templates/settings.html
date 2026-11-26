@@ -1,21 +1,22 @@
 {% extends "base.html" %}
+{% block body_class %}admin-page{% endblock %}
 
 {% block title %}Settings & Library Sources - Telegram Music Server{% endblock %}
 
 {% block content %}
-<div class="max-w-5xl mx-auto px-4 lg:px-8 py-8 space-y-8">
+<div class="admin-container max-w-5xl mx-auto px-4 lg:px-8 py-8 space-y-8">
 
   <!-- Header -->
-  <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 pb-4 border-b border-zinc-800">
-    <div>
+  <div class="admin-header flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 pb-4 border-b border-zinc-800">
+    <div class="min-w-0">
       <h1 class="text-2xl font-bold tracking-tight text-white flex items-center space-x-3">
         <span>Settings & Library Sources</span>
       </h1>
-      <p class="text-xs text-zinc-400 mt-1">Manage Telegram music channels, multi-bot streaming workers, and OpenSubsonic settings.</p>
+      <p class="text-xs text-zinc-400 mt-1 leading-relaxed break-words">Manage Telegram music channels, multi-bot streaming workers, and OpenSubsonic settings.</p>
     </div>
 
-    <div class="flex items-center space-x-3">
-      <button onclick="openAddChannelModal()" class="btn-primary px-4 py-2 text-xs">
+    <div class="admin-actions admin-toolbar flex flex-wrap items-center gap-2 sm:gap-3">
+      <button onclick="openAddChannelModal()" class="admin-btn btn-primary px-4 py-2.5 text-xs">
         <i class="fa-solid fa-plus text-[10px]"></i>
         <span>Add Channel</span>
       </button>
@@ -23,46 +24,46 @@
   </div>
 
   <!-- Monitored Channels & Sources -->
-  <div class="glass-panel p-6 bg-zinc-900/40 space-y-4">
-    <div class="flex items-center justify-between">
-      <div>
+  <div class="admin-panel glass-panel p-6 bg-zinc-900/40 space-y-4">
+    <div class="admin-toolbar flex flex-wrap items-center justify-between gap-3">
+      <div class="min-w-0">
         <h2 class="text-sm font-bold text-white uppercase tracking-wider text-purple-400">Monitored Telegram Channels</h2>
-        <p class="text-xs text-zinc-400 mt-0.5">Channels monitored for live incoming FLAC/MP3 files and background library indexing.</p>
+        <p class="text-xs text-zinc-400 mt-0.5 leading-relaxed break-words">Channels monitored for live incoming FLAC/MP3 files and background library indexing.</p>
       </div>
-      <button onclick="loadChannels()" class="text-zinc-400 hover:text-white transition text-xs" title="Refresh channels">
+      <button onclick="loadChannels()" class="admin-icon-btn p-2.5 text-zinc-400 hover:text-white transition text-xs shrink-0" title="Refresh channels">
         <i class="fa-solid fa-rotate"></i>
       </button>
     </div>
 
-    <div id="channels-list" class="space-y-3 pt-2">
+    <div id="channels-list" class="admin-grid-cards grid grid-cols-1 md:grid-cols-2 gap-3 pt-2">
       <div class="p-8 text-center text-xs text-zinc-500">Loading channels...</div>
     </div>
   </div>
 
   <!-- Multi-Bot Streaming Worker Pool -->
-  <div class="glass-panel p-6 bg-zinc-900/40 space-y-4">
-    <div class="flex items-center justify-between">
-      <div>
+  <div class="admin-panel glass-panel p-6 bg-zinc-900/40 space-y-4">
+    <div class="admin-toolbar flex flex-wrap items-center justify-between gap-3">
+      <div class="min-w-0">
         <h2 class="text-sm font-bold text-white uppercase tracking-wider text-purple-400">Multi-Bot Streaming Worker Pool</h2>
-        <p class="text-xs text-zinc-400 mt-0.5">Distribute audio streaming chunks across multiple bot tokens to bypass single-bot limits and boost FLAC download speeds.</p>
+        <p class="text-xs text-zinc-400 mt-0.5 leading-relaxed break-words">Distribute audio streaming chunks across multiple bot tokens to bypass single-bot limits and boost FLAC download speeds.</p>
       </div>
-      <span id="pool-count-badge" class="text-xs font-mono px-2.5 py-1 rounded-full bg-purple-500/20 text-purple-300 border border-purple-500/30">1 Bot Active</span>
+      <span id="pool-count-badge" class="admin-chip text-xs font-mono px-2.5 py-1 rounded-full bg-purple-500/20 text-purple-300 border border-purple-500/30 whitespace-nowrap shrink-0">1 Bot Active</span>
     </div>
 
     <!-- Active Client Cards -->
-    <div id="clients-container" class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3 pt-1">
+    <div id="clients-container" class="admin-grid-cards grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3 pt-1">
       <div class="p-4 rounded-xl bg-zinc-950 border border-zinc-800 animate-pulse text-xs text-zinc-500">Loading clients...</div>
     </div>
 
     <!-- Secondary Tokens Configuration -->
     <div class="pt-4 border-t border-zinc-800/80 space-y-3">
-      <label class="label-caps block">Auxiliary Helper Bot Tokens (One per line)</label>
+      <label for="multi-tokens-input" class="label-caps block leading-snug break-words">Auxiliary Helper Bot Tokens (One per line)</label>
       <textarea id="multi-tokens-input" rows="3" placeholder="7123456789:AAHxxxxxxxxxxxxxxxxxxxxxx&#10;7987654321:AAHyyyyyyyyyyyyyyyyyyyyyy"
-                class="field p-3 text-xs font-mono resize-none"></textarea>
-      <p class="text-[11px] text-zinc-500">Create secondary bots via @BotFather and paste their tokens above. They will automatically be pooled to parallelize chunk streaming.</p>
+                class="admin-field field w-full p-3 text-xs font-mono resize-none break-all"></textarea>
+      <p class="text-[11px] text-zinc-500 leading-relaxed break-words">Create secondary bots via @BotFather and paste their tokens above. They will automatically be pooled to parallelize chunk streaming.</p>
 
-      <div class="flex justify-end pt-1">
-        <button onclick="saveBotPool()" class="btn-primary px-4 py-2 text-xs">
+      <div class="admin-actions admin-toolbar flex flex-wrap justify-end gap-2 pt-1">
+        <button onclick="saveBotPool()" class="admin-btn btn-primary px-4 py-2.5 text-xs">
           <i class="fa-solid fa-bolt text-[10px]"></i>
           <span>Save & Sync Worker Pool</span>
         </button>
@@ -71,32 +72,32 @@
   </div>
 
   <!-- OpenSubsonic API & Core Server Config -->
-  <div class="glass-panel p-6 bg-zinc-900/40 space-y-5">
-    <div>
+  <div class="admin-panel glass-panel p-6 bg-zinc-900/40 space-y-5">
+    <div class="min-w-0">
       <h2 class="text-sm font-bold text-white uppercase tracking-wider text-purple-400">OpenSubsonic & Audio Streamer Settings</h2>
-      <p class="text-xs text-zinc-400 mt-0.5">Credentials and buffer configurations for client apps (Symfonium, Feishin, Amperfy).</p>
+      <p class="text-xs text-zinc-400 mt-0.5 leading-relaxed break-words">Credentials and buffer configurations for client apps (Symfonium, Feishin, Amperfy).</p>
     </div>
 
     <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs font-mono">
-      <div>
-        <label class="label-caps block mb-1.5">Subsonic Username</label>
-        <input type="text" id="setting-subsonic-user" class="field px-3.5 py-2 text-xs" value="admin">
+      <div class="min-w-0">
+        <label for="setting-subsonic-user" class="label-caps block mb-1.5 leading-snug break-words">Subsonic Username</label>
+        <input type="text" id="setting-subsonic-user" class="admin-field field w-full px-3.5 py-2.5 text-xs" value="admin">
       </div>
 
-      <div>
-        <label class="label-caps block mb-1.5">Subsonic Password</label>
-        <input type="password" id="setting-subsonic-pass" class="field px-3.5 py-2 text-xs" placeholder="Leave blank to keep current">
-        <p class="text-[10px] text-zinc-500 mt-1">For personal accounts, use <a href="/profile#security" class="text-purple-300 hover:text-purple-200">Profile → Security</a> instead.</p>
+      <div class="min-w-0">
+        <label for="setting-subsonic-pass" class="label-caps block mb-1.5 leading-snug break-words">Subsonic Password</label>
+        <input type="password" id="setting-subsonic-pass" class="admin-field field w-full px-3.5 py-2.5 text-xs" placeholder="Leave blank to keep current">
+        <p class="text-[10px] text-zinc-500 mt-1 leading-relaxed break-words">For personal accounts, use <a href="/profile#security" class="text-purple-300 hover:text-purple-200">Profile → Security</a> instead.</p>
       </div>
 
-      <div>
-        <label class="label-caps block mb-1.5">Public Server URL</label>
-        <input type="text" id="setting-base-url" class="field px-3.5 py-2 text-xs" placeholder="https://music.example.com">
+      <div class="min-w-0">
+        <label for="setting-base-url" class="label-caps block mb-1.5 leading-snug break-words">Public Server URL</label>
+        <input type="text" id="setting-base-url" class="admin-field field w-full px-3.5 py-2.5 text-xs break-all" placeholder="https://music.example.com">
       </div>
 
-      <div>
-        <label class="label-caps block mb-1.5">Streaming Chunk Size (KB)</label>
-        <select id="setting-chunk-size" class="field px-3.5 py-2 text-xs">
+      <div class="min-w-0">
+        <label for="setting-chunk-size" class="label-caps block mb-1.5 leading-snug break-words">Streaming Chunk Size (KB)</label>
+        <select id="setting-chunk-size" class="admin-field field w-full px-3.5 py-2.5 text-xs">
           <option value="256">256 KB (Fastest seek start)</option>
           <option value="512" selected>512 KB (Recommended optimal)</option>
           <option value="1024">1024 KB (1 MB, Max throughput)</option>
@@ -104,8 +105,8 @@
       </div>
     </div>
 
-    <div class="flex justify-end pt-2 border-t border-zinc-800">
-      <button onclick="saveServerSettings()" class="btn-primary px-5 py-2 text-xs">
+    <div class="admin-actions admin-toolbar flex flex-wrap justify-end gap-2 pt-2 border-t border-zinc-800">
+      <button onclick="saveServerSettings()" class="admin-btn btn-primary px-5 py-2.5 text-xs">
         <i class="fa-solid fa-floppy-disk text-[10px]"></i>
         <span>Save Server Settings</span>
       </button>
@@ -113,41 +114,41 @@
   </div>
 
   <!-- Client Playback Preferences -->
-  <div class="glass-panel p-6 bg-zinc-900/40 space-y-4">
-    <div>
+  <div class="admin-panel glass-panel p-6 bg-zinc-900/40 space-y-4">
+    <div class="min-w-0">
       <h2 class="text-sm font-bold text-white uppercase tracking-wider text-purple-400">Playback Preferences</h2>
-      <p class="text-xs text-zinc-400 mt-0.5">Choose which uploaded quality this browser streams. The library still shows one entry per song.</p>
+      <p class="text-xs text-zinc-400 mt-0.5 leading-relaxed break-words">Choose which uploaded quality this browser streams. The library still shows one entry per song.</p>
     </div>
 
     <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
-      <div>
-        <label for="setting-stream-quality" class="label-caps block mb-1.5">Streaming Quality</label>
-        <select id="setting-stream-quality" class="field px-3.5 py-2 text-xs" onchange="saveStreamQuality()">
+      <div class="min-w-0">
+        <label for="setting-stream-quality" class="label-caps block mb-1.5 leading-snug break-words">Streaming Quality</label>
+        <select id="setting-stream-quality" class="admin-field field w-full px-3.5 py-2.5 text-xs" onchange="saveStreamQuality()">
           <option value="auto">Auto — best available (recommended)</option>
           <option value="balanced">Balanced — around 256 kbps lossy</option>
           <option value="data-saver">Data saver — lowest bitrate</option>
           <option value="lossless">Lossless only — FLAC/ALAC/WAV</option>
         </select>
       </div>
-      <div class="flex items-end">
-        <p id="stream-quality-status" class="text-[11px] text-zinc-500">Saved for this profile. Open player tabs switch automatically.</p>
+      <div class="flex items-end min-w-0">
+        <p id="stream-quality-status" class="text-[11px] text-zinc-500 leading-relaxed break-words">Saved for this profile. Open player tabs switch automatically.</p>
       </div>
     </div>
   </div>
 
   <!-- Danger Zone: Database & Library Maintenance -->
-  <div class="glass-panel p-6 bg-rose-950/20 border border-rose-900/40 space-y-4">
-    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-      <div>
+  <div class="admin-panel glass-panel p-6 bg-rose-950/20 border border-rose-900/40 space-y-4">
+    <div class="admin-toolbar flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+      <div class="min-w-0">
         <h2 class="text-sm font-bold text-rose-400 uppercase tracking-wider flex items-center space-x-2">
           <i class="fa-solid fa-triangle-exclamation"></i>
           <span>Database & Library Maintenance</span>
         </h2>
-        <p class="text-xs text-zinc-400 mt-1">Clear all indexed tracks, albums, artists, and scan cursors from the database. Preserves your channels, user accounts, and bot credentials.</p>
+        <p class="text-xs text-zinc-400 mt-1 leading-relaxed break-words">Clear all indexed tracks, albums, artists, and scan cursors from the database. Preserves your channels, user accounts, and bot credentials.</p>
       </div>
 
-      <div class="flex items-center space-x-3 shrink-0">
-        <button onclick="confirmClearScanDatabase()" class="px-4 py-2 text-xs font-semibold rounded-lg bg-rose-600/30 text-rose-200 border border-rose-500/50 hover:bg-rose-600 hover:text-white transition flex items-center space-x-2 shadow-lg shadow-rose-950/50">
+      <div class="admin-actions flex flex-wrap items-center gap-2 shrink-0">
+        <button onclick="confirmClearScanDatabase()" class="admin-btn px-4 py-2.5 text-xs font-semibold rounded-lg bg-rose-600/30 text-rose-200 border border-rose-500/50 hover:bg-rose-600 hover:text-white transition flex items-center space-x-2 shadow-lg shadow-rose-950/50">
           <i class="fa-solid fa-trash-can"></i>
           <span>Clear Scan Database</span>
         </button>
@@ -158,39 +159,39 @@
 </div>
 
 <!-- Add Channel Modal -->
-<div id="add-channel-modal" class="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4 hidden">
-  <div class="w-full max-w-md glass-panel p-6 bg-zinc-900 border border-zinc-700 shadow-2xl space-y-4">
-    <div class="flex items-center justify-between pb-2 border-b border-zinc-800">
-      <h3 class="text-sm font-bold text-white flex items-center space-x-2">
+<div id="add-channel-modal" class="admin-modal fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4 hidden">
+  <div class="admin-modal-panel w-full max-w-md glass-panel p-6 bg-zinc-900 border border-zinc-700 shadow-2xl space-y-4">
+    <div class="admin-toolbar flex flex-wrap items-center justify-between gap-3 pb-2 border-b border-zinc-800">
+      <h3 class="text-sm font-bold text-white flex items-center space-x-2 min-w-0">
         <i class="fa-solid fa-folder-plus text-purple-400"></i>
         <span>Add Telegram Channel</span>
       </h3>
-      <button onclick="closeAddChannelModal()" class="text-zinc-400 hover:text-white transition">
+      <button onclick="closeAddChannelModal()" class="admin-icon-btn p-2 -mr-2 text-zinc-400 hover:text-white transition shrink-0" aria-label="Close dialog">
         <i class="fa-solid fa-xmark text-sm"></i>
       </button>
     </div>
 
     <div class="space-y-3 text-xs">
-      <div>
-        <label class="label-caps block mb-1">Channel ID, @Username, or Link (Required)</label>
-        <input type="text" id="modal-channel-id" class="field px-3 py-2 text-xs font-mono" placeholder="@channel_username or -1001737335544">
-        <p class="text-[10px] text-zinc-500 mt-1">Make sure the bot (@HydroFlacBot) is added as an Administrator to this channel.</p>
+      <div class="min-w-0">
+        <label for="modal-channel-id" class="label-caps block mb-1 leading-snug break-words">Channel ID, @Username, or Link (Required)</label>
+        <input type="text" id="modal-channel-id" class="admin-field field w-full px-3 py-2.5 text-xs font-mono break-all" placeholder="@channel_username or -1001737335544">
+        <p class="text-[10px] text-zinc-500 mt-1 leading-relaxed break-words">Make sure the bot (@HydroFlacBot) is added as an Administrator to this channel.</p>
       </div>
 
-      <div>
-        <label class="label-caps block mb-1">Friendly Label / Title (Optional)</label>
-        <input type="text" id="modal-channel-title" class="field px-3 py-2 text-xs" placeholder="Auto-detected from Telegram if left blank">
+      <div class="min-w-0">
+        <label for="modal-channel-title" class="label-caps block mb-1 leading-snug break-words">Friendly Label / Title (Optional)</label>
+        <input type="text" id="modal-channel-title" class="admin-field field w-full px-3 py-2.5 text-xs" placeholder="Auto-detected from Telegram if left blank">
       </div>
 
       <div class="flex items-center space-x-2 pt-1">
         <input type="checkbox" id="modal-channel-scan-now" class="rounded bg-zinc-800 border-zinc-700 text-purple-600 focus:ring-purple-500" checked>
-        <label for="modal-channel-scan-now" class="text-xs text-zinc-300 cursor-pointer">Start background scan immediately upon addition</label>
+        <label for="modal-channel-scan-now" class="text-xs text-zinc-300 cursor-pointer leading-snug break-words">Start background scan immediately upon addition</label>
       </div>
     </div>
 
-    <div class="flex items-center justify-end space-x-2 pt-2">
-      <button onclick="closeAddChannelModal()" class="btn-ghost px-4 py-2 text-xs">Cancel</button>
-      <button onclick="submitAddChannel()" class="btn-primary px-4 py-2 text-xs">Add Channel</button>
+    <div class="admin-actions admin-toolbar flex flex-wrap items-center justify-end gap-2 pt-2">
+      <button onclick="closeAddChannelModal()" class="admin-btn btn-ghost px-4 py-2.5 text-xs">Cancel</button>
+      <button onclick="submitAddChannel()" class="admin-btn btn-primary px-4 py-2.5 text-xs">Add Channel</button>
     </div>
   </div>
 </div>
@@ -243,23 +244,23 @@ async function loadChannels() {
       if (status === "paused") badgeColor = "bg-amber-500/20 text-amber-300 border border-amber-500/30";
 
       return `
-        <div class="p-4 rounded-xl bg-zinc-950/70 border border-zinc-800/80 space-y-3" id="ch-card-${safeCid}">
-          <div class="flex items-center justify-between">
-            <div class="flex items-center space-x-3 truncate">
-              <span class="w-8 h-8 rounded-lg bg-purple-600/20 border border-purple-500/30 flex items-center justify-center text-purple-400">
+        <div class="admin-mobile-card p-4 rounded-xl bg-zinc-950/70 border border-zinc-800/80 space-y-3" id="ch-card-${safeCid}">
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div class="flex items-center space-x-3 truncate min-w-0">
+              <span class="w-8 h-8 rounded-lg bg-purple-600/20 border border-purple-500/30 flex items-center justify-center text-purple-400 shrink-0">
                 <i class="fa-solid fa-bullhorn text-xs"></i>
               </span>
-              <div class="truncate">
+              <div class="truncate min-w-0">
                 <div class="text-xs font-semibold text-white truncate">${escapeHtml(ch.title || 'Channel ' + safeCid)}</div>
-                <div class="text-[10px] text-zinc-500 font-mono">${safeCid} ${ch.username ? '(@' + escapeHtml(ch.username) + ')' : ''}</div>
+                <div class="text-[10px] text-zinc-500 font-mono break-all">${safeCid} ${ch.username ? '(@' + escapeHtml(ch.username) + ')' : ''}</div>
               </div>
             </div>
 
-            <div class="flex items-center space-x-2">
-              <span class="text-[10px] font-mono px-2 py-0.5 rounded-full ${badgeColor}">
+            <div class="admin-mobile-actions flex flex-wrap items-center gap-2">
+              <span class="admin-chip text-[10px] font-mono px-2 py-0.5 rounded-full whitespace-nowrap ${badgeColor}">
                 ${status.toUpperCase()}
               </span>
-              <span class="text-[10px] font-mono text-zinc-400 bg-zinc-900 px-2 py-0.5 rounded">
+              <span class="admin-chip text-[10px] font-mono text-zinc-400 bg-zinc-900 px-2 py-0.5 rounded whitespace-nowrap">
                 ${Number.isFinite(trackTotal) ? trackTotal : 0} tracks
               </span>
             </div>
@@ -267,9 +268,9 @@ async function loadChannels() {
 
           <!-- Progress Bar -->
           <div class="space-y-1">
-            <div class="flex justify-between text-[10px] font-mono text-zinc-400">
+            <div class="flex flex-wrap justify-between gap-1 text-[10px] font-mono text-zinc-400">
               <span>Progress: ${pct}%</span>
-              <span>Msg ID: ${Number(prog.current_id || ch.last_scanned_id || 0) || 0} / ${escapeHtml(String(prog.latest_id || ch.latest_msg_id || 'Auto'))}</span>
+              <span class="break-all">Msg ID: ${Number(prog.current_id || ch.last_scanned_id || 0) || 0} / ${escapeHtml(String(prog.latest_id || ch.latest_msg_id || 'Auto'))}</span>
             </div>
             <div class="w-full h-1.5 bg-zinc-800 rounded-full overflow-hidden">
               <div class="h-full bg-purple-500 transition-all duration-300 ${isScanning ? 'animate-pulse' : ''}" style="width: ${pct}%"></div>
@@ -277,26 +278,26 @@ async function loadChannels() {
           </div>
 
           <!-- Controls -->
-          <div class="flex items-center justify-between pt-1 border-t border-zinc-900 text-xs">
-            <div class="flex items-center space-x-2">
+          <div class="admin-mobile-actions flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-zinc-900 text-xs">
+            <div class="admin-mobile-actions flex flex-wrap items-center gap-2">
               ${isScanning ? `
-                <button onclick="pauseScan(${safeCid})" class="btn-ghost px-2.5 py-1 text-[11px] text-amber-300 hover:text-amber-200">
+                <button onclick="pauseScan(${safeCid})" class="admin-btn btn-ghost px-3 py-2 text-[11px] text-amber-300 hover:text-amber-200">
                   <i class="fa-solid fa-pause text-[10px]"></i><span>Pause</span>
                 </button>
-                <button onclick="cancelScan(${safeCid})" class="btn-ghost px-2.5 py-1 text-[11px] text-red-400 hover:text-red-300">
+                <button onclick="cancelScan(${safeCid})" class="admin-btn btn-ghost px-3 py-2 text-[11px] text-red-400 hover:text-red-300">
                   <i class="fa-solid fa-stop text-[10px]"></i><span>Cancel</span>
                 </button>
               ` : `
-                <button onclick="startScan(${safeCid})" class="btn-ghost px-2.5 py-1 text-[11px] text-purple-300 hover:text-purple-200">
+                <button onclick="startScan(${safeCid})" class="admin-btn btn-ghost px-3 py-2 text-[11px] text-purple-300 hover:text-purple-200">
                   <i class="fa-solid fa-play text-[10px]"></i><span>${isPaused ? 'Resume' : 'Scan'}</span>
                 </button>
-                <button onclick="clearChannelData(${safeCid})" class="btn-ghost px-2.5 py-1 text-[11px] text-rose-400 hover:text-rose-300 hover:border-rose-500/40" title="Wipe scanned tracks and reset cursor for this channel">
+                <button onclick="clearChannelData(${safeCid})" class="admin-btn btn-ghost px-3 py-2 text-[11px] text-rose-400 hover:text-rose-300 hover:border-rose-500/40" title="Wipe scanned tracks and reset cursor for this channel">
                   <i class="fa-solid fa-eraser text-[10px]"></i><span>Clear Data</span>
                 </button>
               `}
             </div>
 
-            <button onclick="deleteChannel(${safeCid})" class="text-zinc-500 hover:text-red-400 transition text-[11px]" title="Remove Channel">
+            <button onclick="deleteChannel(${safeCid})" class="admin-btn px-3 py-2 text-zinc-500 hover:text-red-400 transition text-[11px]" title="Remove Channel">
               <i class="fa-solid fa-trash-can mr-1"></i><span>Delete</span>
             </button>
           </div>
@@ -317,18 +318,18 @@ async function loadClients() {
     if (badge) badge.textContent = `${clients.length} Bot${clients.length === 1 ? '' : 's'} Active`;
 
     container.innerHTML = clients.map(c => `
-      <div class="p-3.5 rounded-xl bg-zinc-950 border border-zinc-800 space-y-2">
-        <div class="flex items-center justify-between">
-          <span class="text-[10px] font-mono uppercase px-2 py-0.5 rounded ${c.is_primary ? 'bg-purple-600/20 text-purple-300 border border-purple-500/30' : 'bg-zinc-800 text-zinc-300'}">
+      <div class="admin-mobile-card p-3.5 rounded-xl bg-zinc-950 border border-zinc-800 space-y-2">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <span class="admin-chip text-[10px] font-mono uppercase px-2 py-0.5 rounded whitespace-nowrap ${c.is_primary ? 'bg-purple-600/20 text-purple-300 border border-purple-500/30' : 'bg-zinc-800 text-zinc-300'}">
             ${c.is_primary ? 'Primary Bot' : 'Helper #' + c.client_index}
           </span>
-          <span class="flex items-center space-x-1 text-[10px] ${c.is_connected ? 'text-emerald-400' : 'text-zinc-500'}">
-            <span class="w-1.5 h-1.5 rounded-full ${c.is_connected ? 'bg-emerald-400 animate-ping' : 'bg-zinc-600'}"></span>
+          <span class="admin-chip flex items-center space-x-1 text-[10px] ${c.is_connected ? 'text-emerald-400' : 'text-zinc-500'}">
+            <span class="w-1.5 h-1.5 rounded-full shrink-0 ${c.is_connected ? 'bg-emerald-400 animate-ping' : 'bg-zinc-600'}"></span>
             <span>${c.is_connected ? 'Online' : 'Offline'}</span>
           </span>
         </div>
-        <div class="text-xs font-semibold text-white truncate">${escapeHtml(c.username)}</div>
-        <div class="flex items-center justify-between text-[11px] text-zinc-400 font-mono">
+        <div class="text-xs font-semibold text-white break-all">${escapeHtml(c.username)}</div>
+        <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-400 font-mono">
           <span>DC: <b class="text-zinc-200">${c.dc_id || 'Unknown'}</b></span>
           <span>Load: <b class="text-purple-300">${c.workload} reqs</b></span>
         </div>

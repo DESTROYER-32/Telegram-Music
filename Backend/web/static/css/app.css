@@ -618,3 +618,704 @@ body.player-page .play-overlay-btn {
   }
 
 }
+
+/* ---------------------------------------------------------------------------
+   Responsive admin pages
+   ---------------------------------------------------------------------------
+   Opt in with body.admin-page and the admin-* classes in the page templates.
+   Everything below is scoped to that body class (or to an explicit admin-*
+   class) so player.html and the public pages keep their existing layout.
+   Breakpoints are plain media queries: no new Tailwind utilities are needed.
+*/
+:root {
+  --admin-gutter: 1rem;
+  --admin-gap: 1rem;
+  --admin-nav-h: 64px;
+  --admin-z-nav: 40;
+  --admin-z-mini-player: 50;
+  --admin-z-status: 60;
+  --admin-z-modal: 90;
+}
+
+@media (min-width: 768px) {
+  :root {
+    --admin-gutter: 1.5rem;
+    --admin-gap: 1.25rem;
+  }
+}
+
+/* Container: compact on phones; templates keep their own max-width and
+   vertical rhythm from md upwards. */
+body.admin-page .admin-container {
+  min-width: 0;
+  max-width: 100%;
+}
+
+@media (max-width: 767px) {
+  body.admin-page .admin-container {
+    padding: 1rem var(--admin-gutter) calc(var(--admin-nav-h) + 2rem + env(safe-area-inset-bottom, 0px));
+    gap: var(--admin-gap);
+  }
+
+  /* Replace the template's space-y-* rhythm with the tighter flex gap. */
+  body.admin-page .admin-container > * + * {
+    margin-top: 0 !important;
+  }
+}
+
+/* Mobile admin tab bar. The player page opts out in base.html because it
+   already has its own bottom navigation. */
+.admin-mobile-nav {
+  display: none;
+}
+
+@media (max-width: 767px) {
+  body.has-admin-mobile-nav .admin-mobile-nav {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: var(--admin-z-nav);
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    height: calc(var(--admin-nav-h) + env(safe-area-inset-bottom, 0px));
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    background: var(--card);
+    border-top: 1px solid var(--border);
+    box-shadow: 0 -8px 24px rgba(0, 0, 0, 0.18);
+  }
+
+  .admin-mobile-nav-item {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 0.15rem;
+    min-width: 0;
+    min-height: var(--admin-nav-h);
+    padding: 0.3rem 0.1rem;
+    overflow: hidden;
+    color: var(--text-sec);
+    font-size: 0.625rem;
+    font-weight: 600;
+    line-height: 1.1;
+    text-align: center;
+    text-decoration: none;
+  }
+
+  .admin-mobile-nav-item i {
+    font-size: 1rem;
+  }
+
+  .admin-mobile-nav-item span {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .admin-mobile-nav-item.active {
+    color: var(--primary);
+  }
+
+  .admin-mobile-nav-item.active::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 50%;
+    width: 1.75rem;
+    height: 2px;
+    border-radius: 9999px;
+    background: var(--primary);
+    transform: translateX(-50%);
+  }
+
+  /* Pages without .admin-container need their own bottom clearance. */
+  body.has-admin-mobile-nav:not(.admin-page) main {
+    padding-bottom: calc(var(--admin-nav-h) + env(safe-area-inset-bottom, 0px));
+  }
+}
+
+/* Header / action clusters */
+body.admin-page .admin-header {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0.75rem;
+  min-width: 0;
+}
+
+@media (min-width: 768px) {
+  body.admin-page .admin-header {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+  }
+}
+
+body.admin-page .admin-actions,
+body.admin-page .admin-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  min-width: 0;
+  gap: 0.5rem;
+}
+
+body.admin-page .admin-actions > button,
+body.admin-page .admin-actions > a,
+body.admin-page .admin-toolbar > button,
+body.admin-page .admin-toolbar > a,
+body.admin-page .admin-toolbar > .admin-icon-btn {
+  flex: 0 0 auto;
+}
+
+body.admin-page .admin-toolbar > input,
+body.admin-page .admin-toolbar > select,
+body.admin-page .admin-toolbar > .admin-field {
+  flex: 1 1 12rem;
+  min-width: 8rem;
+}
+
+@media (min-width: 768px) {
+  body.admin-page .admin-toolbar {
+    gap: 0.75rem;
+  }
+}
+
+/* Cards and responsive grids */
+body.admin-page .admin-panel {
+  min-width: 0;
+  padding: 1rem;
+  border-radius: 16px;
+}
+
+@media (min-width: 768px) {
+  body.admin-page .admin-panel {
+    padding: 1.5rem;
+  }
+}
+
+body.admin-page .admin-grid-stats,
+body.admin-page .admin-grid-cards {
+  display: grid;
+  min-width: 0;
+  gap: 0.75rem;
+}
+
+body.admin-page .admin-grid-stats > *,
+body.admin-page .admin-grid-cards > * {
+  min-width: 0;
+}
+
+body.admin-page .admin-grid-stats {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+@media (min-width: 1024px) {
+  body.admin-page .admin-grid-stats {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 1rem;
+  }
+}
+
+/* .admin-grid-cards only supplies min-width/gap; templates keep their own
+   Tailwind column classes so each page can choose its own desktop density. */
+
+/* Form controls and buttons. Colors are intentionally left to the existing
+   theme-aware .field / .btn-primary / .btn-ghost utilities. */
+body.admin-page .admin-field {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  padding: 0.625rem 0.75rem;
+  background: var(--card-high);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  color: var(--text);
+  outline: none;
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+body.admin-page .admin-field:focus {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px rgba(var(--primary-rgb), 0.2);
+}
+
+body.admin-page textarea.admin-field {
+  min-height: 88px;
+  resize: vertical;
+}
+
+body.admin-page .admin-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  min-height: 44px;
+  white-space: nowrap;
+}
+
+body.admin-page .admin-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+  flex: 0 0 auto;
+  border-radius: 9999px;
+}
+
+/* Modal overlays: bottom sheet on phones, centred dialog from md. Never set
+   `display` here — templates/JS toggle hidden/flex on the overlay itself. */
+body.admin-page .admin-modal {
+  position: fixed;
+  inset: 0;
+  z-index: var(--admin-z-modal);
+  align-items: flex-end;
+  justify-content: center;
+  padding: 0;
+}
+
+@media (min-width: 768px) {
+  body.admin-page .admin-modal {
+    align-items: center;
+    padding: 1rem;
+  }
+}
+
+body.admin-page .admin-modal-panel {
+  width: 100%;
+  max-width: 100%;
+  max-height: min(88dvh, 720px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  border-radius: 20px 20px 0 0;
+  padding-bottom: calc(1.25rem + env(safe-area-inset-bottom, 0px));
+}
+
+@media (min-width: 768px) {
+  body.admin-page .admin-modal-panel {
+    border-radius: var(--radius);
+    padding-bottom: 1.25rem;
+  }
+}
+
+/* Mini player: keep JS-controlled `hidden` / `flex` display untouched. */
+body.admin-page .admin-mini-player {
+  z-index: var(--admin-z-mini-player);
+  min-width: 0;
+}
+
+@media (max-width: 767px) {
+  /* The tab bar owns the bottom of the screen on phones. Keep the markup and
+     JS-controlled classes intact so desktop/error handling is unchanged. */
+  body.admin-page .admin-mini-player {
+    display: none !important;
+    height: auto;
+    min-height: 76px;
+    flex-wrap: wrap;
+    align-content: center;
+    gap: 0.35rem 0.75rem;
+    padding: 0.45rem 0.75rem calc(0.45rem + env(safe-area-inset-bottom, 0px));
+  }
+
+  body.admin-page .admin-mini-player > * {
+    min-width: 0;
+  }
+
+  /* Only the nonessential third column is hidden on phones. */
+  body.admin-page .admin-mini-player .admin-player-aux {
+    display: none;
+  }
+
+  /* Plain three-column markup: flatten the column that holds both the play
+     control and the progress bar so the two become wrapping flex siblings.
+     If the templates already split those into separate rows this selector
+     does not match, leaving their markup alone. */
+  body.admin-page .admin-mini-player > div:has(#p-play-btn):has(#p-bar-bg) {
+    display: contents;
+  }
+
+  body.admin-page .admin-mini-player > div:first-child:has(#player-thumb) {
+    order: 1;
+    width: auto;
+    flex: 1 1 auto;
+  }
+
+  body.admin-page .admin-mini-player > div:has(#p-play-btn):has(#p-bar-bg) > div:first-child {
+    order: 2;
+    flex: 0 0 auto;
+    margin-bottom: 0;
+  }
+
+  body.admin-page .admin-mini-player > div:has(#p-play-btn):has(#p-bar-bg) > div:first-child button {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  body.admin-page .admin-mini-player > div:has(#p-play-btn):has(#p-bar-bg) > div:last-child {
+    order: 3;
+    flex: 1 1 100%;
+    margin-top: 0.125rem;
+  }
+
+  body.admin-page .admin-mini-player #p-bar-bg {
+    height: 4px;
+  }
+
+  /* Optional explicit hooks for templates that split the rows themselves. */
+  body.admin-page .admin-mini-player > .admin-player-row,
+  body.admin-page .admin-mini-player > .admin-player-progress {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+
+  body.admin-page .admin-mini-player > .admin-player-progress {
+    order: 2;
+  }
+}
+
+/* Floating status toast: replaces Tailwind bottom-20 / max-w-[90vw]. */
+body.admin-page .admin-status {
+  position: fixed;
+  left: 50%;
+  bottom: calc(var(--admin-nav-h) + 20px + env(safe-area-inset-bottom, 0px));
+  z-index: var(--admin-z-status);
+  width: min(92vw, 32rem);
+  max-width: min(92vw, 32rem);
+  margin-inline: 0;
+  transform: translateX(-50%);
+}
+
+/* Inline labels that happen to carry the class must not become floating toasts. */
+body.admin-page span.admin-status,
+body.admin-page p.admin-status {
+  position: static;
+  bottom: auto;
+  left: auto;
+  z-index: auto;
+  width: auto;
+  max-width: none;
+  margin-inline: initial;
+  transform: none;
+}
+
+/* Compact card lists that replace wide tables on phones. */
+body.admin-page .admin-mobile-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.625rem;
+  min-width: 0;
+}
+
+body.admin-page .admin-mobile-card {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0.5rem;
+  min-width: 0;
+  padding: 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--card);
+}
+
+body.admin-page .admin-mobile-label {
+  font-size: 0.625rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-sec);
+}
+
+body.admin-page .admin-mobile-value {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 0.8125rem;
+  color: var(--text);
+}
+
+body.admin-page .admin-mobile-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.375rem;
+  padding-top: 0.5rem;
+  border-top: 1px solid var(--border);
+}
+
+/* A list that doubles as a card grid must keep its grid layout on desktop. */
+body.admin-page .admin-mobile-list.admin-grid-cards {
+  display: grid;
+}
+
+@media (min-width: 768px) {
+  body.admin-page .admin-mobile-list:not(.admin-grid-cards) {
+    display: none;
+  }
+}
+
+body.admin-page .admin-responsive-table,
+body.admin-page .admin-responsive-table:not(table) {
+  display: none;
+}
+
+@media (min-width: 768px) {
+  body.admin-page table.admin-responsive-table {
+    display: table;
+    width: 100%;
+  }
+
+  body.admin-page .admin-responsive-table:not(table) {
+    display: block;
+    width: 100%;
+    overflow-x: auto;
+  }
+}
+
+body.admin-page .admin-code-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.375rem 0.5rem;
+  min-width: 0;
+}
+
+body.admin-page .admin-code-row code,
+body.admin-page .admin-code-row .admin-code {
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+body.admin-page .admin-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  max-width: 100%;
+  padding: 0.125rem 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: 9999px;
+  background: var(--card-high);
+  color: var(--text-sec);
+  font-size: 0.6875rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+/* Comfortable touch targets, except for controls whose geometry must stay
+   compact (checkboxes, radios, sliders, icon buttons). */
+@media (hover: none), (max-width: 767px) {
+  body.admin-page button:not(.admin-icon-btn) {
+    min-height: 44px;
+  }
+
+  body.admin-page input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]),
+  body.admin-page select,
+  body.admin-page textarea {
+    min-height: 44px;
+  }
+}
+
+/* Touch devices cannot hover: reveal play/copy affordances permanently. */
+@media (hover: none) {
+  body.admin-page .play-overlay-btn,
+  body.admin-page .admin-play-control,
+  body.admin-page .admin-copy-control,
+  body.admin-page .admin-hover-control,
+  body.admin-page [class*="group-hover:opacity-"] {
+    opacity: 1 !important;
+    transform: none !important;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  body.admin-page .admin-modal,
+  body.admin-page .admin-modal-panel,
+  body.admin-page .admin-mini-player,
+  body.admin-page .admin-status {
+    scroll-behavior: auto !important;
+    transition: none !important;
+    animation: none !important;
+  }
+}
+
+/* ---------------------------------------------------------------------------
+   Admin utility fallbacks
+   ---------------------------------------------------------------------------
+   The bundled tailwind.min.css is purged and does not include every utility
+   used by the admin templates. These scoped definitions keep the responsive
+   classes working without affecting player.html or public pages.
+*/
+body.admin-page .-mr-2 {
+  margin-right: -0.5rem;
+}
+body.admin-page .break-all {
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+body.admin-page .gap-x-2 {
+  column-gap: 0.5rem;
+}
+body.admin-page .gap-x-3 {
+  column-gap: 0.75rem;
+}
+body.admin-page .gap-y-1 {
+  row-gap: 0.25rem;
+}
+body.admin-page .leading-snug {
+  line-height: 1.375;
+}
+body.admin-page .max-h-\[calc\(100dvh-2rem\)\] {
+  max-height: calc(100dvh - 2rem);
+}
+body.admin-page .max-h-\[calc\(100vh-1\.5rem\)\] {
+  max-height: calc(100vh - 1.5rem);
+}
+body.admin-page .pb-24 {
+  padding-bottom: 6rem;
+}
+body.admin-page .sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+body.admin-page .w-1\/2 {
+  width: 50%;
+}
+
+@media (min-width: 640px) {
+  body.admin-page .sm\:gap-3 {
+    gap: 0.75rem;
+  }
+  body.admin-page .sm\:gap-4 {
+    gap: 1rem;
+  }
+  body.admin-page .sm\:gap-6 {
+    gap: 1.5rem;
+  }
+  body.admin-page .sm\:h-16 {
+    height: 4rem;
+  }
+  body.admin-page .sm\:min-h-0 {
+    min-height: 0;
+  }
+  body.admin-page .sm\:p-5 {
+    padding: 1.25rem;
+  }
+  body.admin-page .sm\:px-3 {
+    padding-left: 0.75rem;
+    padding-right: 0.75rem;
+  }
+  body.admin-page .sm\:px-5 {
+    padding-left: 1.25rem;
+    padding-right: 1.25rem;
+  }
+  body.admin-page .sm\:px-6 {
+    padding-left: 1.5rem;
+    padding-right: 1.5rem;
+  }
+  body.admin-page .sm\:py-1\.5 {
+    padding-top: 0.375rem;
+    padding-bottom: 0.375rem;
+  }
+  body.admin-page .sm\:py-8 {
+    padding-top: 2rem;
+    padding-bottom: 2rem;
+  }
+  body.admin-page .sm\:space-x-3 > * + * {
+    margin-left: 0.75rem;
+  }
+  body.admin-page .sm\:space-x-4 > * + * {
+    margin-left: 1rem;
+  }
+  body.admin-page .sm\:space-y-4 > * + * {
+    margin-top: 1rem;
+  }
+  body.admin-page .sm\:space-y-5 > * + * {
+    margin-top: 1.25rem;
+  }
+  body.admin-page .sm\:space-y-8 > * + * {
+    margin-top: 2rem;
+  }
+  body.admin-page .sm\:text-xs {
+    font-size: 0.75rem;
+    line-height: 1rem;
+  }
+  body.admin-page .sm\:w-16 {
+    width: 4rem;
+  }
+  body.admin-page .sm\:w-64 {
+    width: 16rem;
+  }
+  body.admin-page .sm\:w-auto {
+    width: auto;
+  }
+}
+
+@media (min-width: 768px) {
+  body.admin-page .md\:block {
+    display: block;
+  }
+  body.admin-page .md\:h-9 {
+    height: 2.25rem;
+  }
+  body.admin-page .md\:h-12 {
+    height: 3rem;
+  }
+  body.admin-page .md\:h-20 {
+    height: 5rem;
+  }
+  body.admin-page .md\:pt-4 {
+    padding-top: 1rem;
+  }
+  body.admin-page .md\:pt-8 {
+    padding-top: 2rem;
+  }
+  body.admin-page .md\:py-8 {
+    padding-top: 2rem;
+    padding-bottom: 2rem;
+  }
+  body.admin-page .md\:space-x-3\.5 > * + * {
+    margin-left: 0.875rem;
+  }
+  body.admin-page .md\:text-sm {
+    font-size: 0.875rem;
+    line-height: 1.25rem;
+  }
+  body.admin-page .md\:w-9 {
+    width: 2.25rem;
+  }
+  body.admin-page .md\:w-12 {
+    width: 3rem;
+  }
+  body.admin-page .md\:w-1\/3 {
+    width: 33.333333%;
+  }
+}
+
+@media (min-width: 1280px) {
+  body.admin-page .xl\:grid-cols-2 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  body.admin-page .xl\:grid-cols-3 {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}

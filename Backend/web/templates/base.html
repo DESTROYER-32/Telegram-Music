@@ -105,7 +105,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css" integrity="sha384-PPIZEGYM1v8zp5Py7UjFb79S58UeqCL9pYVnVPURKEqvioPROaVAJKKLzvH2rDnI" crossorigin="anonymous">
   <link rel="stylesheet" href="/static/css/tailwind.min.css?v=2.7.1">
-  <link rel="stylesheet" href="/static/css/app.css?v=2.7.1">
+  <link rel="stylesheet" href="/static/css/app.css?v=2.7.3">
 
   <style>
     :root {
@@ -450,9 +450,68 @@
       background-color: rgba(255, 255, 255, 0.9) !important;
       border-color: #E2E8F0 !important;
     }
+
+    /* Light mode: responsive admin surfaces */
+    html.light body.admin-page .admin-panel,
+    html.light body.admin-page .admin-modal-panel,
+    html.light body.admin-page .admin-mobile-card {
+      background-color: #FFFFFF !important;
+      border-color: #E2E8F0 !important;
+      color: #0F172A !important;
+      box-shadow: 0 1px 3px 0 rgba(0, 0, 0, 0.05), 0 1px 2px -1px rgba(0, 0, 0, 0.05) !important;
+    }
+
+    html.light body.admin-page .admin-field {
+      background-color: #FFFFFF !important;
+      border-color: #CBD5E1 !important;
+      color: #0F172A !important;
+    }
+
+    html.light body.admin-page .admin-field:focus {
+      border-color: var(--primary) !important;
+      box-shadow: 0 0 0 2px rgba(var(--primary-rgb), 0.2) !important;
+    }
+
+    html.light body.admin-page .admin-chip {
+      background-color: #F1F5F9 !important;
+      border-color: #E2E8F0 !important;
+      color: #475569 !important;
+    }
+
+    html.light body.admin-page .admin-mini-player {
+      background-color: rgba(255, 255, 255, 0.98) !important;
+      border-top-color: #E2E8F0 !important;
+      box-shadow: 0 -4px 20px rgba(0, 0, 0, 0.06) !important;
+    }
+
+    html.light body.has-admin-mobile-nav .admin-mobile-nav {
+      background-color: rgba(255, 255, 255, 0.98) !important;
+      border-top-color: #E2E8F0 !important;
+      box-shadow: 0 -4px 20px rgba(0, 0, 0, 0.06) !important;
+    }
+
+    html.light .admin-mobile-nav-item {
+      color: #64748B !important;
+    }
+
+    html.light .admin-mobile-nav-item.active {
+      color: var(--primary) !important;
+    }
+
+    html.light body.admin-page .admin-modal {
+      background-color: rgba(15, 23, 42, 0.45) !important;
+    }
+
+    html.light body.admin-page .admin-mobile-label {
+      color: #64748B !important;
+    }
+
+    html.light body.admin-page .admin-mobile-value {
+      color: #0F172A !important;
+    }
   </style>
 </head>
-<body class="min-h-screen flex flex-col {% block body_class %}{% endblock %}">
+<body class="min-h-screen flex flex-col {% if is_admin and active_page != 'player' %}has-admin-mobile-nav{% endif %} {% block body_class %}{% endblock %}">
 
   {% if is_authenticated %}
   <!-- Top Navigation Header -->
@@ -527,6 +586,31 @@
   <main class="flex-1 flex flex-col min-h-0 {% block main_class %}{% endblock %}">
     {% block content %}{% endblock %}
   </main>
+
+  {% if is_admin and active_page != 'player' %}
+  <nav id="admin-mobile-nav" class="admin-mobile-nav" aria-label="Admin sections">
+    <a href="/" class="admin-mobile-nav-item {% if active_page == 'dashboard' %}active{% endif %}" {% if active_page == 'dashboard' %}aria-current="page"{% endif %}>
+      <i class="fa-solid fa-chart-simple" aria-hidden="true"></i>
+      <span>Dashboard</span>
+    </a>
+    <a href="/player" class="admin-mobile-nav-item">
+      <i class="fa-solid fa-play" aria-hidden="true"></i>
+      <span>Player</span>
+    </a>
+    <a href="/media" class="admin-mobile-nav-item {% if active_page == 'media' %}active{% endif %}" {% if active_page == 'media' %}aria-current="page"{% endif %}>
+      <i class="fa-solid fa-compact-disc" aria-hidden="true"></i>
+      <span>Media</span>
+    </a>
+    <a href="/access" class="admin-mobile-nav-item {% if active_page == 'access' %}active{% endif %}" {% if active_page == 'access' %}aria-current="page"{% endif %}>
+      <i class="fa-solid fa-key" aria-hidden="true"></i>
+      <span>Access</span>
+    </a>
+    <a href="/settings" class="admin-mobile-nav-item {% if active_page == 'settings' %}active{% endif %}" {% if active_page == 'settings' %}aria-current="page"{% endif %}>
+      <i class="fa-solid fa-gear" aria-hidden="true"></i>
+      <span>Settings</span>
+    </a>
+  </nav>
+  {% endif %}
 
   <!-- Shared Appearance sheet (mode + accent) -->
   <div id="theme-sheet" class="fixed inset-0 z-[100] hidden items-end justify-center bg-black/70 backdrop-blur-sm md:items-center" role="dialog" aria-modal="true" aria-label="Appearance settings" onclick="closeThemeSheet(event)">

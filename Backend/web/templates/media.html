@@ -1,62 +1,65 @@
 {% extends "base.html" %}
+{% block body_class %}admin-page{% endblock %}
 
 {% block title %}Media Library & Discography - Telegram Music Server{% endblock %}
 
 {% block content %}
-<div class="max-w-7xl mx-auto px-4 lg:px-8 py-8 space-y-6 pb-32">
+<div class="admin-container max-w-7xl mx-auto px-4 md:px-6 lg:px-8 pt-6 md:pt-8 pb-24 space-y-4 md:space-y-6">
 
   <!-- Header & View Switcher -->
-  <div class="flex flex-col md:flex-row md:items-center justify-between gap-4">
-    <div>
-      <h1 class="text-2xl font-bold tracking-tight text-white flex items-center space-x-2.5">
-        <i class="fa-solid fa-compact-disc text-purple-400"></i>
+  <div class="admin-header flex flex-col md:flex-row md:items-center justify-between gap-4">
+    <div class="min-w-0">
+      <h1 class="text-xl sm:text-2xl font-bold tracking-tight text-white flex items-center space-x-2.5">
+        <i class="fa-solid fa-compact-disc text-purple-400 shrink-0"></i>
         <span>Audiophile Discography & Media Library</span>
       </h1>
-      <p class="text-xs text-zinc-400 mt-1">Direct MTProto FLAC & MP3 streaming indexed from your Telegram channels.</p>
+      <p class="text-[11px] sm:text-xs text-zinc-400 mt-1">Direct MTProto FLAC & MP3 streaming indexed from your Telegram channels.</p>
     </div>
 
     <!-- Search input -->
-    <div class="w-full md:w-80 relative">
-      <i class="fa-solid fa-magnifying-glass absolute left-3 top-2.5 text-zinc-500 text-xs"></i>
-      <input id="media-search" type="text" placeholder="Search title, artist, or release..."
-             class="field pl-8 pr-4 py-2 text-xs">
+    <div class="admin-actions w-full md:w-auto">
+      <div class="relative w-full md:w-80">
+        <i class="fa-solid fa-magnifying-glass absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500 text-xs pointer-events-none"></i>
+        <input id="media-search" type="text" placeholder="Search title, artist, or release..."
+               class="admin-field field w-full pl-8 pr-4 py-2 text-xs">
+      </div>
     </div>
   </div>
 
-  <div id="media-error" role="alert" aria-live="polite" class="hidden px-4 py-2.5 rounded-xl border border-rose-500/30 bg-rose-500/10 text-xs text-rose-300"></div>
+  <div id="media-error" role="alert" aria-live="polite" class="admin-status hidden px-4 py-2.5 rounded-xl border border-rose-500/30 bg-rose-500/10 text-xs text-rose-300"></div>
 
   <!-- Filters & View Switcher Toolbar -->
-  <div class="flex flex-wrap items-center justify-between gap-3 pt-1">
-    
+  <div class="admin-toolbar flex flex-wrap items-center justify-between gap-3 pt-1">
+
     <!-- View Switcher (Tracks / Albums / Artists) -->
-    <div class="flex items-center space-x-1.5 bg-zinc-900/90 p-1 rounded-xl border border-zinc-800 text-xs">
-      <button id="view-tracks-btn" onclick="switchView('tracks')" class="px-3.5 py-1.5 rounded-lg font-medium text-white bg-zinc-800 shadow flex items-center space-x-1.5">
+    <div class="admin-toolbar flex flex-wrap items-center gap-1.5 bg-zinc-900/90 p-1 rounded-xl border border-zinc-800 text-xs">
+      <button id="view-tracks-btn" onclick="switchView('tracks')" class="admin-btn px-3.5 py-1.5 rounded-lg font-medium text-white bg-zinc-800 shadow flex items-center space-x-1.5">
         <i class="fa-solid fa-music text-purple-400"></i>
         <span>Tracks</span>
       </button>
-      <button id="view-albums-btn" onclick="switchView('albums')" class="px-3.5 py-1.5 rounded-lg font-medium text-zinc-400 hover:text-white transition flex items-center space-x-1.5">
+      <button id="view-albums-btn" onclick="switchView('albums')" class="admin-btn px-3.5 py-1.5 rounded-lg font-medium text-zinc-400 hover:text-white transition flex items-center space-x-1.5">
         <i class="fa-solid fa-record-vinyl text-pink-400"></i>
         <span>Albums</span>
       </button>
-      <button id="view-artists-btn" onclick="switchView('artists')" class="px-3.5 py-1.5 rounded-lg font-medium text-zinc-400 hover:text-white transition flex items-center space-x-1.5">
+      <button id="view-artists-btn" onclick="switchView('artists')" class="admin-btn px-3.5 py-1.5 rounded-lg font-medium text-zinc-400 hover:text-white transition flex items-center space-x-1.5">
         <i class="fa-solid fa-user-group text-blue-400"></i>
         <span>Artists</span>
       </button>
     </div>
 
     <!-- Format Filter Pills -->
-    <div class="flex items-center space-x-2 text-xs font-mono">
-      <span class="text-zinc-500 text-[11px] uppercase mr-1">Format:</span>
-      <button id="filter-all" onclick="filterFormat('all')" class="px-2.5 py-1 rounded-lg bg-zinc-800 text-white font-medium border border-zinc-700">All</button>
-      <button id="filter-flac" onclick="filterFormat('flac')" class="px-2.5 py-1 rounded-lg bg-zinc-900 text-zinc-400 hover:text-purple-300 font-medium border border-zinc-800 transition">FLAC Lossless</button>
-      <button id="filter-mp3" onclick="filterFormat('mp3')" class="px-2.5 py-1 rounded-lg bg-zinc-900 text-zinc-400 hover:text-emerald-300 font-medium border border-zinc-800 transition">MP3 / AAC</button>
+    <div class="admin-toolbar flex flex-wrap items-center gap-2 text-xs font-mono">
+      <span class="admin-chip text-zinc-500 text-[11px] uppercase mr-1">Format:</span>
+      <button id="filter-all" onclick="filterFormat('all')" class="admin-btn px-2.5 py-1 rounded-lg bg-zinc-800 text-white font-medium border border-zinc-700">All</button>
+      <button id="filter-flac" onclick="filterFormat('flac')" class="admin-btn px-2.5 py-1 rounded-lg bg-zinc-900 text-zinc-400 hover:text-purple-300 font-medium border border-zinc-800 transition">FLAC Lossless</button>
+      <button id="filter-mp3" onclick="filterFormat('mp3')" class="admin-btn px-2.5 py-1 rounded-lg bg-zinc-900 text-zinc-400 hover:text-emerald-300 font-medium border border-zinc-800 transition">MP3 / AAC</button>
     </div>
 
   </div>
 
   <!-- 1. Tracks View Table -->
-  <div id="container-tracks" class="glass-panel overflow-hidden bg-zinc-900/40">
-    <table class="w-full text-left text-xs text-zinc-400">
+  <div id="container-tracks" class="admin-panel glass-panel overflow-hidden bg-zinc-900/40">
+    <table class="admin-responsive-table hidden md:table w-full text-left text-xs text-zinc-400">
       <thead class="bg-zinc-900/90 uppercase text-[10px] text-zinc-500 border-b border-zinc-800">
         <tr>
           <th class="py-3.5 px-4 w-12 text-center">#</th>
@@ -75,49 +78,49 @@
         </tr>
       </tbody>
     </table>
+    <div id="media-mobile-list" class="admin-mobile-list md:hidden divide-y divide-zinc-800/40">
+      <div class="admin-mobile-card px-4 py-12 text-center text-zinc-500">Loading tracks...</div>
+    </div>
   </div>
 
   <!-- 2. Albums Discography Grid View -->
-  <div id="container-albums" class="hidden grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4">
+  <div id="container-albums" class="admin-grid-cards hidden grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-2.5 md:gap-4">
     <!-- Populated by JavaScript -->
   </div>
 
   <!-- 3. Artists Grid View -->
-  <div id="container-artists" class="hidden grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
+  <div id="container-artists" class="admin-grid-cards hidden grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-2.5 md:gap-4">
     <!-- Populated by JavaScript -->
   </div>
-
-  <!-- Bottom clearance for mini-player -->
-  <div class="w-full shrink-0 pointer-events-none" style="height: 5rem;" aria-hidden="true"></div>
 
 </div>
 
 <!-- Mini Player Floating Bar -->
-<div id="mini-player" class="fixed bottom-0 left-0 right-0 h-20 bg-zinc-950/95 backdrop-blur-xl border-t border-zinc-800 px-6 hidden items-center justify-between z-50">
-  <div class="flex items-center space-x-3.5 w-1/3 min-w-0">
-    <img id="player-thumb" src="/rest/getCoverArt?id=default" class="w-12 h-12 rounded-lg bg-zinc-800 object-cover border border-zinc-700/60 shadow shrink-0">
-    <div class="truncate">
-      <div id="player-title" class="text-sm font-semibold text-white truncate">Track Title</div>
-      <div id="player-artist" class="text-xs text-zinc-400 truncate">Artist</div>
+<div id="mini-player" class="admin-mini-player fixed bottom-0 left-0 right-0 h-16 md:h-20 bg-zinc-950/95 backdrop-blur-xl border-t border-zinc-800 px-3 md:px-6 hidden items-center justify-between gap-2 z-50">
+  <div class="flex items-center space-x-2.5 md:space-x-3.5 w-1/2 md:w-1/3 min-w-0">
+    <img id="player-thumb" src="/rest/getCoverArt?id=default" class="w-10 h-10 md:w-12 md:h-12 rounded-lg bg-zinc-800 object-cover border border-zinc-700/60 shadow shrink-0">
+    <div class="truncate min-w-0">
+      <div id="player-title" class="text-xs md:text-sm font-semibold text-white truncate">Track Title</div>
+      <div id="player-artist" class="text-[11px] md:text-xs text-zinc-400 truncate">Artist</div>
     </div>
   </div>
 
-  <div class="flex flex-col items-center w-1/3">
+  <div class="flex flex-col items-center w-1/2 md:w-1/3 min-w-0">
     <div class="flex items-center space-x-4 mb-1">
-      <button id="p-play-btn" class="w-9 h-9 rounded-full bg-white text-black flex items-center justify-center hover:scale-105 transition shadow">
+      <button id="p-play-btn" class="admin-icon-btn w-10 h-10 md:w-9 md:h-9 rounded-full bg-white text-black flex items-center justify-center hover:scale-105 transition shadow shrink-0">
         <i id="p-icon" class="fa-solid fa-pause text-xs ml-0.5"></i>
       </button>
     </div>
     <div class="w-full flex items-center space-x-2 text-[10px] font-mono text-zinc-400">
       <span id="p-curr">0:00</span>
-      <div id="p-bar-bg" class="flex-1 h-1.5 bg-zinc-800 rounded-full cursor-pointer relative overflow-hidden">
+      <div id="p-bar-bg" class="flex-1 min-w-0 h-1.5 bg-zinc-800 rounded-full cursor-pointer relative overflow-hidden">
         <div id="p-bar" class="h-full bg-gradient-to-r from-purple-500 to-pink-500 rounded-full w-0"></div>
       </div>
       <span id="p-total">0:00</span>
     </div>
   </div>
 
-  <div class="flex justify-end w-1/3">
+  <div class="admin-player-aux hidden md:flex justify-end w-1/3">
     <a href="/player" class="btn-ghost px-3.5 py-1.5 text-xs text-purple-300">
       <span>Full Player</span>
       <i class="fa-solid fa-up-right-from-square text-[10px] ml-1"></i>
@@ -174,6 +177,7 @@ function switchView(view) {
   // Reset tabs
   [tBtn, aBtn, rBtn].forEach(b => {
     b.className = "px-3.5 py-1.5 rounded-lg font-medium text-zinc-400 hover:text-white transition flex items-center space-x-1.5";
+    b.classList.add("admin-btn");
   });
   tCont.classList.add("hidden");
   aCont.classList.add("hidden");
@@ -181,14 +185,17 @@ function switchView(view) {
 
   if (view === "tracks") {
     tBtn.className = "px-3.5 py-1.5 rounded-lg font-medium text-white bg-zinc-800 shadow flex items-center space-x-1.5";
+    tBtn.classList.add("admin-btn");
     tCont.classList.remove("hidden");
     renderTracks();
   } else if (view === "albums") {
     aBtn.className = "px-3.5 py-1.5 rounded-lg font-medium text-white bg-zinc-800 shadow flex items-center space-x-1.5";
+    aBtn.classList.add("admin-btn");
     aCont.classList.remove("hidden");
     renderAlbums();
   } else if (view === "artists") {
     rBtn.className = "px-3.5 py-1.5 rounded-lg font-medium text-white bg-zinc-800 shadow flex items-center space-x-1.5";
+    rBtn.classList.add("admin-btn");
     rCont.classList.remove("hidden");
     renderArtists();
   }
@@ -202,11 +209,13 @@ function filterFormat(fmt) {
 
   [fAll, fFlac, fMp3].forEach(b => {
     b.className = "px-2.5 py-1 rounded-lg bg-zinc-900 text-zinc-400 font-medium border border-zinc-800 transition";
+    b.classList.add("admin-btn");
   });
 
   if (fmt === "all") fAll.className = "px-2.5 py-1 rounded-lg bg-zinc-800 text-white font-medium border border-zinc-700";
   if (fmt === "flac") fFlac.className = "px-2.5 py-1 rounded-lg bg-purple-950/80 text-purple-300 font-medium border border-purple-500/40";
   if (fmt === "mp3") fMp3.className = "px-2.5 py-1 rounded-lg bg-emerald-950/80 text-emerald-300 font-medium border border-emerald-500/40";
+  [fAll, fFlac, fMp3].forEach(b => b.classList.add("admin-btn"));
 
   if (currentView === "tracks") renderTracks();
 }
@@ -232,11 +241,16 @@ function getFilteredTracks() {
 function renderTracks() {
   const tracks = getFilteredTracks();
   const tbody = document.getElementById("media-table-body");
+  const mobileList = document.getElementById("media-mobile-list");
   if (!tracks.length) {
     tbody.innerHTML = `<tr><td colspan="8" class="text-center py-12 text-zinc-500">No tracks match your query.</td></tr>`;
+    if (mobileList) {
+      mobileList.innerHTML = `<div class="admin-mobile-card px-4 py-12 text-center text-zinc-500">No tracks match your query.</div>`;
+    }
     return;
   }
   tbody.innerHTML = "";
+  if (mobileList) mobileList.innerHTML = "";
   tracks.forEach((t, i) => {
     const tr = document.createElement("tr");
     tr.className = "hover:bg-zinc-800/30 transition";
@@ -264,9 +278,82 @@ function renderTracks() {
     `;
     const btn = tr.querySelector(".btn-play-mini");
     if (btn) {
+      btn.classList.add("admin-icon-btn");
       btn.addEventListener("click", () => playMini(t.id, t.title, t.artist_name || "", t.size));
     }
     tbody.appendChild(tr);
+
+    if (mobileList) {
+      const card = document.createElement("div");
+      card.className = "admin-mobile-card px-4 py-3.5 space-y-3";
+
+      const head = document.createElement("div");
+      head.className = "flex items-center space-x-3 min-w-0";
+      const index = document.createElement("span");
+      index.className = "admin-mobile-label font-mono text-[11px] text-zinc-500 shrink-0";
+      index.textContent = String(i + 1);
+      const cover = document.createElement("img");
+      cover.src = `/rest/getCoverArt?id=${encodeURIComponent(t.id)}`;
+      cover.className = "w-10 h-10 rounded-lg bg-zinc-800 object-cover shadow-sm shrink-0";
+      cover.alt = "";
+      cover.onerror = function () {
+        this.onerror = null;
+        this.src = "/rest/getCoverArt?id=default";
+      };
+      const info = document.createElement("div");
+      info.className = "min-w-0 flex-1";
+      const title = document.createElement("div");
+      title.className = "admin-mobile-value text-sm font-semibold text-white truncate";
+      title.textContent = t.title || "";
+      const artist = document.createElement("div");
+      artist.className = "text-[11px] text-zinc-400 truncate mt-0.5";
+      artist.textContent = t.artist_name || "Unknown";
+      info.appendChild(title);
+      info.appendChild(artist);
+      head.appendChild(index);
+      head.appendChild(cover);
+      head.appendChild(info);
+
+      const meta = document.createElement("div");
+      meta.className = "grid grid-cols-3 gap-2 text-[11px]";
+      [
+        ["Format", fmt],
+        ["Size", sizeMb + " MB"],
+        ["Duration", fmtTime(t.duration)],
+      ].forEach(([labelText, valueText]) => {
+        const cell = document.createElement("div");
+        cell.className = "min-w-0";
+        const label = document.createElement("div");
+        label.className = "admin-mobile-label uppercase tracking-wide text-[10px] text-zinc-500";
+        label.textContent = labelText;
+        const value = document.createElement("div");
+        value.className = labelText === "Format"
+          ? "admin-mobile-value admin-chip font-mono text-zinc-300 truncate"
+          : "admin-mobile-value font-mono text-zinc-300 truncate";
+        value.textContent = valueText;
+        cell.appendChild(label);
+        cell.appendChild(value);
+        meta.appendChild(cell);
+      });
+
+      const actions = document.createElement("div");
+      actions.className = "admin-mobile-actions flex items-center justify-between gap-3";
+      const album = document.createElement("span");
+      album.className = "text-[11px] text-zinc-500 truncate min-w-0";
+      album.textContent = t.album_name || "Singles";
+      const mobilePlay = document.createElement("button");
+      mobilePlay.type = "button";
+      mobilePlay.className = "admin-icon-btn w-9 h-9 rounded-full bg-purple-600 hover:bg-purple-500 text-white inline-flex items-center justify-center transition shadow shrink-0";
+      mobilePlay.innerHTML = '<i class="fa-solid fa-play text-[10px] ml-0.5"></i>';
+      mobilePlay.addEventListener("click", () => playMini(t.id, t.title, t.artist_name || "", t.size));
+      actions.appendChild(album);
+      actions.appendChild(mobilePlay);
+
+      card.appendChild(head);
+      card.appendChild(meta);
+      card.appendChild(actions);
+      mobileList.appendChild(card);
+    }
   });
 }
 
@@ -302,6 +389,7 @@ function renderAlbums() {
     `;
   });
   container.innerHTML = html;
+  container.querySelectorAll(".glass-panel").forEach(card => card.classList.add("admin-panel"));
 }
 
 function renderArtists() {
@@ -328,12 +416,15 @@ function renderArtists() {
     `;
   });
   container.innerHTML = html;
+  container.querySelectorAll(".glass-panel").forEach(card => card.classList.add("admin-panel"));
 }
 
 async function loadLibrary() {
   const tbody = document.getElementById("media-table-body");
   const showLoadError = (message) => {
     if (tbody) tbody.innerHTML = `<tr><td colspan="8" class="text-center py-12 text-rose-400">${escapeHtml(message)}</td></tr>`;
+    const mobileList = document.getElementById("media-mobile-list");
+    if (mobileList) mobileList.innerHTML = `<div class="admin-mobile-card px-4 py-12 text-center text-rose-400">${escapeHtml(message)}</div>`;
     showMediaError(message);
   };
   try {
