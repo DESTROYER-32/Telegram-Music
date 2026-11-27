@@ -1,3 +1,4 @@
+import asyncio
 from typing import Optional
 from pyrogram import Client
 from Backend.config import Config
@@ -23,6 +24,14 @@ streamer: Optional[AudioStreamer] = None
 
 async def init_bot():
     global streamer
+    # StreamBot is constructed at import time, before asyncio.run() creates the
+    # loop that runs the app. Pyrogram binds Client.loop and Dispatcher.loop at
+    # construction and uses them to schedule plugin handler registration and
+    # dispatcher workers; on a stale loop those tasks never execute, so no
+    # Telegram command is ever processed. Rebind both to the active loop.
+    loop = asyncio.get_running_loop()
+    StreamBot.loop = loop
+    StreamBot.dispatcher.loop = loop
     LOGGER.info("Starting Telegram Bot Client...")
     await StreamBot.start()
     me = await StreamBot.get_me()

@@ -706,7 +706,7 @@
     const PROFILE_PREFERENCE_DEFAULTS = {
       replay_gain: true,
       autoplay: true,
-      lyrics_default: 'lyrics',
+      lyrics_default: 'artwork',
       volume: 1,
     };
     const profileOverrides = new Set();
@@ -744,7 +744,7 @@
       } catch (_) {}
       prefs.replay_gain = Boolean(prefs.replay_gain);
       prefs.autoplay = Boolean(prefs.autoplay);
-      prefs.lyrics_default = prefs.lyrics_default === 'artwork' ? 'artwork' : 'lyrics';
+      prefs.lyrics_default = prefs.lyrics_default === 'lyrics' ? 'lyrics' : 'artwork';
       const vol = Number(prefs.volume);
       prefs.volume = Number.isFinite(vol) ? Math.min(1, Math.max(0, vol)) : 1;
       return prefs;

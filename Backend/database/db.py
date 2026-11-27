@@ -169,7 +169,7 @@ PROFILE_PREFERENCE_DEFAULTS: Dict[str, Any] = {
     "streaming_quality": "auto",
     "replay_gain": True,
     "autoplay": True,
-    "lyrics_default": "lyrics",
+    "lyrics_default": "artwork",
     "volume": 1.0,
 }
 PROFILE_FORBIDDEN_FIELDS = frozenset({

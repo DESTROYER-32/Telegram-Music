@@ -343,8 +343,8 @@ document.addEventListener("DOMContentLoaded", async () => {
     ? Boolean(window.getProfilePreference("autoplay", true))
     : true;
   let npShowingLyrics = typeof window.getProfilePreference === "function"
-    ? window.getProfilePreference("lyrics_default", "lyrics") !== "artwork"
-    : true;
+    ? window.getProfilePreference("lyrics_default", "artwork") !== "artwork"
+    : false;
   let currentStarredIds = new Set();
   let userPlaylists = [];
 
