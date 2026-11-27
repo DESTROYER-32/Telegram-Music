@@ -8,6 +8,7 @@ All notable changes to this project are documented in this file.
 - Profile preferences for streaming quality, replay gain, autoplay, volume, and the now-playing default view.
 - Responsive player and admin pages, including mobile navigation and desktop full-screen mode.
 - Broader OpenSubsonic client compatibility and improved streaming error reporting.
+- MIT license and a public read-only live demo at https://tgmusic.duckdns.org/.
 
 ### Changed
 - The now-playing panel now opens with artwork by default instead of synced lyrics.

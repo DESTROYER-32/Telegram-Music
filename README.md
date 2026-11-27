@@ -6,6 +6,14 @@ Turn any Telegram channel into an unlimited cloud music library and stream your 
 
 ---
 
+## 🌐 Live Demo
+
+Try the public demo at **[https://tgmusic.duckdns.org/](https://tgmusic.duckdns.org/)**.
+
+Browsing and playback are live from the library; all write actions are disabled and admin details are redacted. Demo accounts: `user` / `user` (player only) and `admin` / `admin` (read-only admin view).
+
+---
+
 ## ✨ Key Features
 
 * **⚡ Direct Telegram Streaming:** Streams audio chunks directly from Telegram Data Centers on demand using MTProto byte ranges (`HTTP 206 Partial Content`). No downloading files to disk before playback.
