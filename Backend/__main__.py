@@ -34,7 +34,7 @@ from Backend.web.router import web_router
 app = FastAPI(
     title="Telegram Music Server",
     description="High-Res FLAC & MP3 streaming server powered by Telegram & OpenSubsonic",
-    version="1.0.0",
+    version="1.1.0",
 )
 
 # CORS middleware: only explicitly trusted origins may send credentialed
