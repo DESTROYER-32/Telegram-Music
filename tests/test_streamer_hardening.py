@@ -15,7 +15,7 @@ from Backend.streaming import streamer as streamer_module
 
 # Run in a fresh interpreter so a fake errors module cannot leak into other
 # tests. This mirrors Kurigram, where AuthKeyUnsynchronized does not exist.
-_FAKE_telegram_SCRIPT = """
+_FAKE_CLIENT_SCRIPT = """
 import sys
 import types
 
@@ -106,7 +106,7 @@ print("OK")
 def test_streamer_imports_without_auth_key_unsynchronized():
     root = Path(__file__).resolve().parents[1]
     result = subprocess.run(
-        [sys.executable, "-c", _FAKE_telegram_SCRIPT],
+        [sys.executable, "-c", _FAKE_CLIENT_SCRIPT],
         cwd=root,
         capture_output=True,
         text=True,
@@ -116,7 +116,7 @@ def test_streamer_imports_without_auth_key_unsynchronized():
     assert "OK" in result.stdout
 
 
-def test_auth_key_error_uses_rpc_id_from_telegram():
+def test_auth_key_error_uses_rpc_id_from_error_value():
     class Unsynchronized(Exception):
         ID = "AUTH_KEY_UNSYNCHRONIZED"
         NAME = None
@@ -134,13 +134,13 @@ def test_auth_key_error_uses_rpc_id_from_telegram():
 def test_generic_unauthorized_value_reports_unsynchronized_auth_key():
     from pyrogram.errors import Unauthorized
 
-    # Exact value captured in a real unknown_errors.txt from a telegram 2.3.69 run.
+    # Exact value captured from a live unknown_errors.txt run.
+    # Kurigram exposes ``value`` as a read-only property, so set it via the
+    # constructor.
     exc = Unauthorized("[401 AUTH_KEY_UNSYNCHRONIZED]")
-    exc.value = "[401 AUTH_KEY_UNSYNCHRONIZED]"
     assert streamer_module._is_auth_key_error(exc)
 
     unrelated = Unauthorized("[401 USER_DEACTIVATED]")
-    unrelated.value = "[401 USER_DEACTIVATED]"
     assert not streamer_module._is_auth_key_error(unrelated)
 
     class ClassLevelValue(Exception):
@@ -634,7 +634,7 @@ async def test_media_session_start_cancellation_stops_and_unregisters(monkeypatc
             self.stopped = False
 
         async def start(self):
-            # A half-started session may already be published by the client.
+            # A half-started session may already be published by Kurigram.
             client.media_sessions[1] = self
             raise asyncio.CancelledError()
 
@@ -812,3 +812,69 @@ async def test_caller_cancel_during_half_start_cleanup_beats_start_error(monkeyp
         await asyncio.wait_for(task, timeout=1)
     created[0].connection.close.assert_awaited_once()
     assert client.media_sessions == {}
+
+
+@pytest.mark.asyncio
+async def test_media_session_uses_kurigram_constructor_shape(monkeypatch):
+    client = SimpleNamespace(
+        media_sessions={},
+        storage=_Storage(),
+        get_dc_option=AsyncMock(
+            return_value=SimpleNamespace(ip_address="10.0.0.1", port=443)
+        ),
+    )
+    seen = {}
+
+    class SessionDouble:
+        def __init__(self, **kwargs):
+            seen.update(kwargs)
+
+        async def start(self):
+            return None
+
+        async def stop(self):
+            return None
+
+    monkeypatch.setattr(streamer_module, "_SESSION_NEEDS_DC_OPTION", True)
+    monkeypatch.setattr(streamer_module, "Session", SessionDouble)
+    streamer = streamer_module.AudioStreamer(client)  # type: ignore[arg-type]
+
+    await streamer._get_media_session(1, client=client)
+
+    client.get_dc_option.assert_awaited_once_with(1, is_media=True, ipv6=False)
+    assert seen["server_address"] == "10.0.0.1"
+    assert seen["port"] == 443
+    assert seen["auth_key"] == b"auth-key"
+    assert seen["is_media"] is True
+
+
+@pytest.mark.asyncio
+async def test_media_session_uses_keyword_constructor_shape(monkeypatch):
+    client = SimpleNamespace(
+        media_sessions={},
+        storage=_Storage(),
+        get_dc_option=AsyncMock(),
+    )
+    seen = {}
+
+    class SessionDouble:
+        def __init__(self, **kwargs):
+            seen.update(kwargs)
+
+        async def start(self):
+            return None
+
+        async def stop(self):
+            return None
+
+    monkeypatch.setattr(streamer_module, "_SESSION_NEEDS_DC_OPTION", False)
+    monkeypatch.setattr(streamer_module, "Session", SessionDouble)
+    streamer = streamer_module.AudioStreamer(client)  # type: ignore[arg-type]
+
+    await streamer._get_media_session(1, client=client)
+
+    client.get_dc_option.assert_not_awaited()
+    assert seen["auth_key"] == b"auth-key"
+    assert seen["is_media"] is True
+    assert "server_address" not in seen
+    assert "port" not in seen

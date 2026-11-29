@@ -2314,3 +2314,34 @@ async def test_schedule_pending_reload_refuses_work_after_shutdown(monkeypatch):
     finally:
         await _cleanup_pending_reload()
         monkeypatch.undo()
+
+
+@pytest.mark.asyncio
+async def test_reply_text_uses_kurigram_preview_options(monkeypatch):
+    class LinkPreviewOptions:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    monkeypatch.setattr(start_module, "_LINK_PREVIEW_OPTIONS", LinkPreviewOptions)
+    message = _message()
+
+    await start_module._reply_text(message, "hello", disable_web_page_preview=True)
+
+    kwargs = message.reply_text.call_args.kwargs
+    assert "disable_web_page_preview" not in kwargs
+    assert kwargs["link_preview_options"].kwargs == {"is_disabled": True}
+
+
+@pytest.mark.asyncio
+async def test_reply_text_uses_preview_flags_without_options_class(monkeypatch):
+    monkeypatch.setattr(start_module, "_LINK_PREVIEW_OPTIONS", None)
+    message = _message()
+
+    await start_module._reply_text(
+        message, "hello", disable_web_page_preview=True, quote=True
+    )
+
+    kwargs = message.reply_text.call_args.kwargs
+    assert kwargs["disable_web_page_preview"] is True
+    assert kwargs["quote"] is True
+    assert "link_preview_options" not in kwargs

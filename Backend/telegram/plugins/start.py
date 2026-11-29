@@ -2,7 +2,7 @@ import asyncio
 import html
 import time
 from typing import Any, Dict, Optional
-from pyrogram import Client, enums, filters
+from pyrogram import Client, enums, filters, types
 from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from Backend.config import Config
 from Backend.database.db import MusicDB
@@ -14,6 +14,57 @@ from Backend.telegram.scanner import needs_initial_chunk, process_audio_message
 # an allowed user must not be able to mint an unlimited number of them.
 TOKEN_COOLDOWN_SECONDS = 60
 _token_cooldowns: Dict[int, float] = {}
+
+# Kurigram exposes ``link_preview_options`` for preview control. Detect its
+# availability at import time so handlers use the right keyword for this API.
+_LINK_PREVIEW_OPTIONS = getattr(types, "LinkPreviewOptions", None)
+
+
+async def _reply_text(
+    message: Message,
+    text: str,
+    *,
+    parse_mode: Optional[enums.ParseMode] = None,
+    reply_markup: Any = None,
+    disable_web_page_preview: bool = False,
+    quote: bool = False,
+) -> Optional[Message]:
+    """Send a reply using the preview/quote API supported by the installed fork."""
+    options: Dict[str, Any] = {}
+    if parse_mode is not None:
+        options["parse_mode"] = parse_mode
+    if reply_markup is not None:
+        options["reply_markup"] = reply_markup
+    if disable_web_page_preview:
+        if _LINK_PREVIEW_OPTIONS is not None:
+            options["link_preview_options"] = _LINK_PREVIEW_OPTIONS(is_disabled=True)
+        else:
+            options["disable_web_page_preview"] = True
+    if quote and _LINK_PREVIEW_OPTIONS is None:
+        options["quote"] = True
+    return await message.reply_text(text, **options)
+
+
+async def _edit_text(
+    message: Message,
+    text: str,
+    *,
+    parse_mode: Optional[enums.ParseMode] = None,
+    reply_markup: Any = None,
+    disable_web_page_preview: bool = False,
+) -> Any:
+    """Edit a message using the preview API supported by the installed fork."""
+    options: Dict[str, Any] = {}
+    if parse_mode is not None:
+        options["parse_mode"] = parse_mode
+    if reply_markup is not None:
+        options["reply_markup"] = reply_markup
+    if disable_web_page_preview:
+        if _LINK_PREVIEW_OPTIONS is not None:
+            options["link_preview_options"] = _LINK_PREVIEW_OPTIONS(is_disabled=True)
+        else:
+            options["disable_web_page_preview"] = True
+    return await message.edit_text(text, **options)
 
 
 def is_owner(user_id: Optional[int]) -> bool:
@@ -107,7 +158,8 @@ async def start_handler(client: Client, message: Message):
         f"📡 <b>Subsonic Endpoint:</b> <code>{base_url}/rest</code>\n\n"
         "💡 <i>Tip: You can also forward any FLAC or MP3 directly to this bot to add it instantly to your library!</i>"
     )
-    await message.reply_text(
+    await _reply_text(
+        message,
         text,
         reply_markup=start_markup(),
         parse_mode=enums.ParseMode.HTML,
@@ -166,14 +218,17 @@ async def direct_audio_upload_handler(client: Client, message: Message):
     if not media:
         return
 
-    wait_msg = await message.reply_text("⏳ Processing audio metadata...", quote=True)
+    wait_msg = await _reply_text(message, "⏳ Processing audio metadata...", quote=True)
+    if wait_msg is None:
+        LOGGER.warning("Could not send processing status for user %s", user_id)
+        return
     try:
         track_id = await process_audio_message(
             message, fetch_chunk=needs_initial_chunk(message)
         )
     except Exception as exc:
         LOGGER.warning(f"Direct upload ingest failed for {user_id}: {exc}")
-        await wait_msg.edit_text("❌ Could not index this file. Please try again later.")
+        await _edit_text(wait_msg, "❌ Could not index this file. Please try again later.")
         return
     if track_id:
         data = extract_metadata_from_message(message) or {}
@@ -184,7 +239,8 @@ async def direct_audio_upload_handler(client: Client, message: Message):
         artist = html_escape(data.get("artist_name"))
         album = html_escape(data.get("album_name"))
         suffix = html_escape(data.get("suffix") or "").upper()
-        await wait_msg.edit_text(
+        await _edit_text(
+            wait_msg,
             f"✅ <b>Track Indexed Successfully!</b>\n\n"
             f"🎵 <b>Title:</b> {title}\n"
             f"👤 <b>Artist:</b> {artist}\n"
@@ -195,7 +251,7 @@ async def direct_audio_upload_handler(client: Client, message: Message):
             disable_web_page_preview=True,
         )
     else:
-        await wait_msg.edit_text("❌ Not a supported audio format or failed to extract metadata.")
+        await _edit_text(wait_msg, "❌ Not a supported audio format or failed to extract metadata.")
 
 
 @Client.on_callback_query()
@@ -293,7 +349,8 @@ async def callback_query_handler(client: Client, query: CallbackQuery):
             f"🔗 <b>Web Player:</b> <a href='{base_url}'>{base_url}</a>\n"
             f"📡 <b>Subsonic Endpoint:</b> <code>{base_url}/rest</code>"
         )
-        await query.message.edit_text(
+        await _edit_text(
+            query.message,
             text,
             reply_markup=start_markup(),
             parse_mode=enums.ParseMode.HTML,
@@ -409,7 +466,8 @@ async def user_token_handler(client: Client, message: Message):
 
     # The command is private-only and reply_text sends the secret solely to
     # the requester's private chat with this bot.
-    await message.reply_text(
+    await _reply_text(
+        message,
         text,
         parse_mode=enums.ParseMode.HTML,
         disable_web_page_preview=True,

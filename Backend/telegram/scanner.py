@@ -291,8 +291,10 @@ async def probe_last_message_id(client: Client, chat_id: int) -> Optional[int]:
 
     # Fallback to probe message send & delete if permissions allow
     try:
-        msg = await client.send_message(chat_id, "🔍 Indexing library...")
-        last_id = msg.id
+        probe_msg = await client.send_message(chat_id, "🔍 Indexing library...")
+        if probe_msg is None:
+            raise TypeError("send_message returned no message")
+        last_id = probe_msg.id
         await client.delete_messages(chat_id, last_id)
         return last_id
     except Exception as e:
@@ -786,7 +788,7 @@ class ChannelScanManager:
                         LOGGER.warning(
                             f"Bot @{bot_name} FloodWait {e.value}s on {cid} during {phase}. Sleeping..."
                         )
-                        await asyncio.sleep(e.value)
+                        await asyncio.sleep(float(e.value or 0))
                     except Exception as e:
                         LOGGER.error(
                             f"Bot @{bot_name} {phase} fetch failed for "

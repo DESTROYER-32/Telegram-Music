@@ -4,7 +4,7 @@ import inspect
 import math
 import random
 import re
-from typing import Any, AsyncGenerator, Deque, Dict, Optional, Tuple
+from typing import Any, AsyncGenerator, Deque, Dict, Optional, Tuple, cast
 import uuid
 import pyrogram.errors as pyrogram_errors
 from pyrogram import Client, raw
@@ -39,6 +39,23 @@ CLEANUP_FINAL_WAIT_SECONDS = 0.25
 PRODUCER_CANCEL_TIMEOUT_SECONDS = 0.5
 
 
+# Kurigram's Session/Auth constructors take a resolved DC endpoint.
+# Detect the installed constructor shape once at import.
+_SESSION_PARAMS = inspect.signature(Session.__init__).parameters
+_SESSION_NEEDS_DC_OPTION = "server_address" in _SESSION_PARAMS and "port" in _SESSION_PARAMS
+
+
+async def _get_session_endpoint(client: Any, dc_id: int) -> Tuple[str, int]:
+    """Resolve the DC endpoint required by Kurigram's Session constructor."""
+    getter = getattr(client, "get_dc_option", None)
+    if getter is None:
+        # Test doubles do not model DC discovery; Session is patched in those
+        # tests, so a placeholder endpoint is sufficient.
+        return "localhost", 443
+    dc_option = await getter(dc_id, is_media=True, ipv6=getattr(client, "ipv6", False))
+    return dc_option.ip_address, dc_option.port
+
+
 # Kurigram does not export AuthKeyUnsynchronized (pyrogram 2.2.x does).
 # Include it only when the installed library provides it; otherwise the RPC
 # name check in _is_auth_key_error() still recognises AUTH_KEY_UNSYNCHRONIZED.
@@ -58,8 +75,8 @@ _FILE_REFERENCE_ERRORS: Tuple[type, ...] = (
     FileReferenceExpired, FileReferenceEmpty, FileReferenceInvalid
 )
 # Kurigram exports the 406 error as ``FilerefUpgradeNeeded``;
-# older pyrogram builds do not. Check the real wheel name as well as the legacy
-# spelling, while the RPC-name set below remains the fallback for both.
+# Older pyrogram builds do not. Check the real wheel name and alternate
+# spelling; the RPC-name set below remains the fallback.
 _FileReferenceUpgradeNeeded = getattr(pyrogram_errors, "FilerefUpgradeNeeded", None)
 if not isinstance(_FileReferenceUpgradeNeeded, type) or not issubclass(_FileReferenceUpgradeNeeded, BaseException):
     _FileReferenceUpgradeNeeded = getattr(pyrogram_errors, "FileReferenceUpgradeNeeded", None)
@@ -483,14 +500,37 @@ class AudioStreamer:
             test_mode = await active_client.storage.test_mode()
             current_dc = await active_client.storage.dc_id()
 
-            # Kurigram accepts these call shapes/attributes at runtime,
-            # but its shipped stubs describe an older Auth/Session API.
+            server_address: Optional[str] = None
+            port: Optional[int] = None
+            if _SESSION_NEEDS_DC_OPTION:
+                server_address, port = await _get_session_endpoint(active_client, dc_id)
+
+            # Kurigram exposes Auth/Session constructor keywords. Keyword arguments keep
+            # one call path across its supported versions.
             if dc_id != current_dc:
-                auth_key = await Auth(active_client, dc_id, test_mode).create()  # type: ignore[call-arg,arg-type]
+                auth_kwargs: Dict[str, Any] = {
+                    "client": active_client,
+                    "dc_id": dc_id,
+                    "test_mode": bool(test_mode),
+                }
+                if server_address is not None and port is not None:
+                    auth_kwargs["server_address"] = server_address
+                    auth_kwargs["port"] = port
+                auth_key = await Auth(**auth_kwargs).create()
             else:
                 auth_key = await active_client.storage.auth_key()
 
-            session = Session(active_client, dc_id, auth_key, test_mode, is_media=True)  # type: ignore[call-arg]
+            session_kwargs: Dict[str, Any] = {
+                "client": active_client,
+                "dc_id": dc_id,
+                "auth_key": auth_key,
+                "test_mode": bool(test_mode),
+                "is_media": True,
+            }
+            if server_address is not None and port is not None:
+                session_kwargs["server_address"] = server_address
+                session_kwargs["port"] = port
+            session = Session(**session_kwargs)
             session.no_updates = True  # type: ignore[attr-defined]
             session.timeout = 30  # type: ignore[attr-defined]
             session.sleep_threshold = 60  # type: ignore[attr-defined]
@@ -564,8 +604,8 @@ class AudioStreamer:
     @staticmethod
     def _get_location(file_id: FileId) -> raw.types.InputDocumentFileLocation:
         return raw.types.InputDocumentFileLocation(
-            id=file_id.media_id,
-            access_hash=file_id.access_hash,
+            id=cast(int, file_id.media_id),
+            access_hash=cast(int, file_id.access_hash),
             file_reference=file_id.file_reference,
             thumb_size=file_id.thumbnail_size,
         )
@@ -733,7 +773,7 @@ class AudioStreamer:
                     except FloodWait as fw:
                         LOGGER.warning("FloodWait of %s seconds on worker #%s", fw.value, c_idx)
                         tries += 1
-                        await asyncio.sleep(float(fw.value) + random.uniform(0.5, 1.5))
+                        await asyncio.sleep(float(fw.value or 0) + random.uniform(0.5, 1.5))
                     except Exception as e:
                         client_failures[c_idx] = client_failures.get(c_idx, 0) + 1
                         if _is_auth_key_error(e):
