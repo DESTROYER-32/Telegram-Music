@@ -23,6 +23,7 @@ from Backend.security import (
     password_needs_upgrade,
     verify_password,
 )
+from Backend.metadata.tags import clean_str
 from Backend.metadata.dedupe import (
     canonical_song_id,
     dedupe_key,
@@ -94,6 +95,7 @@ async def init_db(*, skip_weak_credential_seed: bool = False):
         await _db.channels.create_index([("channel_id", 1)], unique=True)
         await _db.playback_history.create_index([("timestamp", -1)])
         await _db.playback_history.create_index([("track_id", 1)])
+        await _db.playback_history.create_index([("username", 1), ("timestamp", -1)])
         await _db.tracks.create_index([("play_count", -1)])
         await _db.playlists.create_index([("id", 1)], unique=True)
         await _db.stars.create_index([("username", 1), ("item_id", 1), ("type", 1)], unique=True)
@@ -383,12 +385,17 @@ class MusicDB:
         Upsert a track and automatically maintain Artist and Album records.
         Source variants stay in MongoDB; only the best quality is surfaced.
         """
-        title = data.get("title", "Unknown Title").strip() or "Unknown Title"
-        artist_name = data.get("artist_name", "Unknown Artist").strip() or "Unknown Artist"
-        album_name = data.get("album_name", "Unknown Album").strip() or "Unknown Album"
+        title = clean_str(data.get("title") or "") or "Unknown Title"
+        artist_name = clean_str(data.get("artist_name") or "") or "Unknown Artist"
+        album_name = clean_str(data.get("album_name") or "") or "Singles"
 
-        artist_id = make_id(artist_name)
-        album_id = make_id(f"{artist_name} - {album_name}")
+        artist_id = make_id(artist_name.lower())
+        album_key = album_name.strip().lower()
+        if album_key in {"singles", "unknown album", "unknown", ""}:
+            album_name = "Singles"
+            album_id = make_id(f"{artist_name.lower()}::__singles__")
+        else:
+            album_id = make_id(f"{artist_name.lower()}::{album_name.lower()}")
         track_id = make_id(f"{data['channel_id']}_{data['message_id']}")
 
         data["id"] = track_id
@@ -1148,7 +1155,7 @@ class MusicDB:
 
     @staticmethod
     async def get_analytics_summary() -> Dict[str, Any]:
-        """Aggregate telemetry stats: today's streams, total bandwidth, top tracks/artists."""
+        """Aggregate telemetry stats: today streams, total bandwidth, top tracks/artists."""
         from datetime import datetime, timezone
 
         now = datetime.now(timezone.utc)
@@ -1224,6 +1231,94 @@ class MusicDB:
             "top_tracks": top_tracks,
             "top_artists": top_artists,
             "clients": clients,
+        }
+
+    @staticmethod
+    async def get_user_wrap(username: str, period: str = "30d") -> Dict[str, Any]:
+        """Per-user listening recap (Wrap) for a time window."""
+        u = (username or "admin").lower().strip() or "admin"
+        since = MusicDB._period_since(period)
+        match: Dict[str, Any] = {"username": u}
+        if since is not None:
+            match["timestamp"] = {"$gte": since}
+
+        cursor = _db.playback_history.find(
+            match,
+            {"_id": 0, "track_id": 1, "title": 1, "artist_name": 1, "album_name": 1, "duration": 1, "timestamp": 1},
+        ).sort("timestamp", -1).limit(10000)
+        rows = await cursor.to_list(10000)
+        total_plays = len(rows)
+        total_seconds = sum(int(r.get("duration") or 0) for r in rows)
+        unique_tracks = len({r.get("track_id") for r in rows if r.get("track_id")})
+        unique_artists = len({(r.get("artist_name") or "").strip().lower() for r in rows if (r.get("artist_name") or "").strip()})
+
+        track_counts: Dict[str, Dict[str, Any]] = {}
+        for r in rows:
+            tid = r.get("track_id")
+            if not tid:
+                continue
+            e = track_counts.setdefault(
+                tid,
+                {
+                    "track_id": tid,
+                    "title": r.get("title") or "Unknown",
+                    "artist_name": r.get("artist_name") or "Unknown",
+                    "album_name": r.get("album_name") or "",
+                    "plays": 0,
+                    "seconds": 0,
+                },
+            )
+            e["plays"] += 1
+            e["seconds"] += int(r.get("duration") or 0)
+        top_tracks = sorted(track_counts.values(), key=lambda x: (x["plays"], x["seconds"]), reverse=True)[:10]
+
+        artist_counts: Dict[str, Dict[str, Any]] = {}
+        for r in rows:
+            name = (r.get("artist_name") or "Unknown").strip() or "Unknown"
+            key = name.lower()
+            e = artist_counts.setdefault(key, {"name": name, "plays": 0, "seconds": 0})
+            e["plays"] += 1
+            e["seconds"] += int(r.get("duration") or 0)
+        top_artists = sorted(artist_counts.values(), key=lambda x: (x["plays"], x["seconds"]), reverse=True)[:10]
+
+        album_counts: Dict[str, Dict[str, Any]] = {}
+        for r in rows:
+            name = (r.get("album_name") or "Singles").strip() or "Singles"
+            key = name.lower()
+            e = album_counts.setdefault(key, {"name": name, "artist_name": r.get("artist_name") or "", "plays": 0})
+            e["plays"] += 1
+        top_albums = sorted(album_counts.values(), key=lambda x: x["plays"], reverse=True)[:10]
+
+        by_day: Dict[str, int] = {}
+        for r in rows:
+            ts = r.get("timestamp")
+            if not ts:
+                continue
+            try:
+                from datetime import datetime, timezone
+                day = datetime.fromtimestamp(float(ts), tz=timezone.utc).strftime("%Y-%m-%d")
+            except Exception:
+                continue
+            by_day[day] = by_day.get(day, 0) + 1
+        daily = [{"day": k, "plays": by_day[k]} for k in sorted(by_day.keys())][-90]
+
+        first = rows[-1] if rows else None
+        last = rows[0] if rows else None
+        return {
+            "username": u,
+            "period": (period or "30d").lower().strip(),
+            "period_label": MusicDB._period_label(period),
+            "total_plays": total_plays,
+            "total_minutes": round(total_seconds / 60, 1),
+            "total_hours": round(total_seconds / 3600, 2),
+            "unique_tracks": unique_tracks,
+            "unique_artists": unique_artists,
+            "top_tracks": top_tracks,
+            "top_artists": top_artists,
+            "top_albums": top_albums,
+            "daily": daily,
+            "first_play": {"title": first.get("title"), "artist_name": first.get("artist_name"), "timestamp": first.get("timestamp")} if first else None,
+            "latest_play": {"title": last.get("title"), "artist_name": last.get("artist_name"), "timestamp": last.get("timestamp")} if last else None,
         }
 
     # --- Playlists ---
@@ -2213,6 +2308,77 @@ class MusicDB:
     # --- Smart Playlists ---
 
     @staticmethod
+    def _period_since(period: str) -> Optional[float]:
+        now = time.time()
+        p = (period or "all").lower().strip()
+        if p in ("all", "alltime", "all-time"):
+            return None
+        if p in ("7d", "7days", "week"):
+            return now - 7 * 86400
+        if p in ("30d", "30days", "month"):
+            return now - 30 * 86400
+        if p in ("90d", "90days", "3months"):
+            return now - 90 * 86400
+        if p in ("year", "1y", "365d", "this-year"):
+            return now - 365 * 86400
+        if p in ("today", "1d"):
+            return now - 86400
+        # explicit year like "2026"
+        if p.isdigit() and len(p) == 4:
+            try:
+                from datetime import datetime, timezone
+                dt = datetime(int(p), 1, 1, tzinfo=timezone.utc)
+                return dt.timestamp()
+            except Exception:
+                return None
+        return None
+
+    @staticmethod
+    def _period_label(period: str) -> str:
+        labels = {
+            "all": "All Time", "alltime": "All Time", "all-time": "All Time",
+            "7d": "Last 7 Days", "7days": "Last 7 Days", "week": "Last 7 Days",
+            "30d": "Last 30 Days", "30days": "Last 30 Days", "month": "Last 30 Days",
+            "90d": "Last 90 Days", "90days": "Last 90 Days", "3months": "Last 90 Days",
+            "year": "Last Year", "1y": "Last Year", "365d": "Last Year", "this-year": "This Year",
+            "today": "Today", "1d": "Today",
+        }
+        p = (period or "all").lower().strip()
+        if p in labels:
+            return labels[p]
+        if p.isdigit() and len(p) == 4:
+            return p
+        return "All Time"
+
+    @staticmethod
+    async def _tracks_by_play_history(username: str, since: Optional[float], limit: int = 50) -> List[Dict[str, Any]]:
+        u = (username or "admin").lower().strip()
+        match: Dict[str, Any] = {"username": u, "track_id": {"$nin": [None, ""]}}
+        if since is not None:
+            match["timestamp"] = {"$gte": since}
+        pipeline = [
+            {"$match": match},
+            {"$group": {"_id": "$track_id", "plays": {"$sum": 1}, "last_ts": {"$max": "$timestamp"}}},
+            {"$sort": {"plays": -1, "last_ts": -1}},
+            {"$limit": limit},
+        ]
+        rows = await _db.playback_history.aggregate(pipeline).to_list(limit)
+        ids = [r["_id"] for r in rows if r.get("_id")]
+        if not ids:
+            return []
+        tracks = await MusicDB.get_tracks_by_ids(ids)
+        by_id = {t["id"]: t for t in tracks}
+        plays = {r["_id"]: r.get("plays", 0) for r in rows}
+        ordered = []
+        for tid in ids:
+            t = by_id.get(tid)
+            if t:
+                t = dict(t)
+                t["recent_play_count"] = plays.get(tid, 0)
+                ordered.append(t)
+        return ordered
+
+    @staticmethod
     async def get_smart_playlist(smart_id: str, username: str = "admin") -> Optional[Dict[str, Any]]:
         tracks = []
         name = ""
@@ -2249,6 +2415,60 @@ class MusicDB:
             comment = "Dynamic randomized 100-track mix"
             pipeline = [{"$sample": {"size": 500}}, {"$project": {"_id": 0}}]
             tracks = MusicDB._dedupe_docs(await _db.tracks.aggregate(pipeline).to_list(500))[:100]
+        elif smart_id == "smart-on-repeat":
+            name = "On Repeat"
+            comment = f"Your most played tracks in the last 30 days"
+            tracks = await MusicDB._tracks_by_play_history(u, MusicDB._period_since("30d"), limit=50)
+            if not tracks:
+                cursor = _db.tracks.find({"play_count": {"$gt": 0}}, {"_id": 0}).sort("play_count", -1).limit(250)
+                tracks = MusicDB._dedupe_docs(await cursor.to_list(250))[:50]
+        elif smart_id == "smart-your-top":
+            name = "Your Top Songs"
+            comment = f"Your all-time most played tracks"
+            tracks = await MusicDB._tracks_by_play_history(u, None, limit=50)
+            if not tracks:
+                cursor = _db.tracks.find({"play_count": {"$gt": 0}}, {"_id": 0}).sort("play_count", -1).limit(250)
+                tracks = MusicDB._dedupe_docs(await cursor.to_list(250))[:50]
+        elif smart_id == "smart-never-played":
+            name = "Never Played"
+            comment = "Tracks you haven't streamed yet"
+            played_pipeline = [
+                {"$match": {"username": u, "track_id": {"$nin": [None, ""]}}},
+                {"$group": {"_id": "$track_id"}},
+            ]
+            played = await _db.playback_history.aggregate(played_pipeline).to_list(5000)
+            played_ids = [r["_id"] for r in played if r.get("_id")]
+            q: Dict[str, Any] = {}
+            if played_ids:
+                q["id"] = {"$nin": played_ids}
+            cursor = _db.tracks.find(q, {"_id": 0}).sort("created_at", -1).limit(300)
+            tracks = MusicDB._dedupe_docs(await cursor.to_list(300))[:50]
+        elif smart_id == "smart-new-this-week":
+            name = "New This Week"
+            comment = "Tracks added in the last 7 days"
+            since = time.time() - 7 * 86400
+            cursor = _db.tracks.find({"created_at": {"$gte": since}}, {"_id": 0}).sort("created_at", -1).limit(300)
+            tracks = MusicDB._dedupe_docs(await cursor.to_list(300))[:100]
+        elif smart_id == "smart-throwback":
+            name = "Throwback Mix"
+            comment = "A random mix from your older library"
+            cutoff = time.time() - 30 * 86400
+            pipeline = [
+                {"$match": {"created_at": {"$lt": cutoff}}},
+                {"$sample": {"size": 300}},
+                {"$project": {"_id": 0}},
+            ]
+            tracks = MusicDB._dedupe_docs(await _db.tracks.aggregate(pipeline).to_list(300))[:100]
+            if not tracks:
+                pipeline = [{"$sample": {"size": 200}}, {"$project": {"_id": 0}}]
+                tracks = MusicDB._dedupe_docs(await _db.tracks.aggregate(pipeline).to_list(200))[:50]
+        elif smart_id.startswith("smart-genre-"):
+            genre = smart_id[len("smart-genre-"):].replace("-", " ").strip()
+            if not genre:
+                return None
+            name = f"{genre.title()} Mix"
+            comment = f"Tracks in {genre}"
+            tracks = await MusicDB.get_songs_by_genre(genre, count=100, offset=0)
         else:
             return None
 

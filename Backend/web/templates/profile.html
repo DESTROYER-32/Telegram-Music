@@ -91,6 +91,42 @@
         </div>
       </section>
 
+      <!-- Listening Wrap / Recap -->
+      <section class="glass-panel p-6 bg-zinc-900/40 space-y-5">
+        <div class="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
+          <div>
+            <h2 class="text-sm font-bold text-white uppercase tracking-wider text-purple-400">Your Listening Wrap</h2>
+            <p class="text-xs text-zinc-400 mt-0.5">A personal recap based on your playback history.</p>
+          </div>
+          <select id="wrap-period" onchange="loadWrap()" class="field h-10 px-3 text-xs w-full sm:w-auto">
+            <option value="7d">Last 7 days</option>
+            <option value="30d" selected>Last 30 days</option>
+            <option value="90d">Last 90 days</option>
+            <option value="year">Last year</option>
+            <option value="all">All time</option>
+          </select>
+        </div>
+
+        <div id="wrap-summary" class="grid grid-cols-2 sm:grid-cols-4 gap-3">
+          <div class="rounded-xl border border-zinc-800 bg-zinc-950/40 p-4"><div class="text-[11px] text-zinc-500 uppercase tracking-wider">Plays</div><div id="wrap-plays" class="text-2xl font-bold text-white mt-1">-</div></div>
+          <div class="rounded-xl border border-zinc-800 bg-zinc-950/40 p-4"><div class="text-[11px] text-zinc-500 uppercase tracking-wider">Minutes</div><div id="wrap-minutes" class="text-2xl font-bold text-white mt-1">-</div></div>
+          <div class="rounded-xl border border-zinc-800 bg-zinc-950/40 p-4"><div class="text-[11px] text-zinc-500 uppercase tracking-wider">Tracks</div><div id="wrap-tracks" class="text-2xl font-bold text-white mt-1">-</div></div>
+          <div class="rounded-xl border border-zinc-800 bg-zinc-950/40 p-4"><div class="text-[11px] text-zinc-500 uppercase tracking-wider">Artists</div><div id="wrap-artists" class="text-2xl font-bold text-white mt-1">-</div></div>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div class="rounded-xl border border-zinc-800 bg-zinc-950/30 p-4">
+            <p class="label-caps mb-3">Top Tracks</p>
+            <div id="wrap-top-tracks" class="space-y-2 text-xs text-zinc-400">No listening data yet.</div>
+          </div>
+          <div class="rounded-xl border border-zinc-800 bg-zinc-950/30 p-4">
+            <p class="label-caps mb-3">Top Artists</p>
+            <div id="wrap-top-artists" class="space-y-2 text-xs text-zinc-400">No listening data yet.</div>
+          </div>
+        </div>
+        <p id="wrap-note" class="text-[11px] text-zinc-500"></p>
+      </section>
+
       <!-- Playback preferences -->
       <section class="glass-panel p-6 bg-zinc-900/40 space-y-5">
         <div>
@@ -652,6 +688,50 @@
     }
   }
 
+  async function loadWrap() {
+    const period = document.getElementById('wrap-period')?.value || '30d';
+    const note = document.getElementById('wrap-note');
+    try {
+      const res = await fetch('/api/me/wrap?period=' + encodeURIComponent(period), { credentials: 'same-origin' });
+      if (!res.ok) throw new Error(await window.responseErrorMessage(res, 'Failed to load wrap'));
+      const w = await res.json();
+      document.getElementById('wrap-plays').textContent = w.total_plays ?? 0;
+      document.getElementById('wrap-minutes').textContent = w.total_minutes ?? 0;
+      document.getElementById('wrap-tracks').textContent = w.unique_tracks ?? 0;
+      document.getElementById('wrap-artists').textContent = w.unique_artists ?? 0;
+
+      const tt = document.getElementById('wrap-top-tracks');
+      const ta = document.getElementById('wrap-top-artists');
+      const tracks = w.top_tracks || [];
+      const artists = w.top_artists || [];
+      tt.innerHTML = tracks.length ? tracks.slice(0,5).map((t, i) => `
+        <div class="flex items-center justify-between gap-3">
+          <div class="min-w-0 flex items-center gap-2">
+            <span class="text-[10px] font-mono text-zinc-600 w-4">${i+1}</span>
+            <div class="min-w-0">
+              <div class="text-zinc-200 truncate">${escapeHtml(t.title || 'Unknown')}</div>
+              <div class="text-[11px] text-zinc-500 truncate">${escapeHtml(t.artist_name || '')}</div>
+            </div>
+          </div>
+          <span class="text-[11px] text-purple-300 font-mono shrink-0">${t.plays} plays</span>
+        </div>`).join('') : '<div class="text-zinc-500">No plays in this period yet.</div>';
+
+      ta.innerHTML = artists.length ? artists.slice(0,5).map((a, i) => `
+        <div class="flex items-center justify-between gap-3">
+          <div class="min-w-0 flex items-center gap-2">
+            <span class="text-[10px] font-mono text-zinc-600 w-4">${i+1}</span>
+            <div class="text-zinc-200 truncate">${escapeHtml(a.name || 'Unknown')}</div>
+          </div>
+          <span class="text-[11px] text-purple-300 font-mono shrink-0">${a.plays} plays</span>
+        </div>`).join('') : '<div class="text-zinc-500">No artist data yet.</div>';
+
+      if (note) note.textContent = w.total_plays ? `Period: ${w.period_label}. ${w.total_hours} hours listened.` : 'Play some music to build your wrap.';
+    } catch (err) {
+      console.error(err);
+      if (note) note.textContent = 'Could not load your wrap right now.';
+    }
+  }
+
   document.addEventListener('tgmusic-profile-preference-change', syncPreferenceControls);
   document.addEventListener('tgmusic-quality-change', syncPreferenceControls);
 
@@ -659,7 +739,7 @@
     syncPreferenceControls();
     const profile = window.tgmusicProfile || await window.tgmusicProfilePromise;
     applyProfileToForm(profile);
-    await Promise.all([loadSessions(), loadProfileTokens()]);
+    await Promise.all([loadSessions(), loadProfileTokens(), loadWrap()]);
   });
 </script>
 {% endblock %}

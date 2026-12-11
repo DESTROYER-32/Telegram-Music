@@ -1255,6 +1255,45 @@ document.addEventListener("DOMContentLoaded", async () => {
         `).join("");
       }
 
+      // Smart mixes
+      try {
+        const mixRes = await fetch('/api/discover');
+        if (mixRes.ok) {
+          const mixData = await mixRes.json();
+          const mixes = (mixData.mixes || []).filter(m => (m.song_count || 0) > 0 || String(m.id||'').startsWith('smart-'));
+          const mixGrid = document.getElementById('home-mixes-grid');
+          if (mixGrid) {
+            const icons = {
+              'smart-on-repeat': 'fa-repeat text-emerald-400',
+              'smart-your-top': 'fa-chart-line text-purple-400',
+              'smart-recently-played': 'fa-clock-rotate-left text-blue-400',
+              'smart-recently-added': 'fa-sparkles text-cyan-400',
+              'smart-top-played': 'fa-fire text-amber-400',
+              'smart-never-played': 'fa-compass text-rose-400',
+              'smart-new-this-week': 'fa-calendar-week text-lime-400',
+              'smart-throwback': 'fa-hourglass-half text-orange-400',
+              'smart-random-100': 'fa-shuffle text-fuchsia-400',
+            };
+            mixGrid.innerHTML = mixes.slice(0, 10).map((m) => {
+              const icon = icons[m.id] || 'fa-music text-purple-400';
+              return `
+              <div onclick="loadSmartPlaylist('${escapeHtml(m.id)}')" class="glass-card p-3 rounded-2xl cursor-pointer group space-y-3">
+                <div class="relative rounded-xl overflow-hidden aspect-square bg-gradient-to-br from-zinc-800 to-zinc-900 flex items-center justify-center">
+                  <i class="fa-solid ${icon} text-3xl"></i>
+                  <button onclick="event.stopPropagation(); loadSmartPlaylist('${escapeHtml(m.id)}')" class="play-overlay-btn absolute bottom-2 right-2 w-11 h-11 rounded-full bg-purple-500 text-white flex items-center justify-center shadow-lg shadow-purple-500/30 hover:scale-110" aria-label="Open mix">
+                    <i class="fa-solid fa-play ml-0.5 text-sm"></i>
+                  </button>
+                </div>
+                <div class="space-y-0.5 truncate">
+                  <div class="text-xs font-bold text-white truncate">${escapeHtml(m.name)}</div>
+                  <div class="text-[11px] text-zinc-400 truncate">${escapeHtml(m.comment || (m.song_count ? m.song_count + ' tracks' : 'Auto mix'))}</div>
+                </div>
+              </div>`;
+            }).join('') || '<div class="text-xs text-zinc-500">No mixes yet — play some music first.</div>';
+          }
+        }
+      } catch (e) { console.warn('Discover load failed', e); }
+
       // Recently Added Carousel
       const recentCarousel = document.getElementById("home-recent-carousel");
       if (recentCarousel && data.recently_added) {
