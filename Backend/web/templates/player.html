@@ -98,13 +98,25 @@
       <!-- Playlists Scroll List -->
       <div id="sidebar-playlists" class="flex-1 overflow-y-auto space-y-1 pr-1 text-xs">
         <!-- Smart Playlists -->
+        <button onclick="loadSmartPlaylist('smart-on-repeat')" title="On Repeat" class="w-full flex items-center justify-center lg:justify-start space-x-0 lg:space-x-2.5 px-2 lg:px-3 py-2.5 lg:py-2 rounded-lg text-zinc-300 hover:text-white hover:bg-zinc-900 transition text-left">
+          <i class="fa-solid fa-repeat text-emerald-400 text-xs w-4 text-center"></i>
+          <span class="hidden lg:inline truncate">On Repeat</span>
+        </button>
+        <button onclick="loadSmartPlaylist('smart-your-top')" title="Your Top Songs" class="w-full flex items-center justify-center lg:justify-start space-x-0 lg:space-x-2.5 px-2 lg:px-3 py-2.5 lg:py-2 rounded-lg text-zinc-300 hover:text-white hover:bg-zinc-900 transition text-left">
+          <i class="fa-solid fa-chart-line text-purple-400 text-xs w-4 text-center"></i>
+          <span class="hidden lg:inline truncate">Your Top Songs</span>
+        </button>
+        <button onclick="loadSmartPlaylist('smart-recently-played')" title="Recently Played" class="w-full flex items-center justify-center lg:justify-start space-x-0 lg:space-x-2.5 px-2 lg:px-3 py-2.5 lg:py-2 rounded-lg text-zinc-300 hover:text-white hover:bg-zinc-900 transition text-left">
+          <i class="fa-solid fa-clock-rotate-left text-blue-400 text-xs w-4 text-center"></i>
+          <span class="hidden lg:inline truncate">Recently Played</span>
+        </button>
+        <button onclick="loadSmartPlaylist('smart-recently-added')" title="Recently Added" class="w-full flex items-center justify-center lg:justify-start space-x-0 lg:space-x-2.5 px-2 lg:px-3 py-2.5 lg:py-2 rounded-lg text-zinc-300 hover:text-white hover:bg-zinc-900 transition text-left">
+          <i class="fa-solid fa-sparkles text-cyan-400 text-xs w-4 text-center"></i>
+          <span class="hidden lg:inline truncate">Recently Added</span>
+        </button>
         <button onclick="loadSmartPlaylist('smart-top-played')" title="Top 50 Most Played" class="w-full flex items-center justify-center lg:justify-start space-x-0 lg:space-x-2.5 px-2 lg:px-3 py-2.5 lg:py-2 rounded-lg text-zinc-300 hover:text-white hover:bg-zinc-900 transition text-left">
           <i class="fa-solid fa-fire text-amber-400 text-xs w-4 text-center"></i>
           <span class="hidden lg:inline truncate">Top 50 Most Played</span>
-        </button>
-        <button onclick="loadSmartPlaylist('smart-recently-added')" title="Recently Added" class="w-full flex items-center justify-center lg:justify-start space-x-0 lg:space-x-2.5 px-2 lg:px-3 py-2.5 lg:py-2 rounded-lg text-zinc-300 hover:text-white hover:bg-zinc-900 transition text-left">
-          <i class="fa-solid fa-clock-rotate-left text-blue-400 text-xs w-4 text-center"></i>
-          <span class="hidden lg:inline truncate">Recently Added</span>
         </button>
         <button onclick="loadStarredPlaylist()" title="Liked Songs" class="w-full flex items-center justify-center lg:justify-start space-x-0 lg:space-x-2.5 px-2 lg:px-3 py-2.5 lg:py-2 rounded-lg text-zinc-300 hover:text-white hover:bg-zinc-900 transition text-left">
           <i class="fa-solid fa-heart text-pink-500 text-xs w-4 text-center"></i>

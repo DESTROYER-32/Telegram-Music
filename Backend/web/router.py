@@ -935,6 +935,55 @@ async def api_search(q: str = Query(...)):
     return await MusicDB.search(q, limit=30)
 
 
+@api_router.get("/api/me/wrap")
+async def api_get_my_wrap(request: Request, period: str = Query("30d")):
+    return await MusicDB.get_user_wrap(session_username(request), period=period)
+
+
+@api_router.get("/api/me/recently-played")
+async def api_get_recently_played(request: Request, limit: int = Query(50, ge=1, le=200)):
+    pl = await MusicDB.get_smart_playlist("smart-recently-played", username=session_username(request))
+    tracks = (pl or {}).get("tracks", [])[:limit]
+    return {"tracks": tracks}
+
+
+@api_router.get("/api/discover")
+async def api_discover(request: Request):
+    """Home/discovery payload: smart mixes + genres for the current user."""
+    u = session_username(request)
+    smart_ids = [
+        "smart-on-repeat", "smart-your-top", "smart-recently-played",
+        "smart-recently-added", "smart-top-played", "smart-never-played",
+        "smart-new-this-week", "smart-throwback", "smart-random-100",
+    ]
+    mixes = []
+    for sid in smart_ids:
+        pl = await MusicDB.get_smart_playlist(sid, username=u)
+        if pl:
+            mixes.append({
+                "id": pl["id"], "name": pl["name"], "comment": pl.get("comment", ""),
+                "song_count": pl.get("song_count", 0), "cover_art": pl.get("cover_art", ""),
+            })
+    # add top genres as mixes
+    try:
+        genres = await MusicDB.get_genres()
+    except Exception:
+        genres = []
+    for g in (genres or [])[:6]:
+        name = g.get("name") or g.get("_id")
+        if not name:
+            continue
+        slug = str(name).lower().strip().replace(" ", "-")
+        mixes.append({
+            "id": f"smart-genre-{slug}",
+            "name": f"{name} Mix",
+            "comment": f"Tracks in {name}",
+            "song_count": int(g.get("songCount") or g.get("count") or 0),
+            "cover_art": "pl-smart-genre",
+        })
+    return {"mixes": mixes, "genres": genres[:20]}
+
+
 @admin_api_router.get("/api/channels")
 async def api_get_channels():
     from Backend.telegram.scanner import scan_manager

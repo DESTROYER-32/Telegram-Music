@@ -24,12 +24,16 @@ def clean_str(s: Optional[str]) -> str:
     return s
 
 
+def _looks_like_track_number(value: str) -> bool:
+    return bool(re.fullmatch(r"\d{1,3}(?:\s*/\s*\d{1,3})?", (value or "").strip()))
+
+
 def parse_filename_fallback(filename: str) -> Dict[str, Any]:
-    base, ext = os.path.splitext(filename)
+    """Best-effort parse from common music filename patterns."""
+    base, _ = os.path.splitext(filename)
     clean_base = clean_str(base)
 
     track_number = 1
-    # Check for leading track number (e.g. "01 - Song" or "1. Song")
     m_num = re.match(r"^(\d{1,3})[\.\s\-_]+(.*)$", clean_base)
     if m_num:
         try:
@@ -38,19 +42,63 @@ def parse_filename_fallback(filename: str) -> Dict[str, Any]:
         except ValueError:
             pass
 
-    # Split by common separators: "Artist - Title"
+    artist = "Unknown Artist"
+    title = clean_base or "Unknown Title"
+    album_name = "Singles"
+
     if " - " in clean_base:
-        parts = clean_base.split(" - ", 1)
-        artist = clean_str(parts[0])
-        title = clean_str(parts[1])
+        parts = [clean_str(p) for p in clean_base.split(" - ")]
+        parts = [p for p in parts if p]
+        if len(parts) == 2:
+            artist, title = parts[0], parts[1]
+        elif len(parts) == 3:
+            p1, p2, p3 = parts
+            if _looks_like_track_number(p2):
+                artist, title = p1, p3
+                m2 = re.match(r"^(\d{1,3})", p2)
+                if m2:
+                    track_number = int(m2.group(1))
+            elif _looks_like_track_number(p3) or re.match(r"^(\d{1,3})[\.\s\-_]+", p3):
+                artist, album_name = p1, p2
+                m3 = re.match(r"^(\d{1,3})(?:[\.\s\-_]+(.*))?$", p3.strip())
+                if m3:
+                    track_number = int(m3.group(1))
+                    rest = (m3.group(2) or "").strip()
+                    title = rest or p2
+                else:
+                    title = p3
+            else:
+                artist, album_name, title = p1, p2, p3
+        elif len(parts) >= 4:
+            p1, p2 = parts[0], parts[1]
+            rest = parts[2:]
+            if _looks_like_track_number(rest[0]) or re.match(r"^(\d{1,3})[\.\s\-_]+", rest[0]):
+                m2 = re.match(r"^(\d{1,3})(?:[\.\s\-_]+(.*))?$", rest[0].strip())
+                if m2:
+                    track_number = int(m2.group(1))
+                    inline = (m2.group(2) or "").strip()
+                    rest = ([inline] if inline else []) + rest[1:]
+                else:
+                    rest = rest[1:]
+            artist = p1
+            album_name = p2
+            title = " - ".join([r for r in rest if r]).strip() or title
     else:
-        artist = "Unknown Artist"
-        title = clean_base
+        title = clean_base or "Unknown Title"
+
+    m_title_num = re.match(r"^(\d{1,3})[\.\s\-_]+(.*)$", title)
+    if m_title_num:
+        try:
+            if track_number == 1:
+                track_number = int(m_title_num.group(1))
+            title = m_title_num.group(2).strip() or title
+        except ValueError:
+            pass
 
     return {
         "title": title or "Unknown Title",
         "artist_name": artist or "Unknown Artist",
-        "album_name": "Singles",
+        "album_name": album_name or "Singles",
         "track_number": track_number,
     }
 
@@ -380,11 +428,15 @@ def extract_metadata_from_message(
         if "replaygain_track_peak" in tag_data:
             rg_peak = tag_data["replaygain_track_peak"]
 
-    # Fallback to filename parser if still missing title or performer
-    if not title or not performer:
+    # Fallback to filename parser if still missing title or performer/album
+    inferred = None
+    needs_infer = (not title) or (not performer) or (not album_name) or (str(album_name).strip().lower() in {"singles", "unknown album", "unknown"})
+    if needs_infer:
         inferred = parse_filename_fallback(filename)
         title = title or inferred["title"]
         performer = performer or inferred["artist_name"]
+        if (not album_name) or (str(album_name).strip().lower() in {"singles", "unknown album", "unknown"}):
+            album_name = inferred.get("album_name") or album_name
         if track_number == 1 and inferred.get("track_number"):
             track_number = inferred["track_number"]
 
