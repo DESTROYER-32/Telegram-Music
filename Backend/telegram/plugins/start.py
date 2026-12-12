@@ -396,14 +396,15 @@ async def user_token_handler(client: Client, message: Message):
     assert user_id is not None  # guarded above by is_token_allowed()
 
     now = time.monotonic()
-    last_issue = _token_cooldowns.get(user_id, 0.0)
-    remaining = TOKEN_COOLDOWN_SECONDS - (now - last_issue)
-    if remaining > 0:
-        LOGGER.info(f"Token request from {user_id} rejected by cooldown ({remaining:.0f}s left)")
-        return await message.reply_text(
-            f"⏳ Please wait {int(remaining) + 1}s before requesting another token.",
-            parse_mode=enums.ParseMode.HTML,
-        )
+    last_issue = _token_cooldowns.get(user_id)
+    if last_issue is not None:
+        remaining = TOKEN_COOLDOWN_SECONDS - (now - last_issue)
+        if remaining > 0:
+            LOGGER.info(f"Token request from {user_id} rejected by cooldown ({remaining:.0f}s left)")
+            return await message.reply_text(
+                f"⏳ Please wait {int(remaining) + 1}s before requesting another token.",
+                parse_mode=enums.ParseMode.HTML,
+            )
 
     # Reserve the cooldown slot BEFORE any await: two concurrent messages from
     # the same user must not both pass the check and mint a token.

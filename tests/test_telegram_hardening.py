@@ -87,6 +87,29 @@ async def test_token_handler_always_mints_fresh_personal_token():
 
 
 @pytest.mark.asyncio
+async def test_token_handler_mints_when_monotonic_uptime_is_below_cooldown():
+    """A fresh CI VM can have uptime < TOKEN_COOLDOWN_SECONDS; the first request
+    from a user must still mint instead of being treated as an active cooldown."""
+    message = _message(user_id=31337, username="fresh")
+    with patch.object(start_module.time, "monotonic", return_value=5.0), patch.object(
+        Config, "OWNER_ID", 999
+    ), patch.object(Config, "TOKEN_ALLOWED_USERS", {31337}), patch.object(
+        MusicDB, "revoke_tokens_by_user_id", new_callable=AsyncMock, create=True
+    ), patch.object(
+        MusicDB,
+        "create_personal_token",
+        new_callable=AsyncMock,
+        return_value=({"usage": {}}, "fresh-token"),
+    ) as create, patch.object(
+        MusicDB, "get_api_tokens", new_callable=AsyncMock, return_value=[]
+    ), patch.object(MusicDB, "delete_api_token_by_id", new_callable=AsyncMock):
+        await start_module.user_token_handler(MagicMock(), message)
+
+    create.assert_awaited_once()
+    assert "fresh-token" in message.reply_text.call_args.args[0]
+
+
+@pytest.mark.asyncio
 async def test_owner_can_request_token_without_allowlist_entry():
     message = _message(user_id=999)
     with patch.object(Config, "OWNER_ID", 999), patch.object(
