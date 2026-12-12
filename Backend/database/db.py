@@ -2417,14 +2417,14 @@ class MusicDB:
             tracks = MusicDB._dedupe_docs(await _db.tracks.aggregate(pipeline).to_list(500))[:100]
         elif smart_id == "smart-on-repeat":
             name = "On Repeat"
-            comment = f"Your most played tracks in the last 30 days"
+            comment = "Your most played tracks in the last 30 days"
             tracks = await MusicDB._tracks_by_play_history(u, MusicDB._period_since("30d"), limit=50)
             if not tracks:
                 cursor = _db.tracks.find({"play_count": {"$gt": 0}}, {"_id": 0}).sort("play_count", -1).limit(250)
                 tracks = MusicDB._dedupe_docs(await cursor.to_list(250))[:50]
         elif smart_id == "smart-your-top":
             name = "Your Top Songs"
-            comment = f"Your all-time most played tracks"
+            comment = "Your all-time most played tracks"
             tracks = await MusicDB._tracks_by_play_history(u, None, limit=50)
             if not tracks:
                 cursor = _db.tracks.find({"play_count": {"$gt": 0}}, {"_id": 0}).sort("play_count", -1).limit(250)
