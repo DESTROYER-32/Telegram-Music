@@ -1155,19 +1155,31 @@ if (urlDisplay) urlDisplay.textContent = subsonicUrl();
 loadRecent();
 loadDashboardChannels();
 pollStreamMonitor();
-setInterval(pollStreamMonitor, 2500);
+let streamPollInFlight = false;
 setInterval(async () => {
+  if (streamPollInFlight) return;
+  streamPollInFlight = true;
+  try { await pollStreamMonitor(); } finally { streamPollInFlight = false; }
+}, 2500);
+let scanPollInFlight = false;
+let wasScanning = false;
+setInterval(async () => {
+  if (scanPollInFlight) return;
+  scanPollInFlight = true;
   try {
     const res = await fetch("/api/channels/scan_status");
     if (!res.ok) throw new Error(await responseErrorMessage(res, "Could not check scan status"));
     const statusMap = await res.json();
     showDashboardStatus("");
     const hasActive = Object.values(statusMap).some(s => s.status === "scanning");
-    if (hasActive) {
-      loadDashboardChannels();
+    if (hasActive || wasScanning) {
+      await loadDashboardChannels();
     }
+    wasScanning = hasActive;
   } catch (err) {
     showDashboardStatus("Scan status unavailable: " + err);
+  } finally {
+    scanPollInFlight = false;
   }
 }, 3000);
 </script>

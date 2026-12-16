@@ -13,6 +13,7 @@ from Backend.config import (
 from Backend.database.db import MusicDB
 from Backend.logger import LOGGER
 from Backend.metadata.enricher import LyricsEngine, MetadataEngine
+from Backend.subsonic.auth import get_effective_subsonic_creds, safe_str_compare
 from Backend.telegram import bot
 from Backend.streaming.analytics import (
     StreamMonitor,
@@ -180,6 +181,11 @@ async def get_params(request: Request) -> Union[Dict[str, Any], JSONResponse]:
                     values = {k: v for k, v in form.items() if isinstance(v, str)}
                     if _serialized_body_too_large(values):
                         return _too_large_param_body()
+                    multi_values: Dict[str, List[str]] = {}
+                    for k, v in form.multi_items():
+                        if isinstance(v, str):
+                            multi_values.setdefault(k, []).append(v)
+                    request.state.form_multi_params = multi_values
                     params.update(values)
                 elif "application/json" in content_type:
                     data = await request.json()
@@ -415,7 +421,7 @@ async def authenticate_subsonic(
             if not secret:
                 continue
             expected = hashlib.md5((secret + str(s)).encode("utf-8")).hexdigest()
-            if str(t).lower() == expected.lower():
+            if safe_str_compare(str(t).lower(), expected.lower()):
                 tok = await get_api_token_identity(secret)
                 if tok:
                     token_value = secret
@@ -569,6 +575,10 @@ async def _playlist_write_error(
 
 def get_param_list(params: Dict[str, Any], request: Request, key: str) -> List[str]:
     vals = request.query_params.getlist(key)
+    if not vals:
+        form_multi = getattr(getattr(request, "state", None), "form_multi_params", None)
+        if isinstance(form_multi, dict) and key in form_multi:
+            vals = [_plain_string(x) for x in form_multi[key]]
     if not vals and key in params:
         v = params[key]
         if isinstance(v, list):
@@ -702,16 +712,19 @@ async def get_user(request: Request):
     requested = params.get("username")
     if requested is None and identity.get("auth_method") != "apiKey":
         requested = params.get("u")
-    target_username = _plain_string(requested) or effective_user or Config.SUBSONIC_USER
+    admin_username, _ = get_effective_subsonic_creds()
+    admin_name = str(admin_username or Config.SUBSONIC_USER or "admin").strip()
+    admin_key = admin_name.lower()
+    target_username = _plain_string(requested) or effective_user or admin_name
     u_clean = target_username.lower().strip()
     if not identity.get("is_admin") and u_clean != str(effective_user).lower().strip():
         return subsonic_error(50, "Administrator privileges required")
     user_doc = await MusicDB.get_user(u_clean)
     if not user_doc:
-        if u_clean == Config.SUBSONIC_USER.lower():
+        if u_clean == admin_key:
             user_doc = {
-                "username": Config.SUBSONIC_USER,
-                "email": "admin@local",
+                "username": admin_name,
+                "email": f"{admin_key}@local",
                 "adminRole": True,
                 "settingsRole": True,
                 "downloadRole": True,
@@ -722,6 +735,8 @@ async def get_user(request: Request):
             }
         else:
             return subsonic_error(70, "User not found")
+    elif u_clean == admin_key and "adminRole" not in user_doc:
+        user_doc = {**user_doc, "adminRole": True, "settingsRole": True}
     return subsonic_response({"user": _format_user(user_doc)})
 
 
@@ -736,13 +751,20 @@ async def get_users(request: Request):
     _, error = await _require_admin(params)
     if error:
         return error
+    admin_username, _ = get_effective_subsonic_creds()
+    admin_name = str(admin_username or Config.SUBSONIC_USER or "admin").strip()
+    admin_key = admin_name.lower()
     db_users = await MusicDB.get_users()
-    user_map = {u["username"]: _format_user(u) for u in db_users}
-    admin_key = Config.SUBSONIC_USER.lower()
+    user_map = {}
+    for u in db_users:
+        key = str(u.get("username") or "").lower().strip()
+        if key == admin_key and "adminRole" not in u:
+            u = {**u, "adminRole": True, "settingsRole": True}
+        user_map[key] = _format_user(u)
     if admin_key not in user_map:
         user_map[admin_key] = _format_user({
-            "username": Config.SUBSONIC_USER,
-            "email": "admin@local",
+            "username": admin_name,
+            "email": f"{admin_key}@local",
             "adminRole": True,
             "settingsRole": True,
             "downloadRole": True,
@@ -754,18 +776,20 @@ async def get_users(request: Request):
     return subsonic_response({"users": {"user": list(user_map.values())}})
 
 
-@router.api_route("/rest/createUser", methods=["GET", "POST", "HEAD"])
-@router.api_route("/rest/createUser.view", methods=["GET", "POST", "HEAD"])
-@router.api_route("/rest/rest/createUser", methods=["GET", "POST", "HEAD"])
-@router.api_route("/rest/rest/createUser.view", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/createUser", methods=["GET", "POST"])
+@router.api_route("/rest/createUser.view", methods=["GET", "POST"])
+@router.api_route("/rest/rest/createUser", methods=["GET", "POST"])
+@router.api_route("/rest/rest/createUser.view", methods=["GET", "POST"])
 async def create_user(request: Request):
+    if request.method == "HEAD":
+        return Response(status_code=405)
     params = await get_params(request)
     if isinstance(params, JSONResponse):
         return params
     _, error = await _require_admin(params)
     if error:
         return error
-    username = params.get("username")
+    username = _string_param(params, "username")
     password = params.get("password")
     if not username or not password:
         return subsonic_error(10, "Required parameter missing: username or password")
@@ -796,11 +820,13 @@ async def create_user(request: Request):
     return subsonic_response({})
 
 
-@router.api_route("/rest/updateUser", methods=["GET", "POST", "HEAD"])
-@router.api_route("/rest/updateUser.view", methods=["GET", "POST", "HEAD"])
-@router.api_route("/rest/rest/updateUser", methods=["GET", "POST", "HEAD"])
-@router.api_route("/rest/rest/updateUser.view", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/updateUser", methods=["GET", "POST"])
+@router.api_route("/rest/updateUser.view", methods=["GET", "POST"])
+@router.api_route("/rest/rest/updateUser", methods=["GET", "POST"])
+@router.api_route("/rest/rest/updateUser.view", methods=["GET", "POST"])
 async def update_user(request: Request):
+    if request.method == "HEAD":
+        return Response(status_code=405)
     params = await get_params(request)
     if isinstance(params, JSONResponse):
         return params
@@ -850,6 +876,8 @@ async def update_user(request: Request):
         # API tokens carry their own admin claim, so a demotion must strip it
         # as well; MusicDB owns the case-insensitive username matching here.
         await MusicDB.revoke_admin_tokens(username)
+        if "password" not in updates:
+            await MusicDB.delete_user_sessions(username)
     from Backend.subsonic.auth import cache_user, uncache_user
     uncache_user(username)
     user_doc = await MusicDB.get_user(username)
@@ -858,21 +886,25 @@ async def update_user(request: Request):
     return subsonic_response({})
 
 
-@router.api_route("/rest/deleteUser", methods=["GET", "POST", "HEAD"])
-@router.api_route("/rest/deleteUser.view", methods=["GET", "POST", "HEAD"])
-@router.api_route("/rest/rest/deleteUser", methods=["GET", "POST", "HEAD"])
-@router.api_route("/rest/rest/deleteUser.view", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/deleteUser", methods=["GET", "POST"])
+@router.api_route("/rest/deleteUser.view", methods=["GET", "POST"])
+@router.api_route("/rest/rest/deleteUser", methods=["GET", "POST"])
+@router.api_route("/rest/rest/deleteUser.view", methods=["GET", "POST"])
 async def delete_user(request: Request):
+    if request.method == "HEAD":
+        return Response(status_code=405)
     params = await get_params(request)
     if isinstance(params, JSONResponse):
         return params
     _, error = await _require_admin(params)
     if error:
         return error
-    username = params.get("username")
+    username = _string_param(params, "username")
     if not username:
         return subsonic_error(10, "Required parameter missing: username")
-    await MusicDB.delete_user(username)
+    deleted = await MusicDB.delete_user(username)
+    if not deleted:
+        return subsonic_error(70, "User not found")
     from Backend.subsonic.auth import uncache_user
     uncache_user(username)
     return subsonic_response({})
@@ -902,11 +934,13 @@ async def _ensure_env_admin_password_document(
     )
 
 
-@router.api_route("/rest/changePassword", methods=["GET", "POST", "HEAD"])
-@router.api_route("/rest/changePassword.view", methods=["GET", "POST", "HEAD"])
-@router.api_route("/rest/rest/changePassword", methods=["GET", "POST", "HEAD"])
-@router.api_route("/rest/rest/changePassword.view", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/changePassword", methods=["GET", "POST"])
+@router.api_route("/rest/changePassword.view", methods=["GET", "POST"])
+@router.api_route("/rest/rest/changePassword", methods=["GET", "POST"])
+@router.api_route("/rest/rest/changePassword.view", methods=["GET", "POST"])
 async def change_password(request: Request):
+    if request.method == "HEAD":
+        return Response(status_code=405)
     params = await get_params(request)
     if isinstance(params, JSONResponse):
         return params
@@ -1123,7 +1157,7 @@ async def get_album_list(request: Request):
         return _auth_failure(params)
 
     size = bounded_count(params.get("size", MAX_LIST_COUNT))
-    offset = safe_int(params.get("offset", 0), 0)
+    offset = max(0, safe_int(params.get("offset", 0), 0))
     list_type = params.get("type", "newest")
     from_year = safe_int(params.get("fromYear", 0), 0) or None
     to_year = safe_int(params.get("toYear", 0), 0) or None
@@ -1208,11 +1242,13 @@ async def get_starred(request: Request):
     })
 
 
-@router.api_route("/rest/star", methods=["GET", "POST", "HEAD"])
-@router.api_route("/rest/star.view", methods=["GET", "POST", "HEAD"])
-@router.api_route("/rest/rest/star", methods=["GET", "POST", "HEAD"])
-@router.api_route("/rest/rest/star.view", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/star", methods=["GET", "POST"])
+@router.api_route("/rest/star.view", methods=["GET", "POST"])
+@router.api_route("/rest/rest/star", methods=["GET", "POST"])
+@router.api_route("/rest/rest/star.view", methods=["GET", "POST"])
 async def star(request: Request):
+    if request.method == "HEAD":
+        return Response(status_code=405)
     params = await get_params(request)
     if isinstance(params, JSONResponse):
         return params
@@ -1227,11 +1263,13 @@ async def star(request: Request):
     return subsonic_response({})
 
 
-@router.api_route("/rest/unstar", methods=["GET", "POST", "HEAD"])
-@router.api_route("/rest/unstar.view", methods=["GET", "POST", "HEAD"])
-@router.api_route("/rest/rest/unstar", methods=["GET", "POST", "HEAD"])
-@router.api_route("/rest/rest/unstar.view", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/unstar", methods=["GET", "POST"])
+@router.api_route("/rest/unstar.view", methods=["GET", "POST"])
+@router.api_route("/rest/rest/unstar", methods=["GET", "POST"])
+@router.api_route("/rest/rest/unstar.view", methods=["GET", "POST"])
 async def unstar(request: Request):
+    if request.method == "HEAD":
+        return Response(status_code=405)
     params = await get_params(request)
     if isinstance(params, JSONResponse):
         return params
@@ -1309,7 +1347,7 @@ async def get_similar_songs2(request: Request):
     track_id = _id_param(params, "id")
     count = bounded_count(params.get("count", 50), default=50)
     songs = []
-    if track_id:
+    if track_id and count > 0:
         track = await MusicDB.get_track(track_id)
         if track:
             from Backend.database.db import _db
@@ -1613,11 +1651,11 @@ async def search(request: Request):
         return _auth_failure(params)
 
     q = _string_param(params, "query")
-    art_offset = safe_int(params.get("artistOffset", 0), 0)
+    art_offset = max(0, safe_int(params.get("artistOffset", 0), 0))
     art_count = bounded_count(params.get("artistCount", MAX_LIST_COUNT))
-    alb_offset = safe_int(params.get("albumOffset", 0), 0)
+    alb_offset = max(0, safe_int(params.get("albumOffset", 0), 0))
     alb_count = bounded_count(params.get("albumCount", MAX_LIST_COUNT))
-    song_offset = safe_int(params.get("songOffset", 0), 0)
+    song_offset = max(0, safe_int(params.get("songOffset", 0), 0))
     song_count = bounded_count(params.get("songCount", MAX_LIST_COUNT))
 
     res = await MusicDB.search(
@@ -1691,7 +1729,7 @@ async def get_songs_by_genre(request: Request):
         return _auth_failure(params)
     genre = _string_param(params, "genre")
     count = bounded_count(params.get("count", 10), default=10)
-    offset = safe_int(params.get("offset", 0), 0)
+    offset = max(0, safe_int(params.get("offset", 0), 0))
     tracks = await MusicDB.get_songs_by_genre(genre=genre, count=count, offset=offset)
     return subsonic_response({"songsByGenre": {"song": [_format_song(tr) for tr in tracks]}})
 
@@ -1770,7 +1808,7 @@ async def get_playlist(request: Request):
         return subsonic_error(10, "Required parameter is missing: id")
 
     if pl_id.startswith("smart-"):
-        pl = await MusicDB.get_smart_playlist(pl_id)
+        pl = await MusicDB.get_smart_playlist(pl_id, username=identity["username"])
         if not pl:
             return subsonic_error(70, "Playlist not found")
         songs = [_format_song(tr) for tr in pl.get("tracks", [])]
@@ -1813,11 +1851,13 @@ async def get_playlist(request: Request):
     })
 
 
-@router.api_route("/rest/createPlaylist", methods=["GET", "POST", "HEAD"])
-@router.api_route("/rest/createPlaylist.view", methods=["GET", "POST", "HEAD"])
-@router.api_route("/rest/rest/createPlaylist", methods=["GET", "POST", "HEAD"])
-@router.api_route("/rest/rest/createPlaylist.view", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/createPlaylist", methods=["GET", "POST"])
+@router.api_route("/rest/createPlaylist.view", methods=["GET", "POST"])
+@router.api_route("/rest/rest/createPlaylist", methods=["GET", "POST"])
+@router.api_route("/rest/rest/createPlaylist.view", methods=["GET", "POST"])
 async def create_playlist(request: Request):
+    if request.method == "HEAD":
+        return Response(status_code=405)
     params = await get_params(request)
     if isinstance(params, JSONResponse):
         return params
@@ -1841,6 +1881,7 @@ async def create_playlist(request: Request):
             name=name if "name" in params else None,
             song_ids_to_add=song_ids,
             owner=owner,
+            replace_tracks=True,
         )
         if not ok:
             return subsonic_error(70, "Playlist not found")
@@ -1868,11 +1909,13 @@ async def create_playlist(request: Request):
     })
 
 
-@router.api_route("/rest/updatePlaylist", methods=["GET", "POST", "HEAD"])
-@router.api_route("/rest/updatePlaylist.view", methods=["GET", "POST", "HEAD"])
-@router.api_route("/rest/rest/updatePlaylist", methods=["GET", "POST", "HEAD"])
-@router.api_route("/rest/rest/updatePlaylist.view", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/updatePlaylist", methods=["GET", "POST"])
+@router.api_route("/rest/updatePlaylist.view", methods=["GET", "POST"])
+@router.api_route("/rest/rest/updatePlaylist", methods=["GET", "POST"])
+@router.api_route("/rest/rest/updatePlaylist.view", methods=["GET", "POST"])
 async def update_playlist(request: Request):
+    if request.method == "HEAD":
+        return Response(status_code=405)
     params = await get_params(request)
     if isinstance(params, JSONResponse):
         return params
@@ -1906,11 +1949,13 @@ async def update_playlist(request: Request):
     return subsonic_response({})
 
 
-@router.api_route("/rest/deletePlaylist", methods=["GET", "POST", "HEAD"])
-@router.api_route("/rest/deletePlaylist.view", methods=["GET", "POST", "HEAD"])
-@router.api_route("/rest/rest/deletePlaylist", methods=["GET", "POST", "HEAD"])
-@router.api_route("/rest/rest/deletePlaylist.view", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/deletePlaylist", methods=["GET", "POST"])
+@router.api_route("/rest/deletePlaylist.view", methods=["GET", "POST"])
+@router.api_route("/rest/rest/deletePlaylist", methods=["GET", "POST"])
+@router.api_route("/rest/rest/deletePlaylist.view", methods=["GET", "POST"])
 async def delete_playlist(request: Request):
+    if request.method == "HEAD":
+        return Response(status_code=405)
     params = await get_params(request)
     if isinstance(params, JSONResponse):
         return params
@@ -1946,35 +1991,45 @@ async def get_transcode_decision(request: Request):
     })
 
 
-@router.api_route("/rest/scrobble", methods=["GET", "POST", "HEAD"])
-@router.api_route("/rest/scrobble.view", methods=["GET", "POST", "HEAD"])
-@router.api_route("/rest/rest/scrobble", methods=["GET", "POST", "HEAD"])
-@router.api_route("/rest/rest/scrobble.view", methods=["GET", "POST", "HEAD"])
+@router.api_route("/rest/scrobble", methods=["GET", "POST"])
+@router.api_route("/rest/scrobble.view", methods=["GET", "POST"])
+@router.api_route("/rest/rest/scrobble", methods=["GET", "POST"])
+@router.api_route("/rest/rest/scrobble.view", methods=["GET", "POST"])
 async def scrobble(request: Request):
+    if request.method == "HEAD":
+        return Response(status_code=405)
     params = await get_params(request)
     if isinstance(params, JSONResponse):
         return params
-    if not await check_auth(params):
+    identity = await authenticate_subsonic(params)
+    if not identity or not identity.get("username"):
         return _auth_failure(params)
-    track_id = _id_param(params, "id")
-    submission = params.get("submission") in ("true", "1", True)
-    if track_id and submission:
-        track = await MusicDB.get_track(track_id)
-        if track:
-            client_ip = extract_client_ip(request)
-            user_agent = request.headers.get("User-Agent", "Subsonic")
-            session = {
-                "track_id": track_id,
-                "title": track.get("title"),
-                "artist_name": track.get("artist_name"),
-                "album_name": track.get("album_name"),
-                "suffix": track.get("suffix"),
-                "client_name": user_agent[:32],
-                "client_ip": client_ip,
-                "bytes_streamed": 0,
-                "duration": track.get("duration", 0),
-            }
-            await MusicDB.record_playback(session)
+    track_ids = get_param_list(params, request, "id")
+    raw_submission = params.get("submission")
+    submission = (
+        raw_submission not in ("false", "0", False)
+        if raw_submission is not None
+        else True
+    )
+    if track_ids and submission:
+        client_ip = extract_client_ip(request)
+        user_agent = request.headers.get("User-Agent", "Subsonic")
+        for track_id in track_ids:
+            track = await MusicDB.get_track(track_id)
+            if track:
+                session = {
+                    "track_id": track_id,
+                    "username": identity["username"],
+                    "title": track.get("title"),
+                    "artist_name": track.get("artist_name"),
+                    "album_name": track.get("album_name"),
+                    "suffix": track.get("suffix"),
+                    "client_name": user_agent[:32],
+                    "client_ip": client_ip,
+                    "bytes_streamed": 0,
+                    "duration": track.get("duration", 0),
+                }
+                await MusicDB.record_playback(session)
     return subsonic_response({})
 
 
@@ -2179,14 +2234,29 @@ async def stream_song(
     else:
         generator = raw_generator
 
-    status_code = 206 if range_header else 200
+    status_code = 206 if has_range else 200
     return StreamingResponse(generator, status_code=status_code, headers=headers)
 
 
 _COVER_CACHE: LRUCache[str, bytes] = LRUCache(maxsize=300, ttl=86400.0)
 
 
+def _detect_image_media_type(content: bytes, fallback: str = "image/jpeg") -> str:
+    if content.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if len(content) >= 12 and content[:4] == b"RIFF" and content[8:12] == b"WEBP":
+        return "image/webp"
+    if content.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    head = content[:256].lstrip()
+    if head.startswith(b"<svg") or (head.startswith(b"<?xml") and b"<svg" in head):
+        return "image/svg+xml"
+    return fallback
+
+
 def cover_response(content: bytes, media_type: str = "image/jpeg") -> Response:
+    if media_type == "image/jpeg":
+        media_type = _detect_image_media_type(content, media_type)
     etag = hashlib.md5(content).hexdigest()
     return Response(
         content=content,
@@ -2243,9 +2313,26 @@ async def _download_thumb_from_track(track: dict) -> Optional[bytes]:
 
 
 async def _resolve_cover_art(
-    request: Request, params: Dict[str, Any], respond: Callable[..., Response]
+    request: Request,
+    params: Dict[str, Any],
+    respond: Callable[..., Response],
+    identity: Optional[Dict[str, Any]] = None,
 ) -> Response:
-    target_id = _id_param(params, "id").replace("tr-", "").replace("al-", "").replace("art-", "")
+    raw_id = _id_param(params, "id")
+    if raw_id.startswith("pl-"):
+        pl_id = raw_id[3:]
+        if pl_id.startswith("smart-"):
+            smart_user = (identity or {}).get("username") or "admin"
+            pl = await MusicDB.get_smart_playlist(pl_id, username=smart_user)
+            pl_tracks = (pl or {}).get("tracks") or []
+            target_id = str(pl_tracks[0].get("id") or "") if pl_tracks else ""
+        else:
+            owner = _playlist_owner(identity) if identity else ""
+            pl = await MusicDB.get_playlist(pl_id, owner=owner)
+            pl_tracks = (pl or {}).get("tracks") or []
+            target_id = str(pl_tracks[0] or "") if pl_tracks else ""
+    else:
+        target_id = raw_id.replace("tr-", "").replace("al-", "").replace("art-", "")
 
     # Clean fallback SVG
     default_svg = (
@@ -2493,7 +2580,7 @@ async def get_cover_art(request: Request):
         return response
 
     try:
-        return await _resolve_cover_art(request, params, respond)
+        return await _resolve_cover_art(request, params, respond, identity=identity)
     finally:
         if reserved_bytes and token_value:
             await _record_stream_usage(

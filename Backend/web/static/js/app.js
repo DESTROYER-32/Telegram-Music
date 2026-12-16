@@ -276,19 +276,35 @@ document.addEventListener("DOMContentLoaded", async () => {
     return null;
   }
 
+  let activePendingSeekHandler = null;
+  function clearPendingSeekHandler() {
+    if (activePendingSeekHandler) {
+      audio.removeEventListener("loadedmetadata", activePendingSeekHandler);
+      activePendingSeekHandler = null;
+    }
+  }
+
   window.applyStreamQuality = function(mode) {
     const modes = window.STREAM_QUALITY_MODES || ["auto", "balanced", "data-saver", "lossless"];
     if (!modes.includes(mode)) return;
     const track = queue[currentIndex];
     if (!track || !audio.src) return;
 
+    const nextSrc = streamUrlFor(track);
+    if (nextSrc === currentStreamSrc) {
+      updateTrackUI(track);
+      return;
+    }
+
     const wasPlaying = !audio.paused;
     const position = audio.currentTime;
-    const restorePosition = () => {
+    clearPendingSeekHandler();
+    activePendingSeekHandler = () => {
+      activePendingSeekHandler = null;
       try { audio.currentTime = Math.min(position, audio.duration || position); } catch (_) {}
     };
-    audio.addEventListener("loadedmetadata", restorePosition, { once: true });
-    currentStreamSrc = streamUrlFor(track);
+    audio.addEventListener("loadedmetadata", activePendingSeekHandler, { once: true });
+    currentStreamSrc = nextSrc;
     audio.src = currentStreamSrc;
     streamProbe = probeStream(currentStreamSrc, track.size);
     updateTrackUI(track);
@@ -322,6 +338,9 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   window.addEventListener("storage", (event) => {
     if (event.key === window.streamQualityStorageKey() && event.newValue) {
+      if (typeof window.updateStreamQualitySelection === "function") {
+        window.updateStreamQualitySelection();
+      }
       window.applyStreamQuality(event.newValue);
     }
   });
@@ -346,7 +365,13 @@ document.addEventListener("DOMContentLoaded", async () => {
     ? window.getProfilePreference("lyrics_default", "artwork") !== "artwork"
     : false;
   let currentStarredIds = new Set();
+  let currentStarredAlbumIds = new Set();
+  let currentStarredArtistIds = new Set();
   let userPlaylists = [];
+  let lyricsAbortController = null;
+  let libraryAbortController = null;
+  let libraryFetchSeq = 0;
+  let activeLibraryFormat = "all";
 
   // Waveform state
   let waveformBars = [];
@@ -491,10 +516,17 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   function savePlayerState() {
     try {
+      let persistedIndex = currentIndex;
       if (queue && queue.length) {
-        localStorage.setItem(STORAGE_KEY_QUEUE, JSON.stringify(queue.slice(0, 150)));
+        const maxSaved = 150;
+        let start = 0;
+        if (queue.length > maxSaved && currentIndex >= maxSaved) {
+          start = Math.min(queue.length - maxSaved, Math.max(0, currentIndex - 50));
+          persistedIndex = currentIndex - start;
+        }
+        localStorage.setItem(STORAGE_KEY_QUEUE, JSON.stringify(queue.slice(start, start + maxSaved)));
       }
-      localStorage.setItem(STORAGE_KEY_INDEX, String(currentIndex));
+      localStorage.setItem(STORAGE_KEY_INDEX, String(persistedIndex));
       if (currentIndex >= 0 && queue[currentIndex]) {
         localStorage.setItem(STORAGE_KEY_TRACK, JSON.stringify(queue[currentIndex]));
       }
@@ -581,9 +613,22 @@ document.addEventListener("DOMContentLoaded", async () => {
         if (savedPos) {
           const pos = parseFloat(savedPos);
           if (!isNaN(pos) && pos > 0) {
-            audio.currentTime = pos;
-            if (timeCurrent) timeCurrent.textContent = fmtTime(pos);
-            drawWaveform();
+            const applySavedPos = () => {
+              activePendingSeekHandler = null;
+              try {
+                audio.currentTime = audio.duration ? Math.min(pos, audio.duration) : pos;
+              } catch (_) {}
+              updateProgressUI();
+              drawWaveform();
+            };
+            if (audio.readyState >= 1) {
+              applySavedPos();
+            } else {
+              clearPendingSeekHandler();
+              activePendingSeekHandler = applySavedPos;
+              audio.addEventListener("loadedmetadata", activePendingSeekHandler, { once: true });
+              if (timeCurrent) timeCurrent.textContent = fmtTime(pos);
+            }
           }
         }
       }
@@ -678,6 +723,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   // --- Set Track & Playback ---
   window.setTrack = function(idx, autoPlay = true) {
     if (idx < 0 || idx >= queue.length) return;
+    clearPendingSeekHandler();
     currentIndex = idx;
     const t = queue[currentIndex];
 
@@ -745,6 +791,8 @@ document.addEventListener("DOMContentLoaded", async () => {
       }
       const data = await res.json();
       currentStarredIds = new Set((data.songs || []).map((s) => s.id));
+      currentStarredAlbumIds = new Set((data.albums || []).map((a) => a.id));
+      currentStarredArtistIds = new Set((data.artists || []).map((ar) => ar.id));
       if (currentIndex >= 0 && queue[currentIndex]) {
         updateLikeButtonState(queue[currentIndex].id);
       }
@@ -797,22 +845,34 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
 
   async function loadTrackLyrics(trackId) {
+    if (lyricsAbortController) {
+      lyricsAbortController.abort();
+    }
+    const controller = new AbortController();
+    lyricsAbortController = controller;
     currentLyrics = null;
     activeLyricIdx = -1;
     setLyricsHtml('<div class="py-10 text-xs text-zinc-400"><i class="fa-solid fa-spinner fa-spin mr-2"></i>Loading synchronized lyrics...</div>');
     try {
-      const res = await fetch(`/api/tracks/${encodeURIComponent(trackId)}/lyrics`);
+      const res = await fetch(`/api/tracks/${encodeURIComponent(trackId)}/lyrics`, {
+        signal: controller.signal,
+      });
+      if ((queue[currentIndex] && queue[currentIndex].id) !== trackId) return;
       if (res.ok) {
         const data = await res.json();
+        if ((queue[currentIndex] && queue[currentIndex].id) !== trackId) return;
         currentLyrics = normalizeLyrics(data);
         renderLyrics(currentLyrics);
       } else if (res.status === 404) {
         setLyricsHtml('<div class="py-10 text-xs text-zinc-400">No synchronized lyrics found for this track.</div>');
       } else {
         const reason = await responseErrorMessage(res, "Could not fetch lyrics.");
+        if ((queue[currentIndex] && queue[currentIndex].id) !== trackId) return;
         setLyricsHtml(`<div class="py-10 text-xs text-rose-400">${escapeHtml(reason)}</div>`);
       }
     } catch (e) {
+      if (e && e.name === "AbortError") return;
+      if ((queue[currentIndex] && queue[currentIndex].id) !== trackId) return;
       setLyricsHtml('<div class="py-10 text-xs text-rose-400">Could not fetch lyrics.</div>');
       showToast("Could not fetch lyrics: " + e, "error");
     }
@@ -1277,10 +1337,10 @@ document.addEventListener("DOMContentLoaded", async () => {
             mixGrid.innerHTML = mixes.slice(0, 10).map((m) => {
               const icon = icons[m.id] || 'fa-music text-purple-400';
               return `
-              <div onclick="loadSmartPlaylist('${escapeHtml(m.id)}')" class="glass-card p-3 rounded-2xl cursor-pointer group space-y-3">
+              <div data-smart-id="${escapeHtml(m.id)}" class="js-smart-mix-card glass-card p-3 rounded-2xl cursor-pointer group space-y-3">
                 <div class="relative rounded-xl overflow-hidden aspect-square bg-gradient-to-br from-zinc-800 to-zinc-900 flex items-center justify-center">
                   <i class="fa-solid ${icon} text-3xl"></i>
-                  <button onclick="event.stopPropagation(); loadSmartPlaylist('${escapeHtml(m.id)}')" class="play-overlay-btn absolute bottom-2 right-2 w-11 h-11 rounded-full bg-purple-500 text-white flex items-center justify-center shadow-lg shadow-purple-500/30 hover:scale-110" aria-label="Open mix">
+                  <button type="button" data-smart-id="${escapeHtml(m.id)}" class="js-smart-mix-play play-overlay-btn absolute bottom-2 right-2 w-11 h-11 rounded-full bg-purple-500 text-white flex items-center justify-center shadow-lg shadow-purple-500/30 hover:scale-110" aria-label="Open mix">
                     <i class="fa-solid fa-play ml-0.5 text-sm"></i>
                   </button>
                 </div>
@@ -1290,6 +1350,15 @@ document.addEventListener("DOMContentLoaded", async () => {
                 </div>
               </div>`;
             }).join('') || '<div class="text-xs text-zinc-500">No mixes yet — play some music first.</div>';
+            mixGrid.querySelectorAll('.js-smart-mix-card').forEach((card) => {
+              card.addEventListener('click', () => loadSmartPlaylist(card.getAttribute('data-smart-id')));
+            });
+            mixGrid.querySelectorAll('.js-smart-mix-play').forEach((btn) => {
+              btn.addEventListener('click', (event) => {
+                event.stopPropagation();
+                loadSmartPlaylist(btn.getAttribute('data-smart-id'));
+              });
+            });
           }
         }
       } catch (e) { console.warn('Discover load failed', e); }
@@ -1472,6 +1541,46 @@ document.addEventListener("DOMContentLoaded", async () => {
     savePlayerState();
   };
 
+  function wireDetailStarButton(kind, itemId) {
+    const btn = document.getElementById("detail-star-btn");
+    if (!btn) return;
+    if (!kind || !itemId) {
+      btn.classList.add("hidden");
+      btn.onclick = null;
+      return;
+    }
+    btn.classList.remove("hidden");
+    const store = kind === "album" ? currentStarredAlbumIds : currentStarredArtistIds;
+    const render = () => {
+      const starred = store.has(itemId);
+      btn.classList.toggle("is-starred", starred);
+      btn.innerHTML = starred
+        ? '<i class="fa-solid fa-heart text-pink-500 text-sm"></i>'
+        : '<i class="fa-regular fa-heart text-sm"></i>';
+    };
+    render();
+    btn.onclick = async () => {
+      const starred = store.has(itemId);
+      const body = kind === "album" ? { album_id: itemId } : { artist_id: itemId };
+      try {
+        const res = await fetch("/api/starred", {
+          method: starred ? "DELETE" : "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        if (!res.ok) {
+          showToast(await responseErrorMessage(res, "Could not update favourites."), "error");
+          return;
+        }
+        if (starred) store.delete(itemId);
+        else store.add(itemId);
+        render();
+      } catch (e) {
+        showToast("Could not update favourites: " + e, "error");
+      }
+    };
+  }
+
   // --- Detail Views: Album, Artist, Playlist ---
   window.openAlbumDetail = async function(albumId) {
     try {
@@ -1508,6 +1617,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       window.currentDetailTracks = tracks;
       renderMobileTrackList("detail-tracks-mobile", tracks, "currentDetailTracks");
       document.getElementById("detail-play-all-btn").onclick = () => window.playTrackList(tracks, 0);
+      wireDetailStarButton("album", albumId);
 
       switchStageView("detail");
     } catch (e) {
@@ -1568,6 +1678,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       window.currentDetailTracks = tracks;
       renderMobileTrackList("detail-tracks-mobile", tracks, "currentDetailTracks");
       document.getElementById("detail-play-all-btn").onclick = () => window.playTrackList(tracks, 0);
+      wireDetailStarButton("artist", artistId);
 
       switchStageView("detail");
     } catch (e) {
@@ -1674,7 +1785,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   window.loadSmartPlaylist = async function(smartId) {
     try {
-      const res = await fetch(`/api/playlists/smart/${smartId}`);
+      const res = await fetch(`/api/playlists/smart/${encodeURIComponent(smartId)}`);
       if (!res.ok) {
         showToast(await responseErrorMessage(res, "Could not load this playlist."), "error");
         return;
@@ -1744,6 +1855,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     window.currentDetailTracks = tracks;
     renderMobileTrackList("detail-tracks-mobile", tracks, "currentDetailTracks");
     document.getElementById("detail-play-all-btn").onclick = () => window.playTrackList(tracks, 0);
+    wireDetailStarButton(null, null);
 
     switchStageView("detail");
   }
@@ -1815,23 +1927,33 @@ document.addEventListener("DOMContentLoaded", async () => {
   async function loadAllTracks(query = "") {
     const tbody = document.getElementById("library-table-body");
     if (!tbody) return;
+    if (libraryAbortController) {
+      libraryAbortController.abort();
+    }
+    const controller = new AbortController();
+    libraryAbortController = controller;
+    const seq = ++libraryFetchSeq;
     tbody.innerHTML = '<tr><td colspan="7" class="text-center py-12 text-zinc-500"><i class="fa-solid fa-spinner fa-spin mr-2"></i>Loading library...</td></tr>';
     const mobileList = document.getElementById("library-mobile-list");
     if (mobileList) mobileList.innerHTML = '<div class="py-10 text-center text-xs text-zinc-500"><i class="fa-solid fa-spinner fa-spin mr-2"></i>Loading library...</div>';
     try {
       const url = query ? `/api/tracks?q=${encodeURIComponent(query)}&limit=500` : "/api/tracks?limit=500";
-      const res = await fetch(url);
+      const res = await fetch(url, { signal: controller.signal });
+      if (seq !== libraryFetchSeq) return;
       if (!res.ok) {
         showToast(await responseErrorMessage(res, "Could not load the library."), "error");
         tbody.innerHTML = '<tr><td colspan="7" class="text-center py-12 text-rose-400">Failed to load tracks.</td></tr>';
         if (mobileList) mobileList.innerHTML = '<div class="py-10 text-center text-xs text-rose-400">Failed to load tracks.</div>';
         return;
       }
-      fullLibrary = uniqueTracks(await res.json());
+      const loaded = uniqueTracks(await res.json());
+      if (seq !== libraryFetchSeq) return;
+      fullLibrary = loaded;
       window.fullLibrary = fullLibrary;
-      window.renderedLibraryTracks = fullLibrary;
-      renderLibraryTable(fullLibrary);
+      window.filterLibraryFormat(activeLibraryFormat);
     } catch (e) {
+      if (e && e.name === "AbortError") return;
+      if (seq !== libraryFetchSeq) return;
       console.error("Load library error:", e);
       tbody.innerHTML = '<tr><td colspan="7" class="text-center py-12 text-rose-400">Failed to load tracks.</td></tr>';
       if (mobileList) mobileList.innerHTML = '<div class="py-10 text-center text-xs text-rose-400">Failed to load tracks.</div>';
@@ -1863,6 +1985,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
 
   window.filterLibraryFormat = function(fmt) {
+    activeLibraryFormat = fmt === "flac" ? "flac" : "all";
     const btnAll = document.getElementById("btn-flt-all");
     const btnFlac = document.getElementById("btn-flt-flac");
     const source = window.fullLibrary || fullLibrary;
@@ -1921,8 +2044,11 @@ document.addEventListener("DOMContentLoaded", async () => {
   function nextTrack() {
     if (queue.length <= 0) return;
     let nextIdx;
-    if (isShuffle) {
-      nextIdx = Math.floor(Math.random() * queue.length);
+    if (isShuffle && queue.length > 1) {
+      nextIdx = Math.floor(Math.random() * (queue.length - 1));
+      if (nextIdx >= currentIndex) nextIdx += 1;
+    } else if (isShuffle) {
+      nextIdx = 0;
     } else {
       nextIdx = (currentIndex + 1) % queue.length;
     }
@@ -2000,19 +2126,38 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
   [mobileUI.npSeek, desktopUI.seek].forEach((slider) => {
     if (!slider) return;
-    slider.addEventListener("pointerdown", () => { isSeeking = true; });
-    slider.addEventListener("pointerup", () => { isSeeking = false; });
+    let committedOnPointerUp = false;
+    slider.addEventListener("pointerdown", () => {
+      isSeeking = true;
+      committedOnPointerUp = false;
+    });
     slider.addEventListener("input", (e) => {
       isSeeking = true;
       updateProgressUI(parseFloat(e.target.value));
     });
-    const commitSeek = (e) => {
+    const commitSeek = (value) => {
       isSeeking = false;
-      seekToSeconds(parseFloat(e.target.value));
+      seekToSeconds(parseFloat(value));
     };
-    slider.addEventListener("change", commitSeek);
-    slider.addEventListener("pointerup", commitSeek);
+    slider.addEventListener("pointerup", (e) => {
+      committedOnPointerUp = true;
+      commitSeek(e.target.value);
+    });
+    slider.addEventListener("pointercancel", () => {
+      isSeeking = false;
+      committedOnPointerUp = false;
+      updateProgressUI();
+    });
+    slider.addEventListener("change", (e) => {
+      if (committedOnPointerUp) {
+        committedOnPointerUp = false;
+        return;
+      }
+      commitSeek(e.target.value);
+    });
   });
+  window.addEventListener("pointerup", () => { isSeeking = false; });
+  window.addEventListener("pointercancel", () => { isSeeking = false; });
 
   // Media Session controls (hardware / OS UI) use the same shared actions.
   if ("mediaSession" in navigator) {

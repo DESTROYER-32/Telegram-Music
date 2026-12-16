@@ -375,8 +375,9 @@ html.light .lyric-line:hover {
 }
 
 /* Desktop / tablet opt-in full-screen player */
-#drawer-queue {
-  z-index: 60;
+#drawer-queue,
+#drawer-visualizer {
+  z-index: 70;
 }
 
 .desktop-np-screen {

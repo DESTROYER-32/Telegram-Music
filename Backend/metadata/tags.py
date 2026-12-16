@@ -58,9 +58,9 @@ def parse_filename_fallback(filename: str) -> Dict[str, Any]:
                 m2 = re.match(r"^(\d{1,3})", p2)
                 if m2:
                     track_number = int(m2.group(1))
-            elif _looks_like_track_number(p3) or re.match(r"^(\d{1,3})[\.\s\-_]+", p3):
+            elif _looks_like_track_number(p3) or re.match(r"^(\d{1,3})(?:\s*/\s*\d{1,3})?[\.\s\-_]+", p3):
                 artist, album_name = p1, p2
-                m3 = re.match(r"^(\d{1,3})(?:[\.\s\-_]+(.*))?$", p3.strip())
+                m3 = re.match(r"^(\d{1,3})(?:\s*/\s*\d{1,3})?(?:[\.\s\-_]+(.*))?$", p3.strip())
                 if m3:
                     track_number = int(m3.group(1))
                     rest = (m3.group(2) or "").strip()
@@ -72,8 +72,8 @@ def parse_filename_fallback(filename: str) -> Dict[str, Any]:
         elif len(parts) >= 4:
             p1, p2 = parts[0], parts[1]
             rest = parts[2:]
-            if _looks_like_track_number(rest[0]) or re.match(r"^(\d{1,3})[\.\s\-_]+", rest[0]):
-                m2 = re.match(r"^(\d{1,3})(?:[\.\s\-_]+(.*))?$", rest[0].strip())
+            if _looks_like_track_number(rest[0]) or re.match(r"^(\d{1,3})(?:\s*/\s*\d{1,3})?[\.\s\-_]+", rest[0]):
+                m2 = re.match(r"^(\d{1,3})(?:\s*/\s*\d{1,3})?(?:[\.\s\-_]+(.*))?$", rest[0].strip())
                 if m2:
                     track_number = int(m2.group(1))
                     inline = (m2.group(2) or "").strip()
@@ -305,34 +305,36 @@ def parse_tags_from_buffer(data: bytes, filename: str = "") -> Dict[str, Any]:
 
         # 2. MP4 Tags
         elif isinstance(audio, MP4) or (hasattr(audio, "tags") and isinstance(audio.tags, MP4)):
-            tags = audio.tags or audio
+            tags = getattr(audio, "tags", None)
+            if tags is None:
+                tags = audio
             if "\xa9nam" in tags:
                 v = tags["\xa9nam"]
-                title = v[0] if isinstance(v, list) and v else str(v)
+                title = _tag_as_text(v) or None
             if "\xa9ART" in tags:
                 v = tags["\xa9ART"]
-                artist = v[0] if isinstance(v, list) and v else str(v)
+                artist = _tag_as_text(v) or None
             elif "aART" in tags:
                 v = tags["aART"]
-                artist = v[0] if isinstance(v, list) and v else str(v)
+                artist = _tag_as_text(v) or None
             if "\xa9alb" in tags:
                 v = tags["\xa9alb"]
-                album = v[0] if isinstance(v, list) and v else str(v)
+                album = _tag_as_text(v) or None
             if "\xa9day" in tags:
                 v = tags["\xa9day"]
-                m = re.search(r"\b(19\d{2}|20\d{2})\b", str(v[0] if isinstance(v, list) and v else v))
+                m = re.search(r"\b(19\d{2}|20\d{2})\b", _tag_as_text(v))
                 if m:
                     year = int(m.group(1))
             if "\xa9gen" in tags:
                 v = tags["\xa9gen"]
-                genre = v[0] if isinstance(v, list) and v else str(v)
+                genre = _tag_as_text(v) or None
             if "trkn" in tags:
                 trkn = tags["trkn"]
-                if isinstance(trkn, list) and trkn and isinstance(trkn[0], tuple):
+                if isinstance(trkn, list) and trkn and isinstance(trkn[0], tuple) and len(trkn[0]) > 0:
                     track_number = trkn[0][0]
             if "disk" in tags:
                 disk = tags["disk"]
-                if isinstance(disk, list) and disk and isinstance(disk[0], tuple):
+                if isinstance(disk, list) and disk and isinstance(disk[0], tuple) and len(disk[0]) > 0:
                     disc_number = disk[0][0]
             mp4_gain = tags.get("----:com.apple.iTunes:replaygain_track_gain")
             if mp4_gain:
@@ -384,16 +386,16 @@ def extract_metadata_from_message(
     if chat is None:
         return None
 
-    filename = getattr(media, "file_name", "audio.mp3")
+    filename = getattr(media, "file_name", None) or "audio.mp3"
     ext = os.path.splitext(filename)[1].lstrip(".").lower()
     if ext not in ["flac", "mp3", "m4a", "ogg", "opus", "wav", "alac"]:
         # Check mime_type if available
-        mime = getattr(media, "mime_type", "")
+        mime = getattr(media, "mime_type", None) or ""
         if not (mime and mime.startswith("audio/")):
             return None
 
-    file_size = getattr(media, "file_size", 0)
-    duration = getattr(media, "duration", 0)
+    file_size = getattr(media, "file_size", None) or 0
+    duration = getattr(media, "duration", None) or 0
 
     # Base attributes from Telegram message
     title = clean_str(getattr(media, "title", None))
@@ -460,7 +462,7 @@ def extract_metadata_from_message(
         "size": file_size,
         "file_name": filename,
         "suffix": ext,
-        "mime_type": getattr(media, "mime_type", f"audio/{ext}"),
+        "mime_type": getattr(media, "mime_type", None) or f"audio/{ext}",
         "cover_file_id": thumb_id,
     }
     if rg_gain is not None:

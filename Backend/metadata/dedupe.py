@@ -184,9 +184,10 @@ def _safe_int(value: Any) -> int:
 
 def _safe_float(value: Any) -> float:
     try:
-        return float(value or 0)
+        num = float(value or 0)
     except (TypeError, ValueError, OverflowError):
         return 0.0
+    return num if math.isfinite(num) else 0.0
 
 
 def is_better_candidate(candidate: Dict[str, Any], current: Optional[Dict[str, Any]]) -> bool:

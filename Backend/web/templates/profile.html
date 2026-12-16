@@ -342,7 +342,13 @@
   }
 
   function applyProfileToForm(profile) {
-    if (!profile) return;
+    if (!profile) {
+      const cardName = document.getElementById('profile-display-name');
+      if (cardName && cardName.textContent === 'Loading…') {
+        cardName.textContent = {{ username|tojson }};
+      }
+      return;
+    }
     const displayName = profile.display_name || profile.username;
     const nameEl = document.getElementById('display-name');
     const bioEl = document.getElementById('bio');

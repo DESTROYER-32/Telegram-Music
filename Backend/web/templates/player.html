@@ -79,8 +79,8 @@
     background: rgba(56, 189, 248, 0.10);
   }
   html[data-glass="on"] body.player-page .player-shell > aside,
-  html[data-glass="on"] body.player-page .player-shell > main,
   html[data-glass="on"] body.player-page #player-dock { position: relative; z-index: 1; }
+  html[data-glass="on"] body.player-page .player-shell > main { position: relative; }
 
   /* frosted surface mixin */
   html[data-glass="on"] body.player-page .player-shell > aside,
@@ -871,7 +871,7 @@
 </footer>
 
 <!-- Modal: New Playlist -->
-<div id="modal-new-playlist" class="fixed inset-0 bg-black/80 backdrop-blur-sm z-[90] hidden items-center justify-center p-4">
+<div id="modal-new-playlist" class="fixed inset-0 bg-black/80 backdrop-blur-sm z-[90] hidden flex items-center justify-center p-4">
   <div class="bg-zinc-900 border border-zinc-800 rounded-2xl max-w-sm w-full p-5 sm:p-6 space-y-4 shadow-2xl">
     <div class="flex items-center justify-between">
       <h3 class="text-sm font-bold text-white">Create New Playlist</h3>

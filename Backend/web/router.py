@@ -50,6 +50,20 @@ UNKNOWN_STREAM_RESERVE_BYTES = 32 * 1024 * 1024
 LOGIN_CSRF_COOKIE_NAME = "tgmusic_csrf"
 
 
+def _require_json_dict(data: Any) -> Dict[str, Any]:
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="JSON object expected")
+    return data
+
+
+def _require_optional_str(value: Any, field: str) -> Optional[str]:
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str):
+        raise HTTPException(status_code=400, detail=f"Invalid {field}")
+    return value
+
+
 def is_authenticated(request: Request) -> bool:
     return bool(request.session.get("authenticated"))
 
@@ -286,9 +300,16 @@ async def require_stream_access(request: Request):
     t = request.query_params.get("t")
     s = request.query_params.get("s")
     if u and (p or (t and s)):
-        from Backend.subsonic.auth import verify_subsonic_auth_async
+        from Backend.subsonic.auth import resolve_subsonic_token, verify_subsonic_auth_async
         client_ip = extract_client_ip(request)
         if await verify_subsonic_auth_async(u=u, p=p, t=t, s=s, client_ip=client_ip):
+            tok_doc, tok_secret = await resolve_subsonic_token(u=u, p=p, t=t, s=s)
+            if tok_secret:
+                res = await MusicDB.verify_token_access(tok_secret)
+                if not res.get("valid"):
+                    raise quota_denial(res.get("reason", "unauthorized"))
+                request.state.token = res.get("token") or tok_doc
+                request.state.token_value = tok_secret
             return True
 
     raise HTTPException(status_code=401, detail="Authentication required")
@@ -309,6 +330,9 @@ async def is_admin_request(request: Request) -> bool:
         token = request.query_params.get("token")
 
     if token:
+        client_ip = extract_client_ip(request)
+        if client_ip and is_ip_rate_limited(client_ip):
+            return False
         # verify_token_access enforces expiry and bandwidth quotas for admin
         # tokens too; get_api_token alone only proved the token existed. Even a
         # valid admin token is powerless once its owner loses adminRole.
@@ -320,7 +344,11 @@ async def is_admin_request(request: Request) -> bool:
                 and tok_doc.get("is_admin")
                 and await _token_owner_is_admin(tok_doc)
             ):
+                if client_ip:
+                    record_auth_success(client_ip)
                 return True
+        if client_ip:
+            record_auth_failure(client_ip)
 
     return False
 
@@ -450,9 +478,20 @@ async def login_post(
             migrated_user = await MusicDB.get_user(db_user["username"])
             if migrated_user:
                 cache_user(migrated_user)
+                db_user = migrated_user
+        env_is_admin = (
+            normalize_admin_role(db_user["adminRole"])
+            if db_user is not None and "adminRole" in db_user
+            else True
+        )
         record_auth_success(client_ip)
-        await _start_web_session(request, clean_username, is_admin_user=True, auth_method="environment")
-        return RedirectResponse(url="/", status_code=302)
+        await _start_web_session(
+            request,
+            clean_username.lower(),
+            is_admin_user=env_is_admin,
+            auth_method="environment",
+        )
+        return RedirectResponse(url="/" if env_is_admin else "/player", status_code=302)
 
     # API tokens can also be used as a one-factor web login password, but only
     # for their own account and only while they are active and unexpired.
@@ -807,7 +846,11 @@ async def api_change_profile_password(request: Request):
 
     current_password = str(data.get("current_password") or "")
     new_password = str(data.get("new_password") or "")
-    confirm_password = str(data.get("confirm_password") or new_password)
+    confirm_password = (
+        str(data["confirm_password"])
+        if "confirm_password" in data and data["confirm_password"] is not None
+        else new_password
+    )
     _validate_new_password(new_password, confirm_password)
 
     username = session_username(request)
@@ -1021,16 +1064,17 @@ def _parse_channel_input(raw):
 @admin_api_router.post("/api/channels")
 async def api_add_channel(request: Request):
     try:
-        data = await request.json()
+        raw = await request.json()
     except Exception:
-        data = {}
+        raw = {}
+    data = raw if isinstance(raw, dict) else {}
     channel_id_raw = data.get("channel_id") or data.get("identifier")
     if not channel_id_raw:
         raise HTTPException(status_code=400, detail="Missing channel_id or username")
 
     cid, uname = _parse_channel_input(channel_id_raw)
-    title = data.get("title", "").strip()
-    username = data.get("username", "").strip() or (uname or "")
+    title = str(data.get("title") or "").strip()
+    username = str(data.get("username") or "").strip() or (uname or "")
 
     stream_bot = getattr(bot, "StreamBot", None)
     target = cid if cid is not None else (f"@{uname}" if uname else None)
@@ -1135,7 +1179,9 @@ async def api_get_settings():
 @admin_api_router.post("/api/settings")
 async def api_update_settings(request: Request):
     try:
-        data = await request.json()
+        data = _require_json_dict(await request.json())
+    except HTTPException:
+        raise
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid JSON payload")
 
@@ -1146,7 +1192,12 @@ async def api_update_settings(request: Request):
     submitted_pass = (
         str(data.get("subsonic_pass") or "").strip() if "subsonic_pass" in data else ""
     )
+    if "subsonic_user" in data and not submitted_user:
+        raise HTTPException(status_code=400, detail="Subsonic username cannot be empty")
+    if "subsonic_pass" in data and not submitted_pass:
+        raise HTTPException(status_code=400, detail="Subsonic password cannot be empty")
     effective_user = submitted_user or current_user
+    user_changed = bool(submitted_user and submitted_user.lower() != str(current_user or "").strip().lower())
     password_changed = bool(submitted_pass and submitted_pass != current_pass)
 
     if password_changed:
@@ -1155,9 +1206,9 @@ async def api_update_settings(request: Request):
             raise HTTPException(
                 status_code=400, detail=reason or "Subsonic password is not strong enough"
             )
-        # Credentials minted under the previous password must die before the
-        # new one is stored, including when the account is renamed in the same
-        # request. De-duplicate case-insensitively so one owner is retired once.
+    if password_changed or user_changed:
+        # Credentials minted under the previous username/password must die before
+        # the update is stored. De-duplicate case-insensitively so one owner is retired once.
         owners = dict.fromkeys(
             str(name).strip().lower()
             for name in (current_user, effective_user)
@@ -1204,9 +1255,10 @@ async def api_clear_scan_database(request: Request):
     """Clear all scanned tracks, albums, artists, and reset channel scan cursors."""
     from Backend.telegram.scanner import scan_manager
     try:
-        data = await request.json()
+        raw = await request.json()
     except Exception:
-        data = {}
+        raw = {}
+    data = raw if isinstance(raw, dict) else {}
 
     channel_id = data.get("channel_id")
     if channel_id:
@@ -1249,7 +1301,10 @@ async def api_stream_audio(
     if not track:
         raise HTTPException(status_code=404, detail="Track not found")
 
-    file_size = track.get("size", 0)
+    try:
+        file_size = max(0, int(track.get("size") or 0))
+    except (TypeError, ValueError):
+        file_size = 0
     has_range = bool(range_header and file_size > 0)
     if file_size > 0:
         start, end = parse_range_header(range_header or "", file_size)
@@ -1269,11 +1324,12 @@ async def api_stream_audio(
         "Access-Control-Allow-Headers": "Range, Content-Type, Accept, Authorization, X-API-Token",
         "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges",
         "Content-Disposition": safe_content_disposition(file_name, "inline"),
-        "Cache-Control": "public, max-age=3600",
+        "Cache-Control": "private, max-age=3600",
     }
     if allowed_origin:
         headers["Access-Control-Allow-Origin"] = allowed_origin
         headers["Access-Control-Allow-Credentials"] = "true"
+        headers["Vary"] = "Origin"
     if req_len is not None:
         headers["Content-Length"] = str(req_len)
     if has_range:
@@ -1505,21 +1561,29 @@ async def api_get_playlists(request: Request):
 @api_router.post("/api/playlists")
 async def api_create_playlist(request: Request):
     try:
-        data = await request.json()
+        data = _require_json_dict(await request.json())
+    except HTTPException:
+        raise
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid JSON")
-    name = (data.get("name") or "").strip()
+    name = (data.get("name") or "").strip() if isinstance(data.get("name"), str) else ""
     if not name:
         raise HTTPException(status_code=400, detail="Playlist name is required")
+    raw_song_ids = data.get("song_ids", [])
+    if isinstance(raw_song_ids, str):
+        raw_song_ids = [raw_song_ids]
+    elif not isinstance(raw_song_ids, list) or not all(isinstance(s, str) for s in raw_song_ids):
+        raise HTTPException(status_code=400, detail="Invalid song_ids")
+    public_val = _normalize_role_bool(data["public"], "public") if "public" in data else True
     # Playlist lookups normalize owners with lower().strip(); persist the same
     # form so mixed-case session names can still find their private playlists.
     user = str(request.session.get("username") or "admin").strip().lower()
     pl_id = await MusicDB.create_playlist(
         name=name,
-        song_ids=data.get("song_ids", []),
-        comment=data.get("comment", ""),
+        song_ids=raw_song_ids,
+        comment=str(data.get("comment") or ""),
         owner=user,
-        public=bool(data.get("public", True)),
+        public=public_val,
     )
     doc = await MusicDB.get_playlist(pl_id)
     return {"status": "ok", "playlist": doc}
@@ -1547,14 +1611,17 @@ async def api_get_playlist_detail(playlist_id: str, request: Request):
 async def api_update_playlist(playlist_id: str, request: Request):
     await _require_playlist_access(request, playlist_id, for_write=True)
     try:
-        data = await request.json()
+        data = _require_json_dict(await request.json())
+    except HTTPException:
+        raise
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid JSON")
+    public_val = _normalize_role_bool(data["public"], "public") if "public" in data else None
     ok = await MusicDB.update_playlist(
         playlist_id=playlist_id,
         name=data.get("name"),
         comment=data.get("comment"),
-        public=data.get("public"),
+        public=public_val,
         owner=None if is_admin(request) else session_username(request),
     )
     if not ok:
@@ -1566,12 +1633,16 @@ async def api_update_playlist(playlist_id: str, request: Request):
 async def api_add_playlist_tracks(playlist_id: str, request: Request):
     await _require_playlist_access(request, playlist_id, for_write=True)
     try:
-        data = await request.json()
+        data = _require_json_dict(await request.json())
+    except HTTPException:
+        raise
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid JSON")
     song_ids = data.get("song_ids", [])
     if isinstance(song_ids, str):
         song_ids = [song_ids]
+    elif not isinstance(song_ids, list) or not all(isinstance(s, str) for s in song_ids):
+        raise HTTPException(status_code=400, detail="Invalid song_ids")
     ok = await MusicDB.update_playlist(
         playlist_id=playlist_id,
         song_ids_to_add=song_ids,
@@ -1610,20 +1681,22 @@ async def api_delete_playlist(playlist_id: str, request: Request):
 
 @api_router.get("/api/starred")
 async def api_get_starred(request: Request):
-    user = request.session.get("username", "admin")
+    user = str(request.session.get("username") or "admin").strip().lower()
     return await MusicDB.get_starred(user)
 
 
 @api_router.post("/api/starred")
 async def api_star_item(request: Request):
     try:
-        data = await request.json()
+        data = _require_json_dict(await request.json())
+    except HTTPException:
+        raise
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid JSON")
-    user = request.session.get("username", "admin")
-    sid = data.get("song_id")
-    aid = data.get("album_id")
-    arid = data.get("artist_id")
+    user = str(request.session.get("username") or "admin").strip().lower()
+    sid = _require_optional_str(data.get("song_id"), "song_id")
+    aid = _require_optional_str(data.get("album_id"), "album_id")
+    arid = _require_optional_str(data.get("artist_id"), "artist_id")
     await MusicDB.star_items(
         username=user,
         song_ids=[sid] if sid else None,
@@ -1636,13 +1709,15 @@ async def api_star_item(request: Request):
 @api_router.delete("/api/starred")
 async def api_unstar_item(request: Request):
     try:
-        data = await request.json()
+        data = _require_json_dict(await request.json())
+    except HTTPException:
+        raise
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid JSON")
-    user = request.session.get("username", "admin")
-    sid = data.get("song_id")
-    aid = data.get("album_id")
-    arid = data.get("artist_id")
+    user = str(request.session.get("username") or "admin").strip().lower()
+    sid = _require_optional_str(data.get("song_id"), "song_id")
+    aid = _require_optional_str(data.get("album_id"), "album_id")
+    arid = _require_optional_str(data.get("artist_id"), "artist_id")
     await MusicDB.unstar_items(
         username=user,
         song_ids=[sid] if sid else None,
@@ -1672,13 +1747,27 @@ async def api_list_tokens():
 @admin_api_router.post("/api/tokens")
 async def api_create_token(request: Request):
     try:
-        data = await request.json()
+        data = _require_json_dict(await request.json())
+    except HTTPException:
+        raise
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid JSON")
 
-    name = (data.get("name") or "").strip()
+    raw_name = data.get("name")
+    name = raw_name.strip() if isinstance(raw_name, str) else ""
     if not name:
         raise HTTPException(status_code=400, detail="Token name is required")
+
+    raw_user = data.get("username", "admin")
+    token_user = raw_user.strip() if isinstance(raw_user, str) else ""
+    if not token_user:
+        raise HTTPException(status_code=400, detail="Username is required")
+
+    is_admin_flag = (
+        _normalize_role_bool(data["is_admin"], "is_admin")
+        if "is_admin" in data
+        else False
+    )
 
     expires_days = _token_number(data.get("expires_days"), "expiration")
     daily_limit_gb = _token_number(data.get("daily_limit_gb"), "daily limit")
@@ -1689,11 +1778,11 @@ async def api_create_token(request: Request):
     expires_at = time.time() + (expires_days * 86400) if expires_days > 0 else None
     token_doc = await MusicDB.create_api_token(
         name=name,
-        username=data.get("username", "admin"),
+        username=token_user,
         daily_limit_gb=daily_limit_gb,
         monthly_limit_gb=monthly_limit_gb,
         expires_at=expires_at,
-        is_admin=bool(data.get("is_admin", False)),
+        is_admin=is_admin_flag,
     )
     return {"status": "ok", "token": token_doc}
 
@@ -1734,7 +1823,11 @@ def _normalize_role_bool(value: Any, field: str) -> bool:
 
 
 def _normalize_role_flags(data: Dict[str, Any]) -> None:
-    for field in ("adminRole", "settingsRole"):
+    for field in (
+        "adminRole", "settingsRole", "scrobblingEnabled", "downloadRole",
+        "uploadRole", "playlistRole", "coverArtRole", "commentRole",
+        "podcastRole", "streamRole", "jukeboxRole", "shareRole",
+    ):
         if field in data:
             data[field] = _normalize_role_bool(data[field], field)
 
@@ -1747,16 +1840,25 @@ async def api_list_users():
 @admin_api_router.post("/api/users")
 async def api_create_user(request: Request):
     try:
-        data = await request.json()
+        data = _require_json_dict(await request.json())
+    except HTTPException:
+        raise
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid JSON")
 
-    username = (data.get("username") or "").strip()
-    password = (data.get("password") or "").strip()
+    username = (data.get("username") or "").strip() if isinstance(data.get("username"), str) else ""
+    password = (data.get("password") or "").strip() if isinstance(data.get("password"), str) else ""
     if not username or not password:
         raise HTTPException(status_code=400, detail="Username and password are required")
+    data["username"] = username
+    data["password"] = password
     _normalize_role_flags(data)
-    _validate_new_password(password, str(data.get("confirm_password") or password))
+    confirm_password = (
+        str(data["confirm_password"])
+        if "confirm_password" in data and data["confirm_password"] is not None
+        else password
+    )
+    _validate_new_password(password, confirm_password)
 
     try:
         created = await MusicDB.create_user(data)
@@ -1772,14 +1874,21 @@ async def api_create_user(request: Request):
 @admin_api_router.put("/api/users/{username}")
 async def api_update_user(username: str, request: Request):
     try:
-        data = await request.json()
+        data = _require_json_dict(await request.json())
+    except HTTPException:
+        raise
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid JSON")
 
     _normalize_role_flags(data)
     password = str(data.get("password") or "") if "password" in data else ""
     if password:
-        _validate_new_password(password, str(data.get("confirm_password") or password))
+        confirm_password = (
+            str(data["confirm_password"])
+            if "confirm_password" in data and data["confirm_password"] is not None
+            else password
+        )
+        _validate_new_password(password, confirm_password)
 
     before = await MusicDB.get_user(username)
     roles_changed = any(

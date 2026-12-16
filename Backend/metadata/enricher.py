@@ -244,22 +244,24 @@ class LyricsEngine:
             return {"synced": False, "plain_lyrics": "", "synced_lyrics": "", "structured": []}
 
         cache_key = _lyrics_cache_key(artist_clean, title_clean)
-        cached = await _db.lyrics.find_one({"_id": cache_key})
-        if not cached:
-            # Old cache documents still live under both earlier key shapes.
-            # Read and migrate them so an existing entry stays reachable.
-            for legacy_key in (
-                _head_era_lyrics_key(artist_clean, title_clean),
-                _legacy_lyrics_key(artist_clean, title_clean),
-            ):
-                if legacy_key == cache_key:
-                    continue
-                legacy = await _db.lyrics.find_one({"_id": legacy_key})
-                if legacy:
-                    migrated = {k: v for k, v in legacy.items() if k != "_id"}
-                    await _db.lyrics.update_one({"_id": cache_key}, {"$set": migrated}, upsert=True)
-                    cached = migrated
-                    break
+        cached = None
+        if _db is not None:
+            cached = await _db.lyrics.find_one({"_id": cache_key})
+            if not cached:
+                # Old cache documents still live under both earlier key shapes.
+                # Read and migrate them so an existing entry stays reachable.
+                for legacy_key in (
+                    _head_era_lyrics_key(artist_clean, title_clean),
+                    _legacy_lyrics_key(artist_clean, title_clean),
+                ):
+                    if legacy_key == cache_key:
+                        continue
+                    legacy = await _db.lyrics.find_one({"_id": legacy_key})
+                    if legacy:
+                        migrated = {k: v for k, v in legacy.items() if k != "_id"}
+                        await _db.lyrics.update_one({"_id": cache_key}, {"$set": migrated}, upsert=True)
+                        cached = migrated
+                        break
         if cached:
             has_lyrics = bool(cached.get("plain_lyrics") or cached.get("synced_lyrics"))
             if has_lyrics or (time.time() - cached.get("created_at", 0) < 86400):
@@ -348,7 +350,7 @@ class LyricsEngine:
 
         # A confirmed miss is cached so it is not retried for 24h; transient
         # failures are returned empty without poisoning the cache.
-        if data is not None or definitive_miss:
+        if (data is not None or definitive_miss) and _db is not None:
             doc = {
                 "_id": cache_key,
                 "artist": artist_clean,
@@ -390,7 +392,13 @@ class MetadataEngine:
                 "similarArtist": [],
             }
 
-        artist_doc = await _db.artists.find_one({"name": name})
+        artist_doc = None
+        if _db is not None:
+            artist_doc = await _db.artists.find_one({"name": name})
+            if artist_doc is None:
+                artist_doc = await _db.artists.find_one(
+                    {"name": {"$regex": f"^{re.escape(name)}$", "$options": "i"}}
+                )
         now = time.time()
         if artist_doc:
             if artist_doc.get("enriched"):
@@ -452,7 +460,10 @@ class MetadataEngine:
                             it_results = _json_object(it_res).get("results", [])
                             if isinstance(it_results, list) and it_results and isinstance(it_results[0], dict):
                                 first_res = it_results[0]
-                                pic = first_res.get("artworkUrl600") or first_res.get("artworkUrl100", "").replace("100x100bb.jpg", "600x600bb.jpg")
+                                art100 = first_res.get("artworkUrl100") or ""
+                                pic = first_res.get("artworkUrl600") or (
+                                    art100.replace("100x100bb.jpg", "600x600bb.jpg") if art100 else ""
+                                )
                                 if pic:
                                     image_large = pic
                                     image_med = pic
@@ -508,7 +519,9 @@ class MetadataEngine:
             "enriched_at": now if is_complete else 0,
             "enriched_failed_at": 0 if is_complete else now,
         }
-        await _db.artists.update_one({"name": name}, {"$set": update_data})
+        if _db is not None:
+            target_name = artist_doc["name"] if isinstance(artist_doc, dict) and artist_doc.get("name") else name
+            await _db.artists.update_one({"name": target_name}, {"$set": update_data})
 
         return {
             "biography": bio,
@@ -553,7 +566,14 @@ class MetadataEngine:
                     "largeImageUrl": art_info.get("largeImageUrl", ""),
                 }
 
-        album_doc = await _db.albums.find_one({"title": title, "artist_name": artist})
+        album_doc = None
+        if _db is not None:
+            album_doc = await _db.albums.find_one({"title": title, "artist_name": artist})
+            if album_doc is None:
+                album_doc = await _db.albums.find_one({
+                    "title": {"$regex": f"^{re.escape(title)}$", "$options": "i"},
+                    "artist_name": {"$regex": f"^{re.escape(artist)}$", "$options": "i"},
+                })
         now = time.time()
         if album_doc:
             if album_doc.get("enriched") and (album_doc.get("large_image_url") or album_doc.get("notes")):
@@ -651,7 +671,13 @@ class MetadataEngine:
             "enriched_at": now if is_complete else 0,
             "enriched_failed_at": 0 if is_complete else now,
         }
-        await _db.albums.update_one({"title": title, "artist_name": artist}, {"$set": update_data})
+        if _db is not None:
+            target_title = album_doc["title"] if isinstance(album_doc, dict) and album_doc.get("title") else title
+            target_artist = album_doc["artist_name"] if isinstance(album_doc, dict) and album_doc.get("artist_name") else artist
+            await _db.albums.update_one(
+                {"title": target_title, "artist_name": target_artist},
+                {"$set": update_data},
+            )
 
         return {
             "notes": notes,

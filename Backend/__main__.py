@@ -530,7 +530,13 @@ async def start_services():
 
     # Leave the remaining task running: stop_services() drains both tasks
     # before the database client is closed.
-    await asyncio.wait([server_task, idle_task], return_when=asyncio.FIRST_COMPLETED)
+    done, _ = await asyncio.wait([server_task, idle_task], return_when=asyncio.FIRST_COMPLETED)
+    for task in done:
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                LOGGER.error("Service task exited unexpectedly: %s", exc, exc_info=exc)
+                raise exc
 
 
 async def stop_services():

@@ -153,6 +153,8 @@ def extract_client_ip(request) -> str:
     # Vendor headers are attacker-controlled unless the operator explicitly
     # declared them trustworthy. Even then, take their rightmost valid address.
     for header in sorted(trusted_headers):
+        if header == "x-forwarded-for":
+            continue
         val = headers.get(header)
         if not val:
             continue

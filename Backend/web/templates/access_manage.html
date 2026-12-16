@@ -100,7 +100,7 @@
                 </td>
                 <td class="py-3.5 px-4 text-center font-mono">
                   {% if t.expires_at %}
-                    <span class="text-zinc-300" id="exp-{{ loop.index }}">{{ t.expires_at|round|int }}</span>
+                    <span class="text-zinc-300 js-unix-date" id="exp-{{ loop.index }}" data-ts="{{ t.expires_at|round|int }}">{{ t.expires_at|round|int }}</span>
                   {% else %}
                     <span class="text-zinc-500">Never</span>
                   {% endif %}
@@ -174,7 +174,7 @@
             <div class="admin-code-row flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
               <span class="admin-mobile-label text-zinc-500">Expires</span>
               {% if t.expires_at %}
-              <span class="admin-mobile-value font-mono text-zinc-300">{{ t.expires_at|round|int }}</span>
+              <span class="admin-mobile-value font-mono text-zinc-300 js-unix-date" data-ts="{{ t.expires_at|round|int }}">{{ t.expires_at|round|int }}</span>
               {% else %}
               <span class="admin-mobile-value text-zinc-500">Never</span>
               {% endif %}
@@ -433,13 +433,22 @@ async function submitCreateUser(e) {
 async function deleteUser(username) {
   if (!confirm(`Delete Subsonic account for '${username}'?`)) return;
   try {
-    const res = await fetch(`/api/users/${username}`, { method: 'DELETE' });
+    const res = await fetch(`/api/users/${encodeURIComponent(username)}`, { method: 'DELETE' });
     if (res.ok) window.location.reload();
     else alert(await responseErrorMessage(res, 'Failed to delete user'));
   } catch (err) {
     alert('Error deleting user: ' + err);
   }
 }
+
+document.addEventListener('DOMContentLoaded', () => {
+  document.querySelectorAll('.js-unix-date[data-ts]').forEach((el) => {
+    const ts = Number(el.getAttribute('data-ts'));
+    if (Number.isFinite(ts) && ts > 0) {
+      el.textContent = new Date(ts * 1000).toLocaleDateString();
+    }
+  });
+});
 
 async function copyToClipboard(text, msg) {
   try {

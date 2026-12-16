@@ -570,7 +570,11 @@ async function submitAddChannel() {
 
 // Live polling for scan progress
 function pollScanStatus() {
+  let scanPollInFlight = false;
+  let wasScanning = false;
   scanStatusTimer = setInterval(async () => {
+    if (scanPollInFlight) return;
+    scanPollInFlight = true;
     try {
       const res = await fetch("/api/channels/scan_status");
       if (!res.ok) {
@@ -578,10 +582,13 @@ function pollScanStatus() {
       }
       const statusMap = await res.json();
       const hasActive = Object.values(statusMap).some(s => s.status === "scanning");
-      if (hasActive) {
-        loadChannels();
+      if (hasActive || wasScanning) {
+        await loadChannels();
       }
-    } catch (e) {}
+      wasScanning = hasActive;
+    } catch (e) {} finally {
+      scanPollInFlight = false;
+    }
   }, 3000);
 }
 

@@ -5,7 +5,13 @@ from collections import defaultdict
 from typing import Any, Dict, List, Optional, Tuple
 from Backend.config import Config, validate_subsonic_password_strength
 from Backend.logger import LOGGER
-from Backend.security import decrypt_secret, password_needs_upgrade, verify_password
+from Backend.security import (
+    PASSWORD_HASH_ITERATIONS,
+    decrypt_secret,
+    is_hashed_password,
+    password_needs_upgrade,
+    verify_password,
+)
 from Backend.streaming.analytics import is_loopback_exempt_ip
 from Backend.streaming.utils import LRUCache
 
@@ -180,6 +186,22 @@ def uncache_user(username: str):
         _USERS_CACHE.pop(username.lower().strip(), None)
 
 
+def _decode_subsonic_enc(value: str) -> Optional[str]:
+    """Decode a Subsonic ``enc:<hex>`` password strictly as UTF-8."""
+    stripped = str(value).strip()
+    if not stripped.startswith("enc:"):
+        return None
+    try:
+        return bytes.fromhex(stripped[4:]).decode("utf-8", errors="strict")
+    except (ValueError, UnicodeDecodeError):
+        return ""
+
+
+def _dummy_pbkdf2() -> None:
+    """Equalize password-check timing when an account has no PBKDF2 hash."""
+    hashlib.pbkdf2_hmac("sha256", b"dummy-password", b"tgmusic-timing-salt", PASSWORD_HASH_ITERATIONS)
+
+
 def _validate_credentials(
     stored_secret: str,
     p: Optional[str],
@@ -189,15 +211,23 @@ def _validate_credentials(
     token_secret: Optional[str] = None,
 ) -> bool:
     if p:
-        if verify_password(p, stored_secret):
-            return True
-        if p.startswith("enc:"):
-            try:
-                decoded = bytes.fromhex(p[4:]).decode("utf-8", errors="ignore")
+        if is_hashed_password(stored_secret):
+            if verify_password(p, stored_secret):
+                return True
+            decoded = _decode_subsonic_enc(p)
+            if decoded:
                 if verify_password(decoded, stored_secret):
                     return True
-            except Exception:
-                pass
+            return False
+        # Account uses a non-PBKDF2 secret (e.g. env admin): run a dummy PBKDF2
+        # step so response timing does not distinguish it from DB accounts.
+        _dummy_pbkdf2()
+        if verify_password(p, stored_secret):
+            return True
+        decoded = _decode_subsonic_enc(p)
+        if decoded:
+            if verify_password(decoded, stored_secret):
+                return True
 
     # Subsonic token auth needs the original plaintext; hashed local passwords
     # must use plain (or enc:) password mode instead.
@@ -254,6 +284,10 @@ def verify_subsonic_auth(
             stored = str(cached.get("password_hash") or cached.get("password") or "")
             token_secret = _reusable_token_secret(cached)
             success = _validate_credentials(stored, p, t, s, token_secret=token_secret)
+        elif p:
+            _dummy_pbkdf2()
+    elif p:
+        _dummy_pbkdf2()
 
     if client_ip:
         if success:
@@ -293,20 +327,61 @@ async def get_api_token_identity(token_str: Optional[str]) -> Optional[Dict[str,
 
 async def verify_api_key(api_key: Optional[str], client_ip: Optional[str] = None) -> bool:
     """Verify an OpenSubsonic ``apiKey`` credential."""
-    if not api_key or not str(api_key).strip():
-        return False
     client_ip = client_ip if isinstance(client_ip, str) else None
     if client_ip and is_ip_rate_limited(client_ip):
         LOGGER.warning(f"Auth blocked for IP {client_ip} due to rate limiting.")
         return False
 
-    valid = await get_api_token_identity(api_key) is not None
+    if not api_key or not str(api_key).strip():
+        if client_ip:
+            record_auth_failure(client_ip)
+        return False
+
+    tok = await get_api_token_identity(api_key)
+    valid = bool(tok and str(tok.get("username") or "").strip())
     if client_ip:
         if valid:
             record_auth_success(client_ip)
         else:
             record_auth_failure(client_ip)
     return valid
+
+
+async def resolve_subsonic_token(
+    u: Optional[str] = None,
+    p: Optional[str] = None,
+    t: Optional[str] = None,
+    s: Optional[str] = None,
+) -> tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """If ``p`` or ``t``/``s`` authenticates via an API token, return ``(tok_doc, raw_token)``."""
+    u_clean = str(u or "").lower().strip()
+    if p:
+        raw_p = str(p).strip()
+        decoded = _decode_subsonic_enc(raw_p)
+        candidate = decoded if decoded is not None else raw_p
+        if candidate:
+            tok = await get_api_token_identity(candidate)
+            if tok:
+                token_user = str(tok.get("username") or "").lower().strip()
+                if token_user and u_clean and token_user == u_clean:
+                    return tok, candidate
+    if t and s and u_clean:
+        from Backend.database.db import MusicDB
+        try:
+            entries = await MusicDB.get_token_auth_secrets(u_clean)
+        except Exception:
+            entries = []
+        for entry in entries or []:
+            secret = str(entry.get("secret") or "")
+            if not secret:
+                continue
+            expected = hashlib.md5((secret + str(s)).encode("utf-8")).hexdigest()
+            if safe_str_compare(str(t).lower(), expected.lower()):
+                tok = await get_api_token_identity(secret)
+                if tok and str(tok.get("username") or "").lower().strip() == u_clean:
+                    return tok, secret
+                break
+    return None, None
 
 
 async def verify_subsonic_auth_async(
@@ -326,12 +401,9 @@ async def verify_subsonic_auth_async(
     # Personal API tokens can be used as a Subsonic password in apps that only
     # expose the classic username/password fields.
     if p:
-        token_secret = str(p)
-        if token_secret.startswith("enc:"):
-            try:
-                token_secret = bytes.fromhex(token_secret[4:]).decode("utf-8", errors="ignore")
-            except Exception:
-                token_secret = ""
+        raw_p = str(p).strip()
+        decoded = _decode_subsonic_enc(raw_p)
+        token_secret = decoded if decoded is not None else raw_p
         if token_secret:
             tok = await get_api_token_identity(token_secret)
             if tok:
@@ -362,6 +434,7 @@ async def verify_subsonic_auth_async(
                     record_auth_success(client_ip)
                 return True
 
+    pending_migration: Optional[str] = None
     if u:
         # Always re-read the account from Mongo on password auth. A warm
         # in-process cache can be up to 300s stale and another worker may have
@@ -377,12 +450,8 @@ async def verify_subsonic_auth_async(
                 local_override = user_doc.get("password_source") == "db"
                 legacy_password = user_doc.get("password") or ""
                 if legacy_password and (not is_env_user or local_override):
-                    await MusicDB.migrate_user_password(u_clean, legacy_password)
-                    user_doc = await MusicDB.get_user(u_clean)
-                if user_doc:
-                    cache_user(user_doc)
-                else:
-                    uncache_user(u_clean)
+                    pending_migration = str(legacy_password)
+                cache_user(user_doc)
             else:
                 # The account may have been deleted since the cache was filled.
                 uncache_user(u_clean)
@@ -395,4 +464,14 @@ async def verify_subsonic_auth_async(
                 record_auth_failure(client_ip)
             return False
 
-    return verify_subsonic_auth(u=u, p=p, t=t, s=s, client_ip=client_ip)
+    authenticated = verify_subsonic_auth(u=u, p=p, t=t, s=s, client_ip=client_ip)
+    if authenticated and pending_migration:
+        from Backend.database.db import MusicDB
+        try:
+            await MusicDB.migrate_user_password(u_clean, pending_migration)
+            refreshed = await MusicDB.get_user(u_clean)
+            if refreshed:
+                cache_user(refreshed)
+        except Exception as exc:
+            LOGGER.debug(f"Deferred legacy password migration failed for {u_clean}: {exc}")
+    return authenticated

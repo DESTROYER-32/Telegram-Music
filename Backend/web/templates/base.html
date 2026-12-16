@@ -922,6 +922,7 @@
         btn.setAttribute('aria-pressed', String(selected));
       });
     }
+    window.updateStreamQualitySelection = updateStreamQualitySelection;
 
     function currentThemeMode() {
       return document.documentElement.classList.contains('light') ? 'light' : 'dark';

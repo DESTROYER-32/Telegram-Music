@@ -5,10 +5,12 @@ import re
 import secrets
 import time
 import uuid
+import weakref
 from typing import Any, Dict, List, Optional, Tuple
 from bson.errors import InvalidId
 from bson.objectid import ObjectId
 from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorGridFSBucket
+from pymongo.errors import DuplicateKeyError
 from Backend.config import (
     Config,
     is_insecure_subsonic_password,
@@ -37,7 +39,18 @@ _client: Optional[AsyncIOMotorClient] = None
 # accessed (attributes such as .tracks/.settings are not covered by its stubs).
 _db: Any = None
 # Per-song locks prevent concurrent ingest workers from racing on is_best.
-_best_locks: Dict[str, asyncio.Lock] = {}
+# WeakValueDictionary releases idle locks once no coroutine holds a reference.
+_best_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+_settings_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
+
+
+def _get_settings_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _settings_locks.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _settings_locks[loop] = lock
+    return lock
 
 # Set by init_db() so settings seeding can avoid persisting a weak env password
 # before startup validation has had a chance to reject it.
@@ -318,7 +331,10 @@ class MusicDB:
             return None
         # Serialise refreshes for the same song: concurrent ingest workers must
         # not interleave read-then-write cycles and leave conflicting flags.
-        lock = _best_locks.setdefault(canonical_id, asyncio.Lock())
+        lock = _best_locks.get(canonical_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            _best_locks[canonical_id] = lock
         async with lock:
             cursor = _db.tracks.find(
                 {"canonical_id": canonical_id},
@@ -385,8 +401,10 @@ class MusicDB:
         Upsert a track and automatically maintain Artist and Album records.
         Source variants stay in MongoDB; only the best quality is surfaced.
         """
-        title = clean_str(data.get("title") or "") or "Unknown Title"
-        artist_name = clean_str(data.get("artist_name") or "") or "Unknown Artist"
+        raw_title = clean_str(data.get("title") or "")
+        raw_artist = clean_str(data.get("artist_name") or "")
+        title = raw_title or "Unknown Title"
+        artist_name = raw_artist or "Unknown Artist"
         album_name = clean_str(data.get("album_name") or "") or "Singles"
 
         artist_id = make_id(artist_name.lower())
@@ -407,7 +425,7 @@ class MusicDB:
         data["updated_at"] = time.time()
         data.setdefault(
             "canonical_id",
-            canonical_song_id(title, artist_name, data.get("duration"), data.get("file_name")),
+            canonical_song_id(raw_title, raw_artist, data.get("duration"), data.get("file_name")),
         )
         data.update(quality_info(data))
 
@@ -423,18 +441,24 @@ class MusicDB:
         await MusicDB.refresh_canonical_best(data["canonical_id"])
 
         # 2. Upsert Artist
-        await _db.artists.update_one(
-            {"id": artist_id},
-            {
-                "$setOnInsert": {
-                    "id": artist_id,
-                    "name": artist_name,
-                    "created_at": time.time(),
+        try:
+            await _db.artists.update_one(
+                {"id": artist_id},
+                {
+                    "$setOnInsert": {
+                        "id": artist_id,
+                        "name": artist_name,
+                        "created_at": time.time(),
+                    },
+                    "$addToSet": {"albums": album_id},
                 },
-                "$addToSet": {"albums": album_id},
-            },
-            upsert=True,
-        )
+                upsert=True,
+            )
+        except DuplicateKeyError:
+            await _db.artists.update_one(
+                {"name": artist_name},
+                {"$addToSet": {"albums": album_id}},
+            )
 
         # 3. Upsert Album
         album_set = {}
@@ -458,20 +482,33 @@ class MusicDB:
         if album_set:
             album_update_op["$set"] = album_set
 
-        await _db.albums.update_one(
-            {"id": album_id},
-            album_update_op,
-            upsert=True,
-        )
+        try:
+            await _db.albums.update_one(
+                {"id": album_id},
+                album_update_op,
+                upsert=True,
+            )
+        except DuplicateKeyError:
+            retry_op: Dict[str, Any] = {"$addToSet": {"tracks": track_id}}
+            if album_set:
+                retry_op["$set"] = album_set
+            await _db.albums.update_one(
+                {"title": album_name, "artist_id": artist_id},
+                retry_op,
+            )
 
         return track_id
 
     @staticmethod
     async def get_track(track_id: str) -> Optional[Dict[str, Any]]:
+        if _db is None:
+            return None
         return await _db.tracks.find_one({"id": track_id}, {"_id": 0})
 
     @staticmethod
     async def get_tracks(limit: int = 500, offset: int = 0) -> List[Dict[str, Any]]:
+        offset = max(0, int(offset or 0))
+        limit = max(1, int(limit or 500))
         scan_limit = min(max(limit * 5 + offset, 100), 10000)
         cursor = _db.tracks.find({}, {"_id": 0}).sort("updated_at", -1).skip(offset).limit(scan_limit)
         docs = await cursor.to_list(length=scan_limit)
@@ -480,8 +517,8 @@ class MusicDB:
     @staticmethod
     async def get_last_modified() -> int:
         doc = await _db.tracks.find_one({}, {"updated_at": 1, "_id": 0}, sort=[("updated_at", -1)])
-        if doc and "updated_at" in doc:
-            return int(doc["updated_at"] * 1000)
+        if doc and doc.get("updated_at") is not None:
+            return int(float(doc["updated_at"]) * 1000)
         return int(time.time() * 1000)
 
     @staticmethod
@@ -550,6 +587,13 @@ class MusicDB:
             art_q = {}
             alb_q = {}
             trk_q = {}
+
+        artist_offset = max(0, int(artist_offset or 0))
+        album_offset = max(0, int(album_offset or 0))
+        song_offset = max(0, int(song_offset or 0))
+        artist_limit = max(1, int(artist_limit or 500))
+        album_limit = max(1, int(album_limit or 500))
+        song_limit = max(1, int(song_limit or 500))
 
         artists_cursor = _db.artists.find(art_q, {"_id": 0}).skip(artist_offset).limit(artist_limit)
         albums_cursor = _db.albums.find(alb_q, {"_id": 0}).skip(album_offset).limit(album_limit)
@@ -638,23 +682,34 @@ class MusicDB:
     async def remove_channel(channel_id: int) -> bool:
         cid = int(channel_id)
         # Find all tracks belonging to this channel
-        tracks = await _db.tracks.find({"channel_id": cid}, {"id": 1, "album_id": 1, "artist_id": 1}).to_list(length=100000)
-        track_ids = [t["id"] for t in tracks]
+        tracks = await _db.tracks.find(
+            {"channel_id": cid},
+            {"id": 1, "album_id": 1, "artist_id": 1, "canonical_id": 1},
+        ).to_list(length=None)
+        track_ids = [t["id"] for t in tracks if t.get("id")]
         album_ids = list({t["album_id"] for t in tracks if t.get("album_id")})
         artist_ids = list({t["artist_id"] for t in tracks if t.get("artist_id")})
+        canonical_ids = list({t["canonical_id"] for t in tracks if t.get("canonical_id")})
 
         if track_ids:
             # Delete tracks
             await _db.tracks.delete_many({"channel_id": cid})
+            await _db.playback_history.delete_many({"track_id": {"$in": track_ids}})
+            await _db.playlists.update_many({}, {"$pull": {"tracks": {"$in": track_ids}}})
             # Remove tracks from albums
+            deleted_album_ids = []
             for alb_id in album_ids:
                 await _db.albums.update_one({"id": alb_id}, {"$pull": {"tracks": {"$in": track_ids}}})
                 # Check if album is now empty
                 alb_doc = await _db.albums.find_one({"id": alb_id}, {"tracks": 1})
                 if alb_doc and not alb_doc.get("tracks"):
                     await _db.albums.delete_one({"id": alb_id})
-                    for art_id in artist_ids:
-                        await _db.artists.update_one({"id": art_id}, {"$pull": {"albums": alb_id}})
+                    deleted_album_ids.append(alb_id)
+            if deleted_album_ids:
+                await _db.artists.update_many(
+                    {"id": {"$in": artist_ids}},
+                    {"$pull": {"albums": {"$in": deleted_album_ids}}},
+                )
 
             # Prune empty artists
             for art_id in artist_ids:
@@ -662,6 +717,11 @@ class MusicDB:
                 if art_doc and not art_doc.get("albums"):
                     await _db.artists.delete_one({"id": art_id})
 
+            for canon_id in canonical_ids:
+                await MusicDB.refresh_canonical_best(canon_id)
+
+        await _db.scan_state.delete_many({"channel_id": cid})
+        await MusicDB.clear_scan_failures(cid, include_permanent=True)
         res = await _db.channels.delete_one({"channel_id": cid})
         return res.deleted_count > 0
 
@@ -706,13 +766,28 @@ class MusicDB:
                 deleted_albums = res_alb.deleted_count
                 deleted_artists = res_art.deleted_count
             else:
-                # Remove orphan albums and artists
+                if removed_ids:
+                    await _db.albums.update_many(
+                        {"tracks": {"$in": removed_ids}},
+                        {"$pull": {"tracks": {"$in": removed_ids}}},
+                    )
+                # Remove orphan albums and pull them from surviving artists
                 active_albums = await _db.tracks.distinct("album_id")
+                orphan_album_ids = await _db.albums.distinct("id", {"id": {"$nin": active_albums}})
                 res_alb = await _db.albums.delete_many({"id": {"$nin": active_albums}})
+                if orphan_album_ids:
+                    await _db.artists.update_many(
+                        {"albums": {"$in": orphan_album_ids}},
+                        {"$pull": {"albums": {"$in": orphan_album_ids}}},
+                    )
                 active_artists = await _db.tracks.distinct("artist_id")
                 res_art = await _db.artists.delete_many({"id": {"$nin": active_artists}})
                 deleted_albums = res_alb.deleted_count
                 deleted_artists = res_art.deleted_count
+                surviving_canonicals = await _db.tracks.distinct("canonical_id")
+                for canon_id in surviving_canonicals:
+                    if canon_id:
+                        await MusicDB.refresh_canonical_best(canon_id)
 
             try:
                 from Backend.subsonic.router import _COVER_CACHE
@@ -1020,47 +1095,56 @@ class MusicDB:
     async def get_settings(cls) -> Dict[str, Any]:
         if cls._settings_cache is not None:
             return cls._settings_cache
-        doc = await _db.settings.find_one({"_id": "app_settings"}, {"_id": 0})
-        if not doc:
-            # Startup may call init_db(skip_weak_credential_seed=True) before
-            # validating env credentials. Never persist those placeholders;
-            # all unrelated defaults are still seeded normally.
-            credential_defaults: Dict[str, Any] = {}
-            if not _skip_weak_credential_seed:
-                credential_defaults = {
-                    "subsonic_user": Config.SUBSONIC_USER,
-                    "subsonic_pass": Config.SUBSONIC_PASS,
+        async with _get_settings_lock():
+            if cls._settings_cache is not None:
+                return cls._settings_cache
+            doc = await _db.settings.find_one({"_id": "app_settings"}, {"_id": 0})
+            if not doc:
+                # Startup may call init_db(skip_weak_credential_seed=True) before
+                # validating env credentials. Never persist those placeholders;
+                # all unrelated defaults are still seeded normally.
+                credential_defaults: Dict[str, Any] = {}
+                if not _skip_weak_credential_seed:
+                    credential_defaults = {
+                        "subsonic_user": Config.SUBSONIC_USER,
+                        "subsonic_pass": Config.SUBSONIC_PASS,
+                    }
+                doc = {
+                    "multi_tokens": [],
+                    **credential_defaults,
+                    "base_url": Config.BASE_URL,
+                    "streaming_chunk_size_kb": 512,
+                    "prefetch_chunks": 4,
                 }
-            doc = {
-                "multi_tokens": [],
-                **credential_defaults,
-                "base_url": Config.BASE_URL,
-                "streaming_chunk_size_kb": 512,
-                "prefetch_chunks": 4,
-            }
-            await _db.settings.update_one({"_id": "app_settings"}, {"$set": doc}, upsert=True)
-        if not doc.get("auth_secret"):
-            candidate = secrets.token_hex(32)
-            # Only write when no usable secret exists yet; concurrent callers
-            # cannot overwrite each other's key or cache a losing value.
-            res = await _db.settings.update_one(
-                {
-                    "_id": "app_settings",
-                    "$or": [
-                        {"auth_secret": {"$exists": False}},
-                        {"auth_secret": ""},
-                    ],
-                },
-                {"$set": {"auth_secret": candidate}},
-                upsert=True,
-            )
-            if getattr(res, "matched_count", 0) and not getattr(res, "upserted_id", None):
-                stored = await _db.settings.find_one({"_id": "app_settings"}, {"_id": 0})
-                doc["auth_secret"] = (stored or {}).get("auth_secret") or candidate
-            else:
-                doc["auth_secret"] = candidate
-        cls._settings_cache = doc
-        return doc
+                try:
+                    await _db.settings.update_one({"_id": "app_settings"}, {"$set": doc}, upsert=True)
+                except DuplicateKeyError:
+                    pass
+                stored_seed = await _db.settings.find_one({"_id": "app_settings"}, {"_id": 0})
+                if stored_seed:
+                    doc = stored_seed
+            if not doc.get("auth_secret"):
+                candidate = secrets.token_hex(32)
+                # Only write when no usable secret exists yet; concurrent callers
+                # cannot overwrite each other's key or cache a losing value.
+                res = await _db.settings.update_one(
+                    {
+                        "_id": "app_settings",
+                        "$or": [
+                            {"auth_secret": {"$exists": False}},
+                            {"auth_secret": ""},
+                        ],
+                    },
+                    {"$set": {"auth_secret": candidate}},
+                    upsert=False,
+                )
+                if not getattr(res, "modified_count", 0) and not getattr(res, "matched_count", 0):
+                    stored = await _db.settings.find_one({"_id": "app_settings"}, {"_id": 0})
+                    doc["auth_secret"] = (stored or {}).get("auth_secret") or candidate
+                else:
+                    doc["auth_secret"] = candidate
+            cls._settings_cache = doc
+            return doc
 
     @classmethod
     async def update_settings(cls, new_settings: Dict[str, Any]) -> Dict[str, Any]:
@@ -1080,11 +1164,12 @@ class MusicDB:
                 raw = [line.strip() for line in raw.splitlines()]
             clean["multi_tokens"] = [str(t).strip() for t in raw if str(t).strip()][:32]
         clean["updated_at"] = time.time()
-        await _db.settings.update_one({"_id": "app_settings"}, {"$set": clean}, upsert=True)
-        doc = await _db.settings.find_one({"_id": "app_settings"}, {"_id": 0})
-        if doc is not None:
-            cls._settings_cache = doc
-        return doc
+        async with _get_settings_lock():
+            await _db.settings.update_one({"_id": "app_settings"}, {"$set": clean}, upsert=True)
+            doc = await _db.settings.find_one({"_id": "app_settings"}, {"_id": 0})
+            if doc is not None:
+                cls._settings_cache = doc
+            return doc
 
     # --- Playback Telemetry & History ---
 
@@ -1094,6 +1179,7 @@ class MusicDB:
         now = time.time()
         track_id = session.get("track_id")
         username = (session.get("username") or "anonymous").lower().strip()
+        bytes_streamed = int(session.get("bytes_streamed") or 0)
         history_doc = {
             "stream_id": session.get("stream_id"),
             "track_id": track_id,
@@ -1106,8 +1192,8 @@ class MusicDB:
             "client_name": session.get("client_name"),
             "client_device": session.get("client_device"),
             "client_ip": session.get("client_ip"),
-            "bytes_streamed": session.get("bytes_streamed", 0),
-            "duration": session.get("duration", 0),
+            "bytes_streamed": bytes_streamed,
+            "duration": int(session.get("duration") or 0),
             "dc_id": session.get("dc_id"),
             "bot_index": session.get("bot_index", 0),
             "avg_mbps": session.get("avg_mbps", 0.0),
@@ -1120,7 +1206,7 @@ class MusicDB:
             await _db.tracks.update_one(
                 {"id": track_id},
                 {
-                    "$inc": {"play_count": 1, "bytes_served": session.get("bytes_streamed", 0)},
+                    "$inc": {"play_count": 1, "bytes_served": bytes_streamed},
                     "$set": {"last_played_at": now},
                 },
             )
@@ -1300,7 +1386,7 @@ class MusicDB:
             except Exception:
                 continue
             by_day[day] = by_day.get(day, 0) + 1
-        daily = [{"day": k, "plays": by_day[k]} for k in sorted(by_day.keys())][-90]
+        daily = [{"day": k, "plays": by_day[k]} for k in sorted(by_day.keys())][-90:]
 
         first = rows[-1] if rows else None
         last = rows[0] if rows else None
@@ -1331,14 +1417,16 @@ class MusicDB:
         owner: str = "admin",
         public: bool = True,
     ) -> str:
-        song_ids = song_ids or []
+        song_ids = list(song_ids or [])
+        owner = (owner or "admin").lower().strip() or "admin"
         playlist_id = make_id(f"{owner}_{name}_{time.time()}")
         now = time.time()
 
         duration = 0
         if song_ids:
             tracks = await _db.tracks.find({"id": {"$in": song_ids}}).to_list(len(song_ids))
-            duration = sum(t.get("duration", 0) for t in tracks)
+            dur_map = {t["id"]: int(t.get("duration") or 0) for t in tracks if t.get("id")}
+            duration = sum(dur_map.get(tid, 0) for tid in song_ids)
 
         doc = {
             "id": playlist_id,
@@ -1395,18 +1483,20 @@ class MusicDB:
         song_indices_to_remove: Optional[List[int]] = None,
         *,
         owner: Optional[str] = None,
+        replace_tracks: bool = False,
     ) -> bool:
         query = MusicDB._playlist_query(playlist_id, owner)
         pl = await _db.playlists.find_one(query)
         if not pl:
             return False
 
-        tracks = list(pl.get("tracks", []))
+        tracks = [] if replace_tracks else list(pl.get("tracks", []))
 
         # Removal indices are relative to the stored list, so apply them before
         # appending new songs (otherwise the indices shift onto added tracks).
         if song_indices_to_remove:
-            for idx in sorted(song_indices_to_remove, reverse=True):
+            unique_indices = sorted({int(idx) for idx in song_indices_to_remove}, reverse=True)
+            for idx in unique_indices:
                 if 0 <= idx < len(tracks):
                     tracks.pop(idx)
 
@@ -1416,7 +1506,7 @@ class MusicDB:
         duration = 0
         if tracks:
             track_docs = await _db.tracks.find({"id": {"$in": tracks}}).to_list(len(tracks))
-            dur_map = {t["id"]: t.get("duration", 0) for t in track_docs}
+            dur_map = {t["id"]: int(t.get("duration") or 0) for t in track_docs if t.get("id")}
             duration = sum(dur_map.get(tid, 0) for tid in tracks)
 
         updates: Dict[str, Any] = {
@@ -1483,26 +1573,27 @@ class MusicDB:
         album_ids: Optional[List[str]] = None,
         artist_ids: Optional[List[str]] = None,
     ) -> None:
+        u = (username or "admin").lower().strip() or "admin"
         now = time.time()
         ops = []
         for sid in (song_ids or []):
-            if sid:
+            if sid and isinstance(sid, str):
                 ops.append(_db.stars.update_one(
-                    {"username": username, "item_id": sid, "type": "song"},
+                    {"username": u, "item_id": sid, "type": "song"},
                     {"$set": {"starred_at": now}},
                     upsert=True,
                 ))
         for aid in (album_ids or []):
-            if aid:
+            if aid and isinstance(aid, str):
                 ops.append(_db.stars.update_one(
-                    {"username": username, "item_id": aid, "type": "album"},
+                    {"username": u, "item_id": aid, "type": "album"},
                     {"$set": {"starred_at": now}},
                     upsert=True,
                 ))
         for arid in (artist_ids or []):
-            if arid:
+            if arid and isinstance(arid, str):
                 ops.append(_db.stars.update_one(
-                    {"username": username, "item_id": arid, "type": "artist"},
+                    {"username": u, "item_id": arid, "type": "artist"},
                     {"$set": {"starred_at": now}},
                     upsert=True,
                 ))
@@ -1516,22 +1607,24 @@ class MusicDB:
         album_ids: Optional[List[str]] = None,
         artist_ids: Optional[List[str]] = None,
     ) -> None:
+        u = (username or "admin").lower().strip() or "admin"
         ops = []
         for sid in (song_ids or []):
-            if sid:
-                ops.append(_db.stars.delete_one({"username": username, "item_id": sid, "type": "song"}))
+            if sid and isinstance(sid, str):
+                ops.append(_db.stars.delete_one({"username": u, "item_id": sid, "type": "song"}))
         for aid in (album_ids or []):
-            if aid:
-                ops.append(_db.stars.delete_one({"username": username, "item_id": aid, "type": "album"}))
+            if aid and isinstance(aid, str):
+                ops.append(_db.stars.delete_one({"username": u, "item_id": aid, "type": "album"}))
         for arid in (artist_ids or []):
-            if arid:
-                ops.append(_db.stars.delete_one({"username": username, "item_id": arid, "type": "artist"}))
+            if arid and isinstance(arid, str):
+                ops.append(_db.stars.delete_one({"username": u, "item_id": arid, "type": "artist"}))
         if ops:
             await asyncio.gather(*ops)
 
     @staticmethod
     async def get_starred(username: str) -> Dict[str, List[Dict[str, Any]]]:
-        stars = await _db.stars.find({"username": username}, {"_id": 0}).to_list(1000)
+        u = (username or "admin").lower().strip() or "admin"
+        stars = await _db.stars.find({"username": u}, {"_id": 0}).to_list(1000)
         song_ids = [s["item_id"] for s in stars if s["type"] == "song"]
         album_ids = [s["item_id"] for s in stars if s["type"] == "album"]
         artist_ids = [s["item_id"] for s in stars if s["type"] == "artist"]
@@ -1601,7 +1694,8 @@ class MusicDB:
 
     @staticmethod
     async def get_songs_by_genre(genre: str, count: int = 10, offset: int = 0) -> List[Dict[str, Any]]:
-        count = min(max(1, count), 500)
+        count = min(max(1, int(count or 10)), 500)
+        offset = max(0, int(offset or 0))
         query = {"genre": {"$regex": f"^{re.escape(genre)}$", "$options": "i"}}
         scan = min(count * 5 + offset, 2500)
         cursor = _db.tracks.find(query, {"_id": 0}).skip(offset).limit(scan)
@@ -1646,11 +1740,13 @@ class MusicDB:
         genre: Optional[str] = None,
         username: str = "admin",
     ) -> List[Dict[str, Any]]:
-        size = min(max(1, size), 500)
+        size = min(max(1, int(size or 500)), 500)
+        offset = max(0, int(offset or 0))
+        u = (username or "admin").lower().strip() or "admin"
         list_type = list_type.lower() if list_type else "newest"
 
         if list_type == "starred":
-            stars = await _db.stars.find({"username": username, "type": "album"}, {"_id": 0}).to_list(1000)
+            stars = await _db.stars.find({"username": u, "type": "album"}, {"_id": 0}).to_list(1000)
             album_ids = [s["item_id"] for s in stars]
             if not album_ids:
                 return []
@@ -1893,11 +1989,11 @@ class MusicDB:
                     "password_source": "db",
                     "password_changed_at": now,
                     "updated_at": now,
-                    "display_name": u,
                 },
                 "$setOnInsert": {
                     "user_id": str(uuid.uuid4()),
                     "username": u,
+                    "display_name": u,
                     "created_at": now,
                     "email": f"{u}@local",
                     "streamRole": True,
@@ -1914,11 +2010,16 @@ class MusicDB:
         if _db is None:
             return False
         clean = {k: v for k, v in updates.items() if k in USER_MUTABLE_FIELDS}
-        # A role supplied by a JSON/form payload may be "false"/"0"/None etc.
-        # Normalise it server-side so a truthy string can never grant admin and
-        # the literal string "false" is never persisted as a role.
-        if "adminRole" in clean:
-            clean["adminRole"] = _normalize_admin_role(clean["adminRole"])
+        # Roles supplied by a JSON/form payload may be "false"/"0"/None etc.
+        # Normalise them server-side so a truthy string can never grant privilege
+        # and the literal string "false" is never persisted as a role.
+        for role_field in (
+            "adminRole", "settingsRole", "scrobblingEnabled", "downloadRole",
+            "uploadRole", "playlistRole", "coverArtRole", "commentRole",
+            "podcastRole", "streamRole", "jukeboxRole", "shareRole",
+        ):
+            if role_field in clean:
+                clean[role_field] = _normalize_admin_role(clean[role_field])
         # Password is deliberately not in USER_MUTABLE_FIELDS: the raw value must
         # never be copied verbatim into the user document. Read it from the
         # original payload and derive the stored fields server-side instead.
@@ -1959,7 +2060,12 @@ class MusicDB:
             await _db.user_playback.delete_many({"username": u})
             try:
                 bucket = MusicDB._avatar_bucket()
-                cursor = bucket.find({"filename": {"$regex": f"^avatar-{re.escape(u)}-"}})
+                cursor = bucket.find({
+                    "$or": [
+                        {"metadata.username": u},
+                        {"filename": {"$regex": rf"^avatar-{re.escape(u)}-\d+$"}},
+                    ]
+                })
                 async for grid_file in cursor:
                     await bucket.delete(grid_file._id)
             except Exception as exc:
@@ -2298,10 +2404,13 @@ class MusicDB:
         grid_out = files[0]
         stream = await bucket.open_download_stream(oid)
         content: bytes = await stream.read()
-        metadata = grid_out.get("metadata") or {} if isinstance(grid_out, dict) else {}
+        raw_meta = getattr(grid_out, "metadata", None)
+        if not isinstance(raw_meta, dict) and isinstance(grid_out, dict):
+            raw_meta = grid_out.get("metadata")
+        metadata = raw_meta if isinstance(raw_meta, dict) else {}
         return {
             "content": content,
-            "content_type": str(metadata.get("content_type") or "image/png"),
+            "content_type": str(metadata.get("content_type") or profile.get("avatar_content_type") or "image/png"),
             "updated_at": profile.get("avatar_updated_at") or 0,
         }
 
@@ -2407,7 +2516,18 @@ class MusicDB:
             ]
             recent_ids = [item["_id"] for item in await _db.playback_history.aggregate(pipeline).to_list(50) if item.get("_id")]
             if recent_ids:
-                tracks = await MusicDB.get_tracks_by_ids(recent_ids)
+                resolved = await MusicDB.resolve_track_ids(recent_ids)
+                seen_canon: set[str] = set()
+                tracks = []
+                for tid in recent_ids:
+                    tr = resolved.get(tid)
+                    if not tr:
+                        continue
+                    key = dedupe_key(tr) or tr.get("id", "")
+                    if key in seen_canon:
+                        continue
+                    seen_canon.add(key)
+                    tracks.append(tr)
             else:
                 tracks = []
         elif smart_id == "smart-random-100":
@@ -2472,7 +2592,7 @@ class MusicDB:
         else:
             return None
 
-        total_duration = sum(t.get("duration", 0) for t in tracks)
+        total_duration = sum(int(t.get("duration") or 0) for t in tracks)
         now = time.time()
         return {
             "id": smart_id,
@@ -2572,7 +2692,10 @@ class MusicDB:
         # demand for the admin console's copy button.
         await _db.api_tokens.insert_one(doc)
         doc.pop("_id", None)
-        return doc
+        public = MusicDB._public_token(doc)
+        if not personal and not public.get("token"):
+            public["token"] = token_str
+        return public
 
     @staticmethod
     async def create_personal_token(
@@ -2625,7 +2748,7 @@ class MusicDB:
 
     @staticmethod
     async def get_api_token(token_str: str) -> Optional[Dict[str, Any]]:
-        if not token_str or not token_str.strip():
+        if _db is None or not token_str or not token_str.strip():
             return None
         doc = await _db.api_tokens.find_one(
             MusicDB._token_query(token_str), {"_id": 0, "token_hash": 0}
@@ -3020,15 +3143,21 @@ class MusicDB:
         now = time.time()
         # Roll stale windows forward before reading counters, otherwise a token
         # that once hit a limit would stay denied forever after the window ends.
-        await MusicDB._reset_token_windows(MusicDB._token_query(token_str), now)
+        if _db is not None:
+            await MusicDB._reset_token_windows(MusicDB._token_query(token_str), now)
         tok = await MusicDB.get_api_token(token_str)
         if not tok or not tok.get("is_active", True):
             return {"valid": False, "reason": "invalid_token"}
 
         # Admin tokens are subject to the same expiry and quota rules as any
         # other token; admin privileges are checked separately after validity.
-        if tok.get("expires_at") and now > float(tok["expires_at"]):
-            return {"valid": False, "reason": "expired", "token": tok}
+        expires_at = tok.get("expires_at")
+        if expires_at:
+            try:
+                if now > float(expires_at):
+                    return {"valid": False, "reason": "expired", "token": tok}
+            except (TypeError, ValueError):
+                return {"valid": False, "reason": "expired", "token": tok}
 
         usage = tok.get("usage", {})
         daily_limit = tok.get("daily_limit_gb", 0.0)

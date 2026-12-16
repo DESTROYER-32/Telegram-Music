@@ -395,20 +395,17 @@ class AudioStreamer:
         opens sockets and background tasks, so the registered session is
         always stopped exactly once when it is retired.
         """
-        await self._session_lock.acquire()
-        try:
+        async with self._session_lock:
             if client.media_sessions.get(dc_id) is not session:
                 return False
             client.media_sessions.pop(dc_id, None)
             if self._session_retired(session):
                 return False
             setattr(session, "_tm_stopping", True)
-            # _stop_session_safely bounds stop()/close() so this lock is never
-            # held indefinitely by a hung session.
-            await _stop_session_safely(session, dc_id)
-            return True
-        finally:
-            self._session_lock.release()
+        # Release the global lock before awaiting socket/task teardown so a
+        # hung Session.stop() on one DC cannot stall concurrent streams.
+        await _stop_session_safely(session, dc_id)
+        return True
 
     async def _cleanup_half_started_session(
         self,
@@ -455,7 +452,8 @@ class AudioStreamer:
     ) -> FileId:
         active_client = client or self.client
         client_tag = getattr(active_client, "name", "default")
-        key = (client_tag, int(chat_id), int(message_id))
+        token_tag = getattr(active_client, "bot_token", "") or ""
+        key = (client_tag, token_tag, int(chat_id), int(message_id))
         if key in self._file_cache:
             return self._file_cache[key]
 
@@ -652,8 +650,8 @@ class AudioStreamer:
                         await self._retire_media_session(self.client, dc_id, session)
                     elif _is_file_reference_error(e):
                         stale_keys = [
-                            k for k in self._file_cache.keys()
-                            if k[1] == int(chat_id) and k[2] == int(message_id)
+                            k for k in list(self._file_cache.keys())
+                            if len(k) >= 3 and k[-2] == int(chat_id) and k[-1] == int(message_id)
                         ]
                         for k in stale_keys:
                             self._file_cache.pop(k, None)
@@ -694,22 +692,27 @@ class AudioStreamer:
         # switches. A forced token swap detaches this owner's marks instead of
         # letting their release erase the replacement client's workload.
         owner = f"stream:{stream_id or 'anonymous'}:{uuid.uuid4().hex}"
-        primary_fid = await self.get_file_properties(chat_id, message_id, client=self.client)
-        # For private chats (chat_id > 0), only the primary bot can access the user's private messages
-        if int(chat_id) > 0:
-            c_idx, c_client = 0, self.client
-        else:
-            c_idx, c_client = select_best_client(primary_fid.dc_id)
-        mark_client_busy(c_idx, owner=owner)
-
+        c_idx = 0
+        c_client = self.client
+        busy_marked = False
         producer_task = None
         stop_event = asyncio.Event()
         producer_done = asyncio.Event()
         bytes_sent = 0
         total_req_bytes = max(1, end_byte - start_byte + 1)
-        dc_id = primary_fid.dc_id
+        dc_id = 0
 
         try:
+            primary_fid = await self.get_file_properties(chat_id, message_id, client=self.client)
+            # For private chats (chat_id > 0), only the primary bot can access the user's private messages
+            if int(chat_id) > 0:
+                c_idx, c_client = 0, self.client
+            else:
+                c_idx, c_client = select_best_client(primary_fid.dc_id)
+            mark_client_busy(c_idx, owner=owner)
+            busy_marked = True
+            dc_id = primary_fid.dc_id
+
             # Use client-specific FileId so Telegram file references match the caller client
             if c_client is not self.client:
                 try:
@@ -788,10 +791,12 @@ class AudioStreamer:
                             session = None  # type: ignore[assignment]
                         elif _is_file_reference_error(e):
                             LOGGER.warning("File reference expired for chat=%s msg=%s on worker #%s. Refreshing...", chat_id, message_id, c_idx)
-                            refreshed_fid = None
                             try:
                                 # Purge all cached file_ids for this chat_id and message_id across all client tags
-                                stale_keys = [k for k in list(self._file_cache.keys()) if k[1] == int(chat_id) and k[2] == int(message_id)]
+                                stale_keys = [
+                                    k for k in list(self._file_cache.keys())
+                                    if len(k) >= 3 and k[-2] == int(chat_id) and k[-1] == int(message_id)
+                                ]
                                 for k in stale_keys:
                                     self._file_cache.pop(k, None)
                                 refreshed_fid = await self.get_file_properties(chat_id, message_id, client=c_client)
@@ -806,11 +811,16 @@ class AudioStreamer:
                                 mark_client_idle(c_idx, owner=owner)
                                 c_idx, c_client = 0, self.client
                                 mark_client_busy(c_idx, owner=owner)
-                                if refreshed_fid is None:
-                                    refreshed_fid = await self.get_file_properties(chat_id, message_id, client=c_client)
-                                dc_id = refreshed_fid.dc_id
-                                session = await self._get_media_session(dc_id, client=c_client)
-                                location = self._get_location(refreshed_fid)
+                                try:
+                                    primary_refreshed_fid = await self.get_file_properties(
+                                        chat_id, message_id, client=c_client
+                                    )
+                                    dc_id = primary_refreshed_fid.dc_id
+                                    session = await self._get_media_session(dc_id, client=c_client)
+                                    location = self._get_location(primary_refreshed_fid)
+                                except Exception as fb_err:
+                                    LOGGER.error("Primary bot file reference fallback failed: %s", fb_err)
+                                    session = None  # type: ignore[assignment]
 
                         LOGGER.error("fetch_chunk error for chat=%s msg=%s offset=%s (try %s/5): %s", chat_id, message_id, off, tries + 1, e)
                         tries += 1
@@ -891,7 +901,8 @@ class AudioStreamer:
                         )
                     yield slice_data
         finally:
-            mark_client_idle(c_idx, owner=owner)
+            if busy_marked:
+                mark_client_idle(c_idx, owner=owner)
             stop_event.set()
             if producer_task:
                 producer_task.cancel()

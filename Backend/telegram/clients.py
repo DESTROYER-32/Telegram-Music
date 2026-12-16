@@ -116,9 +116,9 @@ async def start_client(client_id: int, token: str) -> Optional[Client]:
 
         LOGGER.info(f"Helper Bot #{client_id} started: @{me.username} (DC {dc_id})")
         return client
-    except Exception as e:
-        # Anything raised after client.start() leaves a live session behind;
-        # stop it before giving up so sessions and connections are not leaked.
+    except BaseException as e:
+        # Anything raised after client.start() (including CancelledError) leaves
+        # a live session behind; stop it before giving up or propagating.
         if started and client is not None:
             try:
                 await client.stop()
@@ -126,6 +126,8 @@ async def start_client(client_id: int, token: str) -> Optional[Client]:
                 LOGGER.warning(
                     f"Error stopping half-initialized Helper Bot #{client_id}: {stop_exc}"
                 )
+        if isinstance(e, asyncio.CancelledError) or not isinstance(e, Exception):
+            raise
         LOGGER.error(f"Failed to start Helper Bot #{client_id}: {e}", exc_info=True)
         return None
 
@@ -554,6 +556,20 @@ async def reload_multi_token_clients(
         # in its new slot instead of being lost.
         to_start = {cid: tok for cid, tok in clean_new.items() if cid not in multi_clients}
         for cid, tok in to_start.items():
+            # Never start a duplicate live client for a token still held by an
+            # old busy slot waiting to drain.
+            if any(
+                other_cid != cid and client_tokens.get(other_cid) == tok
+                for other_cid in multi_clients
+            ):
+                if cid not in _pending_token_reloads:
+                    _pending_reload_since[cid] = time.monotonic()
+                _pending_token_reloads[cid] = tok
+                LOGGER.warning(
+                    f"Helper Bot #{cid} token is still active in another draining slot; "
+                    "deferring start until the old slot stops."
+                )
+                continue
             client = await start_client(cid, tok)
             # Test doubles sometimes register a client without returning it;
             # a registered client is a successful start either way.

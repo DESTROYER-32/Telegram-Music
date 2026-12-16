@@ -211,7 +211,7 @@ def invalidate_channel_cache():
 async def get_active_channel_ids() -> Set[int]:
     """Cache active channel IDs with 60-second TTL to avoid hitting MongoDB on every message."""
     now = time.time()
-    if now - _channel_cache["timestamp"] < 60.0 and _channel_cache["channel_ids"]:
+    if _channel_cache["timestamp"] > 0 and now - _channel_cache["timestamp"] < 60.0:
         return _channel_cache["channel_ids"]
 
     try:
@@ -295,11 +295,14 @@ async def probe_last_message_id(client: Client, chat_id: int) -> Optional[int]:
         if probe_msg is None:
             raise TypeError("send_message returned no message")
         last_id = probe_msg.id
-        await client.delete_messages(chat_id, last_id)
-        return last_id
     except Exception as e:
         LOGGER.warning(f"Could not probe last message ID in {chat_id} (will fallback): {e}")
         return None
+    try:
+        await client.delete_messages(chat_id, last_id)
+    except Exception as e:
+        LOGGER.debug(f"Could not delete probe message {last_id} in {chat_id}: {e}")
+    return last_id
 
 
 class ChannelScanManager:
@@ -546,6 +549,14 @@ class ChannelScanManager:
     def reset_channel_progress(self, channel_id: int):
         cid = int(channel_id)
         self.cancel_scan(cid)
+        # Invalidate the "cancelled" write scheduled by cancel_scan() so it cannot
+        # overwrite the "idle" status written by a following clear_scan_database().
+        self._new_generation(cid)
+        for pending in list(self._channel_db_tasks.pop(cid, ())):
+            if not pending.done():
+                pending.cancel()
+        self._permanent_scan_failures.pop(cid, None)
+        self._scan_failure_attempts.pop(cid, None)
         self._progress[cid] = {
             "channel_id": cid,
             "status": "idle",
@@ -560,6 +571,13 @@ class ChannelScanManager:
     def reset_all_progress(self):
         for cid in list(self._tasks.keys()):
             self.cancel_scan(cid)
+        for cid in list(self._channel_db_tasks.keys()):
+            self._new_generation(cid)
+            for pending in list(self._channel_db_tasks.pop(cid, ())):
+                if not pending.done():
+                    pending.cancel()
+        self._permanent_scan_failures.clear()
+        self._scan_failure_attempts.clear()
         self._progress.clear()
 
     async def _write_terminal_status(
@@ -1029,6 +1047,7 @@ class ChannelScanManager:
         contiguous_lowest_id = start_id
         completed_slices: Set[int] = set()
         failed_slices: Dict[int, int] = {}   # slice lower bound -> failed attempts
+        failed_slice_uppers: Dict[int, int] = {}   # slice lower bound -> original upper bound
         retrying_slices: Set[int] = set()    # slices currently being retried
         # The first slice ends at start_id itself; every later slice ends one
         # ID below the previous slice's lower bound.
@@ -1073,7 +1092,7 @@ class ChannelScanManager:
                         # Failed ranges are retried before taking new work and
                         # never become part of the contiguous checkpoint.
                         lower = min(retry_candidates)
-                        upper = min(start_id, lower + SCAN_BATCH_SIZE - 1)
+                        upper = failed_slice_uppers.get(lower, min(start_id, lower + SCAN_BATCH_SIZE - 1))
                         retrying_slices.add(lower)
                     elif (next_id <= 0 or empty_streak >= MAX_EMPTY_BATCHES
                           or (next_id <= 100 and empty_streak >= 5)):
@@ -1081,6 +1100,7 @@ class ChannelScanManager:
                     else:
                         upper = next_id
                         lower = max(1, upper - SCAN_BATCH_SIZE + 1)
+                        failed_slice_uppers[lower] = upper
                         next_id = lower - 1
                     batch_ids = list(range(lower, upper + 1))
                     batch_ids.reverse()
@@ -1124,6 +1144,7 @@ class ChannelScanManager:
                             )
                         completed_slices.add(lower)
                         failed_slices.pop(lower, None)
+                        failed_slice_uppers.pop(lower, None)
                         # Slices cover [upper - SCAN_BATCH_SIZE + 1, upper].
                         # The first slice ends at start_id, but every later
                         # slice ends one ID below the previous lower bound,
@@ -1164,10 +1185,11 @@ class ChannelScanManager:
                 async with stats_lock:
                     total_scanned += len(batch_ids)
                     lowest_scanned_id = contiguous_lowest_id
-                    if not valid_messages:
-                        empty_streak += 1
-                    else:
-                        empty_streak = 0
+                    if ok:
+                        if not valid_messages:
+                            empty_streak += 1
+                        else:
+                            empty_streak = 0
 
                     pct = round(((latest_id - lowest_scanned_id) / max(1, latest_id)) * 100, 1)
                     clamped_pct = min(100.0, max(0.0, pct))

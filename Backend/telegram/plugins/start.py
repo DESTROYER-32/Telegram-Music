@@ -15,6 +15,18 @@ from Backend.telegram.scanner import needs_initial_chunk, process_audio_message
 TOKEN_COOLDOWN_SECONDS = 60
 _token_cooldowns: Dict[int, float] = {}
 
+
+def _prune_token_cooldowns(now: float) -> None:
+    """Drop expired cooldown entries so the in-memory map doesn't grow forever."""
+    expired = [
+        uid for uid, ts in _token_cooldowns.items()
+        if now - ts >= TOKEN_COOLDOWN_SECONDS
+    ]
+    for uid in expired:
+        # Only remove if still expired (defensive under concurrent calls).
+        if now - _token_cooldowns.get(uid, now) >= TOKEN_COOLDOWN_SECONDS:
+            _token_cooldowns.pop(uid, None)
+
 # Kurigram exposes ``link_preview_options`` for preview control. Detect its
 # availability at import time so handlers use the right keyword for this API.
 _LINK_PREVIEW_OPTIONS = getattr(types, "LinkPreviewOptions", None)
@@ -231,7 +243,7 @@ async def direct_audio_upload_handler(client: Client, message: Message):
         await _edit_text(wait_msg, "❌ Could not index this file. Please try again later.")
         return
     if track_id:
-        data = extract_metadata_from_message(message) or {}
+        data = await MusicDB.get_track(track_id) or extract_metadata_from_message(message) or {}
         base_url = get_base_url()
         stream_link = f"{base_url}/api/stream/{track_id}"
         # Track metadata is user-controlled: escape it before using HTML parse mode.
@@ -239,13 +251,14 @@ async def direct_audio_upload_handler(client: Client, message: Message):
         artist = html_escape(data.get("artist_name"))
         album = html_escape(data.get("album_name"))
         suffix = html_escape(data.get("suffix") or "").upper()
+        size_mb = (int(data.get("size") or 0)) / (1024 * 1024)
         await _edit_text(
             wait_msg,
             f"✅ <b>Track Indexed Successfully!</b>\n\n"
             f"🎵 <b>Title:</b> {title}\n"
             f"👤 <b>Artist:</b> {artist}\n"
             f"💿 <b>Album:</b> {album}\n"
-            f"📦 <b>Format:</b> {suffix} ({(data.get('size', 0) / (1024*1024)):.2f} MB)\n\n"
+            f"📦 <b>Format:</b> {suffix} ({size_mb:.2f} MB)\n\n"
             f"▶️ <a href='{html_escape(stream_link)}'>Direct Stream Link</a>",
             parse_mode=enums.ParseMode.HTML,
             disable_web_page_preview=True,
@@ -286,13 +299,16 @@ async def callback_query_handler(client: Client, query: CallbackQuery):
         )
 
     elif data == "cb_scan":
-        await query.answer("Starting channel scan in background...", show_alert=True)
         from Backend.telegram.scanner import scan_manager
         channels = await MusicDB.get_channels()
         if channels:
             cids = {ch["channel_id"] for ch in channels if ch.get("is_active", True)}
         else:
             cids = set(Config.MUSIC_CHANNELS)
+        if not cids:
+            await query.answer("No active music channels configured.", show_alert=True)
+            return
+        await query.answer("Starting channel scan in background...", show_alert=True)
         for cid in cids:
             asyncio.create_task(scan_manager.start_scan(cid, resume=True))
 
@@ -396,6 +412,7 @@ async def user_token_handler(client: Client, message: Message):
     assert user_id is not None  # guarded above by is_token_allowed()
 
     now = time.monotonic()
+    _prune_token_cooldowns(now)
     last_issue = _token_cooldowns.get(user_id)
     if last_issue is not None:
         remaining = TOKEN_COOLDOWN_SECONDS - (now - last_issue)
