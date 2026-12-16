@@ -1,0 +1,18 @@
+{
+  "name": "TG Music",
+  "short_name": "TG Music",
+  "description": "Personal Telegram music player",
+  "start_url": "/player",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#09090b",
+  "theme_color": "#09090b",
+  "icons": [
+    {
+      "src": "/static/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

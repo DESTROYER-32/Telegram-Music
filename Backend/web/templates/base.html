@@ -85,6 +85,7 @@
     (function() {
       const mode = localStorage.getItem('tgmusic_theme') || 'dark';
       const accent = localStorage.getItem('tgmusic_accent') || 'purple';
+      const glass = localStorage.getItem('tgmusic_glass') || 'off';
       const root = document.documentElement;
       if (mode === 'light') {
         root.classList.remove('dark');
@@ -94,11 +95,18 @@
         root.classList.add('dark');
       }
       root.setAttribute('data-accent', accent);
+      root.setAttribute('data-glass', glass === 'on' ? 'on' : 'off');
     })();
   </script>
 
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
   <link rel="alternate icon" href="/favicon.ico">
+  <link rel="manifest" href="/static/manifest.webmanifest">
+  <meta name="theme-color" content="#09090b">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <link rel="apple-touch-icon" href="/static/favicon.svg">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <!-- Google Fonts CSS is generated per User-Agent, so a pinned SRI hash would reject valid responses; integrity is intentionally omitted. -->
@@ -645,6 +653,23 @@
         </section>
 
         <section>
+          <h3 class="theme-section-label">Player Style</h3>
+          <p class="text-[11px] text-zinc-500 mt-1">Glass effect applies to the player only.</p>
+          <div class="grid grid-cols-2 gap-2.5 mt-2">
+            <button type="button" data-glass-mode="off" onclick="setGlassMode('off')" class="theme-choice">
+              <span class="theme-choice-icon"><i class="fa-solid fa-square"></i></span>
+              <span class="theme-choice-copy"><span>Classic</span><small>Solid surfaces</small></span>
+              <i class="fa-solid fa-check theme-choice-check"></i>
+            </button>
+            <button type="button" data-glass-mode="on" onclick="setGlassMode('on')" class="theme-choice">
+              <span class="theme-choice-icon"><i class="fa-solid fa-wand-magic-sparkles"></i></span>
+              <span class="theme-choice-copy"><span>Glass</span><small>Frosted blur</small></span>
+              <i class="fa-solid fa-check theme-choice-check"></i>
+            </button>
+          </div>
+        </section>
+
+        <section>
           <h3 class="theme-section-label">Accent</h3>
           <div class="grid grid-cols-2 sm:grid-cols-3 gap-2.5 mt-2">
             <button type="button" data-theme-accent="purple" onclick="setThemeAccent('purple')" class="theme-choice" style="--swatch:#A855F7">
@@ -906,9 +931,14 @@
       return document.documentElement.getAttribute('data-accent') || 'purple';
     }
 
+    function currentGlassMode() {
+      return document.documentElement.getAttribute('data-glass') === 'on' ? 'on' : 'off';
+    }
+
     function updateThemeSelection() {
       const mode = currentThemeMode();
       const accent = currentThemeAccent();
+      const glass = currentGlassMode();
       document.querySelectorAll('[data-theme-mode]').forEach((btn) => {
         btn.classList.toggle('is-selected', btn.getAttribute('data-theme-mode') === mode);
         btn.setAttribute('aria-pressed', String(btn.getAttribute('data-theme-mode') === mode));
@@ -916,6 +946,11 @@
       document.querySelectorAll('[data-theme-accent]').forEach((btn) => {
         btn.classList.toggle('is-selected', btn.getAttribute('data-theme-accent') === accent);
         btn.setAttribute('aria-pressed', String(btn.getAttribute('data-theme-accent') === accent));
+      });
+      document.querySelectorAll('[data-glass-mode]').forEach((btn) => {
+        const selected = btn.getAttribute('data-glass-mode') === glass;
+        btn.classList.toggle('is-selected', selected);
+        btn.setAttribute('aria-pressed', String(selected));
       });
     }
 
@@ -941,6 +976,13 @@
       const next = THEME_ACCENTS.includes(accent) ? accent : 'purple';
       document.documentElement.setAttribute('data-accent', next);
       localStorage.setItem('tgmusic_accent', next);
+      updateThemeSelection();
+    }
+
+    function setGlassMode(mode) {
+      const next = mode === 'on' ? 'on' : 'off';
+      document.documentElement.setAttribute('data-glass', next);
+      localStorage.setItem('tgmusic_glass', next);
       updateThemeSelection();
     }
 
