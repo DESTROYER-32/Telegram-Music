@@ -26,7 +26,7 @@ from Backend.telegram.clients import (
     mark_reload_shutdown,
     multi_clients,
 )
-from Backend.telegram.scanner import register_channel_listeners
+from Backend.telegram.scanner import register_channel_listeners, scan_manager
 from Backend.subsonic.auth import validate_effective_subsonic_credentials
 from Backend.subsonic.router import router as subsonic_router, subsonic_error
 from Backend.web.router import web_router
@@ -515,6 +515,7 @@ async def start_services():
         await initialize_clients()
         register_channel_listeners()
         LOGGER.info("Bot, client pool, and channel listeners ready.")
+        await scan_manager.resume_incomplete_scans()
 
     if Config.SUBSONIC_USER == "admin" and Config.SUBSONIC_PASS == "admin":
         LOGGER.warning(
@@ -545,6 +546,7 @@ async def stop_services():
     # Mark shutdown before any cancellation so a deferred-reload watcher does
     # not replace itself while the loop is being torn down.
     mark_reload_shutdown()
+    scan_manager.shutdown()
     if server:
         server.should_exit = True
     if idle_task is not None and not idle_task.done():

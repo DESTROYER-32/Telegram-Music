@@ -1426,7 +1426,7 @@ async def api_stream_audio(
             chat_id=track["channel_id"],
             message_id=track["message_id"],
             start_byte=start,
-            end_byte=end if end > 0 else (file_size - 1 if file_size > 0 else 0),
+            end_byte=end,
             stream_id=stream_id,
         )
 

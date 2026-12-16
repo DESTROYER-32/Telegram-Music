@@ -22,6 +22,7 @@ from Backend.subsonic import auth as subsonic_auth
 from Backend.subsonic import router as subsonic_router
 from Backend.telegram import bot as bot_module
 from Backend.telegram import clients as clients_module
+from Backend.telegram import scanner as scanner_module
 from Backend.telegram.scanner import ChannelScanManager, get_active_channel_ids, invalidate_channel_cache, probe_last_message_id
 from Backend.web import router as web_router
 
@@ -482,3 +483,61 @@ def test_frontend_templates_and_js_regressions():
     settings_html = (root / "templates" / "settings.html").read_text(encoding="utf-8")
     assert "wasScanning" in dashboard_html
     assert "wasScanning" in settings_html
+
+
+@pytest.mark.asyncio
+async def test_resume_incomplete_scans_resumes_interrupted_and_stopped_channels():
+    mgr = ChannelScanManager()
+    channels = [
+        {"channel_id": -1001, "is_active": True, "scan_status": "scanning", "last_scanned_id": 500},
+        {"channel_id": -1002, "is_active": True, "scan_status": "stopped", "last_scanned_id": 200},
+        {"channel_id": -1003, "is_active": True, "scan_status": "error", "last_scanned_id": 300},
+        {"channel_id": -1004, "is_active": True, "scan_status": "paused", "last_scanned_id": 400},
+        {"channel_id": -1005, "is_active": True, "scan_status": "cancelled", "last_scanned_id": 400},
+        {"channel_id": -1006, "is_active": True, "scan_status": "completed", "last_scanned_id": 1},
+        {"channel_id": -1007, "is_active": False, "scan_status": "scanning", "last_scanned_id": 100},
+    ]
+    with patch.object(MusicDB, "get_channels", new_callable=AsyncMock, return_value=channels), patch.object(
+        mgr, "start_scan", new_callable=AsyncMock
+    ) as start_mock:
+        resumed = await mgr.resume_incomplete_scans()
+
+    assert resumed == [-1001, -1002, -1003]
+    assert [call.args[0] for call in start_mock.await_args_list] == [-1001, -1002, -1003]
+
+
+@pytest.mark.asyncio
+async def test_auto_resume_schedules_on_stop_and_cancels_on_pause():
+    mgr = ChannelScanManager()
+    mgr._auto_resume_channels.add(-1009)
+    with patch.object(scanner_module, "AUTO_RESUME_BASE_DELAY_SECONDS", 60.0):
+        mgr._schedule_auto_resume(-1009, 500)
+        assert -1009 in mgr._auto_resume_tasks
+        task = mgr._auto_resume_tasks[-1009]
+        mgr.pause_scan(-1009)
+        await asyncio.sleep(0)
+        assert task.cancelled()
+        assert -1009 not in mgr._auto_resume_channels
+
+
+@pytest.mark.asyncio
+async def test_api_stream_audio_single_byte_range_passes_end_byte_zero():
+    track = {"id": "tr-1", "channel_id": -100, "message_id": 9, "size": 500000}
+    req = _make_request("/api/stream/tr-1", method="GET")
+    fake_streamer = MagicMock()
+
+    async def _empty_gen(**_kwargs):
+        if False:
+            yield b""
+
+    fake_streamer.stream_range = MagicMock(side_effect=lambda **kwargs: _empty_gen(**kwargs))
+    with patch.object(bot_module, "streamer", fake_streamer, create=True), patch.object(
+        MusicDB, "get_track", new_callable=AsyncMock, return_value=track
+    ):
+        resp = await web_router.api_stream_audio(req, "tr-1", range_header="bytes=0-0")
+
+    assert resp.status_code == 206
+    assert resp.headers["content-length"] == "1"
+    assert fake_streamer.stream_range.call_args.kwargs["start_byte"] == 0
+    assert fake_streamer.stream_range.call_args.kwargs["end_byte"] == 0
+

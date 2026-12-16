@@ -14,11 +14,15 @@ from Backend.telegram import clients as clients_module
 from Backend.telegram.bot import StreamBot
 
 SCAN_BATCH_SIZE = 200
-MAX_EMPTY_BATCHES = 40
+MAX_EMPTY_BATCHES = 250
 # Bounded retries for a single failed message range. Whole-slice fetch failures
 # are never checkpointed; a persistently failing *individual* audio message is
 # retried a bounded number of times so it cannot block older slices.
 MAX_FETCH_ATTEMPTS = 3
+MAX_FLOOD_WAITS_PER_BATCH = 6
+AUTO_RESUME_BASE_DELAY_SECONDS = 30.0
+AUTO_RESUME_MAX_DELAY_SECONDS = 300.0
+MAX_AUTO_RESUME_STALLS = 5
 # A hard failure on one message id can fail a whole deferred-retry batch. Split
 # such a batch recursively (with a bounded depth) so healthy ids are still
 # retried instead of staying permanently due behind the bad one.
@@ -334,6 +338,11 @@ class ChannelScanManager:
         # cid -> generation -> last intended DB fields. Used to repair a stale
         # status/checkpoint write that lands after a newer scan took over.
         self._channel_writes: Dict[int, Dict[int, Dict[str, Any]]] = {}
+        # Channels started via start_scan() automatically schedule a delayed
+        # resume if they stop prematurely or error before reaching message 1.
+        self._auto_resume_channels: Set[int] = set()
+        self._auto_resume_tasks: Dict[int, asyncio.Task] = {}
+        self._auto_resume_stalls: Dict[int, Tuple[int, int]] = {}  # cid -> (last_id, stall_count)
 
     def _new_generation(self, channel_id: int) -> int:
         cid = int(channel_id)
@@ -482,11 +491,107 @@ class ChannelScanManager:
     def get_all_progress(self) -> Dict[str, Dict[str, Any]]:
         return {str(k): v for k, v in self._progress.items()}
 
-    async def start_scan(self, channel_id: int, resume: bool = True) -> Dict[str, Any]:
+    def _cancel_auto_resume(self, channel_id: int, *, clear_intent: bool = True) -> None:
+        cid = int(channel_id)
+        if clear_intent:
+            self._auto_resume_channels.discard(cid)
+            self._auto_resume_stalls.pop(cid, None)
+        task = self._auto_resume_tasks.pop(cid, None)
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _schedule_auto_resume(self, channel_id: int, last_scanned_id: int) -> None:
+        cid = int(channel_id)
+        if cid not in self._auto_resume_channels or self._stop_flags.get(cid, False):
+            return
+        prev_id, stalls = self._auto_resume_stalls.get(cid, (-1, 0))
+        if prev_id == last_scanned_id:
+            stalls += 1
+        else:
+            stalls = 0
+        if stalls >= MAX_AUTO_RESUME_STALLS:
+            LOGGER.warning(
+                f"Channel {cid}: scan stalled at message {last_scanned_id} across "
+                f"{stalls} auto-resume attempts; stopping automatic retries."
+            )
+            self._auto_resume_channels.discard(cid)
+            return
+        self._auto_resume_stalls[cid] = (last_scanned_id, stalls)
+        delay = min(
+            AUTO_RESUME_BASE_DELAY_SECONDS * (2 ** stalls),
+            AUTO_RESUME_MAX_DELAY_SECONDS,
+        )
+        self._cancel_auto_resume(cid, clear_intent=False)
+
+        async def _delayed_resume() -> None:
+            try:
+                await asyncio.sleep(delay)
+                if cid not in self._auto_resume_channels or self._stop_flags.get(cid, False):
+                    return
+                LOGGER.info(
+                    f"Auto-resuming incomplete scan for channel {cid} from message "
+                    f"{last_scanned_id}..."
+                )
+                await self.start_scan(cid, resume=True, auto_resume=True)
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                LOGGER.warning(f"Auto-resume failed for channel {cid}: {exc}")
+            finally:
+                if self._auto_resume_tasks.get(cid) is asyncio.current_task():
+                    self._auto_resume_tasks.pop(cid, None)
+
+        self._auto_resume_tasks[cid] = asyncio.create_task(_delayed_resume())
+        LOGGER.info(
+            f"Channel {cid} scan paused/stopped at {last_scanned_id}; scheduled auto-resume in {delay:.0f}s."
+        )
+
+    async def resume_incomplete_scans(self) -> List[int]:
+        """Resume active channels whose scans were interrupted or stopped before completion."""
+        resumed: List[int] = []
+        try:
+            channels = await MusicDB.get_channels()
+        except Exception as exc:
+            LOGGER.warning(f"Could not inspect channels for startup scan resume: {exc}")
+            return resumed
+        for ch in channels or []:
+            if not ch.get("is_active", True):
+                continue
+            cid = ch.get("channel_id")
+            if cid is None:
+                continue
+            status = str(ch.get("scan_status") or "").lower().strip()
+            last_id = int(ch.get("last_scanned_id") or 0)
+            if status in ("scanning", "stopped", "error") or (
+                last_id > 1 and status not in ("completed", "paused", "cancelled")
+            ):
+                LOGGER.info(
+                    f"Resuming incomplete scan on startup for channel {cid} "
+                    f"(status={status or 'unknown'}, last_scanned_id={last_id})."
+                )
+                await self.start_scan(int(cid), resume=True, auto_resume=True)
+                resumed.append(int(cid))
+        return resumed
+
+    def shutdown(self) -> None:
+        """Cancel pending auto-resume timers and active scan tasks on server exit."""
+        for cid in list(self._auto_resume_tasks.keys()):
+            self._cancel_auto_resume(cid, clear_intent=True)
+        for cid in list(self._tasks.keys()):
+            self.cancel_scan(cid)
+
+    async def start_scan(
+        self, channel_id: int, resume: bool = True, *, auto_resume: bool = True
+    ) -> Dict[str, Any]:
         cid = int(channel_id)
         if cid in self._tasks and not self._tasks[cid].done():
             return {"status": "already_running", "channel_id": cid}
 
+        self._cancel_auto_resume(cid, clear_intent=not auto_resume)
+        if auto_resume:
+            self._auto_resume_channels.add(cid)
+            if not resume:
+                self._auto_resume_stalls.pop(cid, None)
         self._stop_flags[cid] = False
         pause_event = asyncio.Event()
         pause_event.set()  # Not paused
@@ -502,6 +607,7 @@ class ChannelScanManager:
 
     def pause_scan(self, channel_id: int) -> bool:
         cid = int(channel_id)
+        self._cancel_auto_resume(cid, clear_intent=True)
         pause_event = self._active_pause_event(cid)
         if pause_event is not None:
             generation = self._current_generation(cid)
@@ -526,6 +632,7 @@ class ChannelScanManager:
 
     def cancel_scan(self, channel_id: int) -> bool:
         cid = int(channel_id)
+        self._cancel_auto_resume(cid, clear_intent=True)
         self._stop_flags[cid] = True
         pause_event = self._pause_flags.pop(cid, None)
         if pause_event is not None:
@@ -799,19 +906,29 @@ class ChannelScanManager:
             if workload_id is not None:
                 clients_module.mark_client_busy(workload_id, owner=fetch_owner)
             try:
-                for attempt in range(1, MAX_FETCH_ATTEMPTS + 1):
+                attempt = 1
+                flood_waits = 0
+                while attempt <= MAX_FETCH_ATTEMPTS:
                     try:
                         return await client.get_messages(cid, batch_ids), True
                     except FloodWait as e:
+                        flood_waits += 1
+                        wait_s = float(e.value or 1) + 1.0
                         LOGGER.warning(
-                            f"Bot @{bot_name} FloodWait {e.value}s on {cid} during {phase}. Sleeping..."
+                            f"Bot @{bot_name} FloodWait {e.value}s on {cid} during {phase} "
+                            f"({flood_waits}/{MAX_FLOOD_WAITS_PER_BATCH}). Sleeping..."
                         )
-                        await asyncio.sleep(float(e.value or 0))
+                        await asyncio.sleep(wait_s)
+                        if flood_waits >= MAX_FLOOD_WAITS_PER_BATCH:
+                            break
                     except Exception as e:
                         LOGGER.error(
                             f"Bot @{bot_name} {phase} fetch failed for "
                             f"{batch_ids[0]}-{batch_ids[-1]} (attempt {attempt}/{MAX_FETCH_ATTEMPTS}): {e}"
                         )
+                        if attempt < MAX_FETCH_ATTEMPTS:
+                            await asyncio.sleep(0.05 * attempt)
+                        attempt += 1
                 return [], False
             finally:
                 if workload_id is not None:
@@ -938,6 +1055,9 @@ class ChannelScanManager:
                     # A wake can be caused by a cancel or a newer scan taking
                     # over. Recheck before taking any new work.
                     if self._stop_flags.get(cid, False) or not self._is_current_scan(cid, generation):
+                        break
+                    if not getattr(client, "is_connected", True):
+                        LOGGER.warning(f"Bot @{b_name} disconnected during {cid} catch-up; stopping this worker.")
                         break
 
                     async with up_lock:
@@ -1080,9 +1200,15 @@ class ChannelScanManager:
                 # never take a new slice for a superseded scan.
                 if self._stop_flags.get(cid, False) or not self._is_current_scan(cid, generation):
                     break
+                if not getattr(client, "is_connected", True):
+                    LOGGER.warning(f"Bot @{b_name} disconnected during {cid} scan; stopping this worker.")
+                    break
 
                 async with slice_lock:
                     if self._stop_flags.get(cid, False) or not self._is_current_scan(cid, generation):
+                        break
+                    if not getattr(client, "is_connected", True):
+                        LOGGER.warning(f"Bot @{b_name} disconnected during {cid} catch-up; stopping this worker.")
                         break
                     retry_candidates = [
                         lower for lower, attempts in failed_slices.items()
@@ -1094,8 +1220,7 @@ class ChannelScanManager:
                         lower = min(retry_candidates)
                         upper = failed_slice_uppers.get(lower, min(start_id, lower + SCAN_BATCH_SIZE - 1))
                         retrying_slices.add(lower)
-                    elif (next_id <= 0 or empty_streak >= MAX_EMPTY_BATCHES
-                          or (next_id <= 100 and empty_streak >= 5)):
+                    elif next_id <= 0 or empty_streak >= MAX_EMPTY_BATCHES:
                         break
                     else:
                         upper = next_id
@@ -1212,10 +1337,13 @@ class ChannelScanManager:
 
                 # Periodically persist checkpoint to MongoDB (outside the lock)
                 if should_persist:
-                    await self._write_generation_safe(cid, generation, {
-                        "last_scanned_id": checkpoint_id,
-                        "scan_percent": clamped_pct,
-                    })
+                    try:
+                        await self._write_generation_safe(cid, generation, {
+                            "last_scanned_id": checkpoint_id,
+                            "scan_percent": clamped_pct,
+                        })
+                    except Exception as cp_err:
+                        LOGGER.warning(f"Transient checkpoint write failure for channel {cid}: {cp_err}")
                 # A cancel/resume can arrive while the checkpoint write is in
                 # flight; do not continue scanning under a stale generation.
                 if not self._is_current_scan(cid, generation):
@@ -1258,6 +1386,11 @@ class ChannelScanManager:
             if not self._is_current_scan(cid, generation):
                 return
             LOGGER.info(f"Multi-bot scan finished for channel {cid}! Status: {status}. Total newly indexed: {total_indexed}, Total inspected: {total_scanned}")
+            if status == "completed":
+                self._auto_resume_channels.discard(cid)
+                self._auto_resume_stalls.pop(cid, None)
+            elif status == "stopped":
+                self._schedule_auto_resume(cid, lowest_scanned_id)
 
         except asyncio.CancelledError:
             LOGGER.info(f"Multi-bot scan task cancelled for channel {cid}.")
@@ -1287,6 +1420,7 @@ class ChannelScanManager:
                     )
                 except Exception as db_exc:
                     LOGGER.warning(f"Could not persist error status for channel {cid}: {db_exc}")
+                self._schedule_auto_resume(cid, lowest_scanned_id)
         finally:
             # A cancelled worker must not remove a newer scan's task entry.
             if self._tasks.get(cid) is asyncio.current_task():
